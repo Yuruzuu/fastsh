@@ -80,7 +80,16 @@ cargo build --release --locked
 ./target/release/fastsh run 'echo hello | rg hello'
 ```
 
-For an MCP client, register the absolute path to `target/release/fastsh` as the stdio command and pass `mcp` as its argument. The server exposes `run`, `run_batch`, and `session`, backed on macOS by a native `posix_spawn` + `kqueue` runner and an FSEvents workspace cache (`FASTSH_NO_CACHE=1` disables caching). Automatic configuration and enforcement hooks are Windows installer features.
+The server exposes `run`, `run_batch`, and `session`, backed on macOS by a native `posix_spawn` + `kqueue` runner and an FSEvents workspace cache (`FASTSH_NO_CACHE=1` disables caching).
+
+To register it with your agents, preview first, then install:
+
+```sh
+./target/release/fastsh install --dry-run --with-rules
+./target/release/fastsh install --with-rules --no-hooks
+```
+
+The installer copies the binary to `~/.local/bin/fastsh` and adds an `mcp` entry for every detected agent (Claude Code, Claude Desktop under `~/Library/Application Support/Claude`, Cursor, Windsurf, Codex CLI, Antigravity, and the others listed below). Other MCP servers are left untouched and each edited file gets a `.fastsh.bak` backup. `--with-rules` adds short usage rules (for example `~/.claude/rules/fastsh.md`). Leave out `--no-hooks` to also add `PreToolUse` hooks that block built-in Bash calls unless the command contains `# allow-shell`. `fastsh uninstall` removes everything it added.
 
 To benchmark with Node.js and `rg` on `PATH`, run the following. The harness compares local stdio MCP round trips with fresh `zsh` commands and native `rg` processes, checks each result, and reports medians, p95s, and raw samples.
 

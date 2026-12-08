@@ -72,7 +72,7 @@ enum Commands {
     },
     /// Profile command latency and check tools on PATH
     Doctor,
-    /// Auto-configure fastsh for installed AI coding agents (Windows)
+    /// Auto-configure fastsh for installed AI coding agents
     Install {
         /// Preview detected agents and target config paths without modifying files
         #[arg(long)]
@@ -87,7 +87,7 @@ enum Commands {
         #[arg(long)]
         no_hooks: bool,
     },
-    /// Remove fastsh from detected AI coding agent configs (Windows)
+    /// Remove fastsh from detected AI coding agent configs
     Uninstall {
         /// Preview changes without modifying files
         #[arg(long)]
@@ -501,12 +501,6 @@ fn main() -> anyhow::Result<()> {
         println!();
         return Ok(());
     };
-
-    if cfg!(target_os = "macos")
-        && matches!(cmd, Commands::Install { .. } | Commands::Uninstall { .. })
-    {
-        anyhow::bail!("automatic setup is available on Windows; on macOS register `fastsh mcp` in your client settings");
-    }
 
     match cmd {
         Commands::Hook { host } => match install::run_hook(&host) {
