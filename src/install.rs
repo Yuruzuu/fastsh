@@ -379,9 +379,11 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
 }
 
 const AGENT_RULE_CONTENT: &str = r#"# fastsh Usage
-- ALWAYS route local shell commands, searches, git commands, builds, tests, and web fetches through `fastsh` MCP (`run`, `run_batch`, `session`) instead of the built-in shell tool (Bash, zsh, or PowerShell).
-- Batch independent lookups in 1 call with `fastsh/run_batch` (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{id, cmd, after: ["prev"]}]` (`$OUT_prev` / `$FILE_prev`).
-- Built-ins (0ms spawn, 64 MB cached): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`.
+- Use `fastsh` MCP (`run`, `run_batch`, `session`) for local searches, file reads, listings, counts, git queries, builds, tests, and web fetches instead of the built-in shell tool (Bash, zsh, or PowerShell).
+- Batch first: every separate tool call costs a full model turn. Put all the independent lookups you need next (searches, file reads, `git log`/`git status`, counts) into ONE `run_batch` call (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{id, cmd, after: ["prev"]}]` (`$OUT_prev` / `$FILE_prev`).
+- Pass `compact: true` for builds and tests to fold repetitive output.
+- Built-ins (no process spawn, 64 MB cache): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`.
+- The fastsh shell has no `if`/`for`/`while` or functions: use `xargs`, separate `cmds`, or `/bin/sh -c '...'`.
 - Web docs: `fetch <url>` then drill from 1h cache via `--query`, `--find`, `--section`, or `--lines A-B`.
 - Background servers/REPLs: `session(action="start", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
 - Include `# allow-shell` only when an interactive TTY or host-only shell environment variable is strictly required.
@@ -389,13 +391,15 @@ const AGENT_RULE_CONTENT: &str = r#"# fastsh Usage
 
 const AGY_ALWAYS_ON_RULE_CONTENT: &str = r#"---
 trigger: always_on
-description: "Always route local shell commands, searches, git, builds, and web fetches through fastsh MCP."
+description: "Route local searches, reads, git, builds, and web fetches through fastsh MCP, batching independent lookups into one run_batch call."
 ---
 
 # fastsh Usage
-- ALWAYS route local shell commands, searches, git commands, builds, tests, and web fetches through `fastsh` MCP (`run`, `run_batch`, `session`) instead of the built-in shell tool (Bash, zsh, or PowerShell).
-- Batch independent lookups in 1 call with `fastsh/run_batch` (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{id, cmd, after: ["prev"]}]` (`$OUT_prev` / `$FILE_prev`).
-- Built-ins (0ms spawn, 64 MB cached): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`.
+- Use `fastsh` MCP (`run`, `run_batch`, `session`) for local searches, file reads, listings, counts, git queries, builds, tests, and web fetches instead of the built-in shell tool (Bash, zsh, or PowerShell).
+- Batch first: every separate tool call costs a full model turn. Put all the independent lookups you need next (searches, file reads, `git log`/`git status`, counts) into ONE `run_batch` call (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{id, cmd, after: ["prev"]}]` (`$OUT_prev` / `$FILE_prev`).
+- Pass `compact: true` for builds and tests to fold repetitive output.
+- Built-ins (no process spawn, 64 MB cache): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`.
+- The fastsh shell has no `if`/`for`/`while` or functions: use `xargs`, separate `cmds`, or `/bin/sh -c '...'`.
 - Web docs: `fetch <url>` then drill from 1h cache via `--query`, `--find`, `--section`, or `--lines A-B`.
 - Background servers/REPLs: `session(action="start", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
 - Include `# allow-shell` only when an interactive TTY or host-only shell environment variable is strictly required.
@@ -409,9 +413,11 @@ const DSH_HOOK_START: &str = "# fastsh-hook:start";
 const DSH_HOOK_END: &str = "# fastsh-hook:end";
 
 const DSH_RULE_CONTENT: &str = r#"# fastsh Usage
-- ALWAYS route local shell commands, searches, git commands, builds, tests, and web fetches through `fastsh` MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, `mcp__fastsh__session`) instead of built-in `bash`, `zsh`, or `pwsh`.
-- Batch independent lookups in 1 call with `mcp__fastsh__run_batch` (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{id, cmd, after: ["prev"]}]` (`$OUT_prev` / `$FILE_prev`).
-- Built-ins (0ms spawn, 64 MB cached): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`.
+- Use `fastsh` MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, `mcp__fastsh__session`) for local searches, file reads, listings, counts, git queries, builds, tests, and web fetches instead of built-in `bash`, `zsh`, or `pwsh`.
+- Batch first: every separate tool call costs a full model turn. Put all the independent lookups you need next (searches, file reads, `git log`/`git status`, counts) into ONE `mcp__fastsh__run_batch` call (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{id, cmd, after: ["prev"]}]` (`$OUT_prev` / `$FILE_prev`).
+- Pass `compact: true` for builds and tests to fold repetitive output.
+- Built-ins (no process spawn, 64 MB cache): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`.
+- The fastsh shell has no `if`/`for`/`while` or functions: use `xargs`, separate `cmds`, or `/bin/sh -c '...'`.
 - Web docs: `fetch <url>` then drill from 1h cache via `--query`, `--find`, `--section`, or `--lines A-B`.
 - Background servers/REPLs: `mcp__fastsh__session(action="start", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
 - Include `# allow-shell` only when an interactive TTY or host-only shell environment variable is strictly required.
@@ -482,6 +488,183 @@ impl HookHost {
     }
 }
 
+/// How aggressively the `PreToolUse` hook redirects native shell calls to fastsh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookMode {
+    /// Block every native shell call (upstream behaviour; Windows default).
+    Strict,
+    /// Block only read-only lookups (search, list, read, count), which batch well through
+    /// `run_batch`. Builds, git, package managers and anything that writes pass through.
+    Lookup,
+}
+
+impl HookMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "strict" | "all" => Ok(Self::Strict),
+            "lookup" | "lookups" | "selective" => Ok(Self::Lookup),
+            other => Err(format!("unsupported hook mode '{other}' (expected strict or lookup)")),
+        }
+    }
+
+    /// Strict on Windows, where every PowerShell spawn costs ~150 ms. Elsewhere a native shell is
+    /// ~3 ms, so only redirect the lookups that save agent turns when batched.
+    pub fn platform_default() -> Self {
+        if cfg!(windows) {
+            Self::Strict
+        } else {
+            Self::Lookup
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Lookup => "lookup",
+        }
+    }
+
+    /// `FASTSH_HOOK_MODE` overrides the mode baked into the installed hook command.
+    fn resolve(cli: Option<&str>) -> Result<Self, String> {
+        if let Some(env) = std::env::var("FASTSH_HOOK_MODE").ok().filter(|v| !v.trim().is_empty()) {
+            return Self::parse(&env);
+        }
+        cli.map_or(Ok(Self::Strict), Self::parse)
+    }
+}
+
+/// Read-only commands that fastsh runs in-process and that batch well into one `run_batch` call.
+const LOOKUP_COMMANDS: &[&str] = &[
+    "rg", "grep", "egrep", "fgrep", "find", "fd", "cat", "head", "tail", "wc", "ls", "tree", "awk",
+    "jq", "sort", "uniq", "cut", "tr", "diff", "stat", "du", "file", "nl", "sed", "xargs",
+    "basename", "dirname", "realpath", "readlink",
+];
+/// Commands that neither help nor hurt classification (`cd src && rg ...` is still a lookup).
+const NEUTRAL_COMMANDS: &[&str] = &["cd", "pushd", "popd", "echo", "printf", "true", ":"];
+
+/// Splits a shell command into pipeline/list segments outside quotes. Returns `None` when the
+/// command writes to a file or uses constructs a lookup never needs (`$(...)`, backticks,
+/// heredocs, subshell grouping), so such commands are always allowed through.
+fn split_lookup_segments(cmd: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = cmd.chars().collect();
+    let (mut segments, mut cur) = (Vec::new(), String::new());
+    let (mut single, mut double) = (false, false);
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if single {
+            single = c != '\'';
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        match c {
+            '\\' => {
+                cur.push(c);
+                if let Some(&n) = chars.get(i + 1) {
+                    cur.push(n);
+                }
+                i += 2;
+                continue;
+            }
+            '\'' if !double => single = true,
+            '"' => double = !double,
+            '`' => return None,
+            '$' if chars.get(i + 1) == Some(&'(') => return None,
+            _ if double => {}
+            '<' if chars.get(i + 1) == Some(&'<') => return None,
+            '(' | ')' | '{' | '}' => return None,
+            '>' => {
+                // `>&2` / `2>&1` duplicate descriptors; any other target must be /dev/null.
+                let mut j = i + 1;
+                if chars.get(j) == Some(&'&') {
+                    i = j + 1;
+                    while chars.get(i).is_some_and(|c| c.is_ascii_digit() || *c == '-') {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if chars.get(j) == Some(&'>') || chars.get(j) == Some(&'|') {
+                    j += 1;
+                }
+                while chars.get(j).is_some_and(|c| c.is_whitespace()) {
+                    j += 1;
+                }
+                let target: String = chars[j..].iter().take_while(|c| !c.is_whitespace() && !";|&".contains(**c)).collect();
+                if target != "/dev/null" {
+                    return None;
+                }
+                // Drop the redirect (and a leading fd digit / `&`) from the segment text.
+                while cur.ends_with(|c: char| c.is_ascii_digit() || c == '&') {
+                    cur.pop();
+                }
+                i = j + target.chars().count();
+                continue;
+            }
+            '&' if chars.get(i + 1) == Some(&'>') => {
+                i += 1;
+                continue;
+            }
+            ';' | '|' | '&' | '\n' => {
+                segments.push(std::mem::take(&mut cur));
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(c);
+        i += 1;
+    }
+    if single || double {
+        return None;
+    }
+    segments.push(cur);
+    Some(segments)
+}
+
+/// True when every segment is a read-only lookup (or neutral like `cd`) and at least one lookup
+/// is present. Anything else, including unknown commands, is not a lookup.
+fn is_lookup_command(cmd: &str) -> bool {
+    let Some(segments) = split_lookup_segments(cmd) else {
+        return false;
+    };
+    let mut saw_lookup = false;
+    for seg in &segments {
+        let mut words = seg
+            .split_whitespace()
+            .skip_while(|w| w.contains('=') && !w.starts_with('-') && !w.starts_with('='));
+        let Some(first) = words.next() else {
+            continue;
+        };
+        let name = first.rsplit('/').next().unwrap_or(first);
+        if NEUTRAL_COMMANDS.contains(&name) {
+            continue;
+        }
+        if !LOOKUP_COMMANDS.contains(&name) {
+            return false;
+        }
+        let rest: Vec<&str> = words.collect();
+        let writes = match name {
+            "sed" => rest.iter().any(|w| w.starts_with("-i") || w.starts_with("--in-place") || (w.starts_with('-') && !w.starts_with("--") && w.contains('i'))),
+            "find" => rest.iter().any(|w| {
+                matches!(*w, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprint0" | "-fprintf" | "-fls")
+            }),
+            "sort" => rest.iter().any(|w| *w == "-o" || w.starts_with("--output")),
+            "xargs" => {
+                // The command xargs runs must itself be a lookup (`xargs wc -l`, not `xargs rm`).
+                let target = rest.iter().find(|w| !w.starts_with('-') && !w.chars().all(|c| c.is_ascii_digit()));
+                target.is_none_or(|t| !LOOKUP_COMMANDS.contains(&t.rsplit('/').next().unwrap_or(t)))
+            }
+            _ => false,
+        };
+        if writes {
+            return false;
+        }
+        saw_lookup = true;
+    }
+    saw_lookup
+}
+
 fn allow_json(host: HookHost) -> String {
     match host {
         HookHost::Antigravity => r#"{"decision":"ask"}"#.to_string(),
@@ -489,7 +672,22 @@ fn allow_json(host: HookHost) -> String {
     }
 }
 
-fn deny_json(host: HookHost) -> String {
+const LOOKUP_DENY_REASON: &str = "fastsh hook (lookup mode): read-only lookups go through fastsh MCP. Put this and every other independent lookup you need (searches, file reads, counts, listings) in ONE `run_batch` call (`cwd` + `cmds: [...]`) instead of separate tool calls. Builds, tests, git, and commands that write can still use Bash.";
+
+fn deny_json(host: HookHost, mode: HookMode) -> String {
+    if mode == HookMode::Lookup {
+        return match host {
+            HookHost::Antigravity => json!({ "decision": "deny", "reason": LOOKUP_DENY_REASON }),
+            HookHost::ClaudeCode | HookHost::Zcode => json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": LOOKUP_DENY_REASON
+                }
+            }),
+        }
+        .to_string();
+    }
     match host {
         HookHost::Antigravity => serde_json::to_string(&json!({
             "decision": "deny",
@@ -527,7 +725,13 @@ fn should_allow_native_shell(cmd: &str, is_daemon: bool) -> bool {
     NATIVE_SHELL_ALLOW_TOKENS.iter().any(|tok| low.contains(tok))
 }
 
+/// Strict-mode evaluation (the `fastsh hook` CLI default).
+#[cfg(test)]
 pub fn evaluate_pre_tool_use_hook(host: HookHost, stdin_json: &str) -> String {
+    evaluate_pre_tool_use_hook_with_mode(host, HookMode::Strict, stdin_json)
+}
+
+pub fn evaluate_pre_tool_use_hook_with_mode(host: HookHost, mode: HookMode, stdin_json: &str) -> String {
     if is_hook_disabled() {
         return allow_json(host);
     }
@@ -593,14 +797,18 @@ pub fn evaluate_pre_tool_use_hook(host: HookHost, stdin_json: &str) -> String {
     if should_allow_native_shell(cmd, is_daemon) {
         return allow_json(host);
     }
-    deny_json(host)
+    if mode == HookMode::Lookup && !is_lookup_command(cmd) {
+        return allow_json(host);
+    }
+    deny_json(host, mode)
 }
 
-pub fn run_hook(host_raw: &str) -> Result<String, String> {
+pub fn run_hook(host_raw: &str, mode_raw: Option<&str>) -> Result<String, String> {
     let host = HookHost::parse(host_raw)?;
+    let mode = HookMode::resolve(mode_raw)?;
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
-    Ok(evaluate_pre_tool_use_hook(host, &input))
+    Ok(evaluate_pre_tool_use_hook_with_mode(host, mode, &input))
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -778,7 +986,7 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<HookTa
 
 #[allow(dead_code)]
 pub fn run_install(dry_run: bool, root: Option<&str>) -> Result<String, String> {
-    run_install_opts(dry_run, root, false, false)
+    run_install_opts(dry_run, root, false, false, None)
 }
 
 pub fn run_install_opts(
@@ -786,7 +994,9 @@ pub fn run_install_opts(
     root: Option<&str>,
     with_rules: bool,
     no_hooks: bool,
+    hook_mode: Option<&str>,
 ) -> Result<String, String> {
+    let hook_mode = hook_mode.map_or(Ok(HookMode::platform_default()), HookMode::parse)?;
     let homes = HomePaths::from_env()?;
     let current_exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
     let resolved_root = match root {
@@ -798,13 +1008,14 @@ pub fn run_install_opts(
         ),
         None => None,
     };
-    run_install_with_opts(
+    run_install_with_hook_mode(
         &homes,
         &current_exe,
         dry_run,
         resolved_root.as_deref(),
         with_rules,
         no_hooks,
+        hook_mode,
     )
 }
 
@@ -830,6 +1041,26 @@ pub fn run_install_with_opts(
     root: Option<&str>,
     with_rules: bool,
     no_hooks: bool,
+) -> Result<String, String> {
+    run_install_with_hook_mode(
+        homes,
+        source_exe,
+        dry_run,
+        root,
+        with_rules,
+        no_hooks,
+        HookMode::platform_default(),
+    )
+}
+
+pub fn run_install_with_hook_mode(
+    homes: &HomePaths,
+    source_exe: &Path,
+    dry_run: bool,
+    root: Option<&str>,
+    with_rules: bool,
+    no_hooks: bool,
+    hook_mode: HookMode,
 ) -> Result<String, String> {
     let start = Instant::now();
     let target_exe = installed_exe_path(homes);
@@ -999,14 +1230,14 @@ pub fn run_install_with_opts(
                 HookTarget::Json { detected, .. } | HookTarget::DshGuard { detected, .. } => *detected,
             })
         {
-            out.push_str("\nEnforcement Hooks:\n");
+            out.push_str(&format!("\nEnforcement Hooks (mode: {}):\n", hook_mode.as_str()));
             for h in &hook_targets {
                 match h {
                     HookTarget::Json { path, kind, detected: true } => {
                         if dry_run {
                             out.push_str(&format!("  ✔ would update {}\n", path.display()));
                         } else {
-                            match upsert_json_hook(path, *kind, &target_exe) {
+                            match upsert_json_hook(path, *kind, &target_exe, hook_mode) {
                                 Ok(bak) => {
                                     let note = if bak { " (backup saved)" } else { "" };
                                     out.push_str(&format!("  ✔ updated {}{}\n", path.display(), note));
@@ -1802,28 +2033,46 @@ fn write_json_pretty(path: &Path, val: &Value) -> Result<bool, String> {
     Ok(backed_up)
 }
 
+/// Extra `fastsh hook` arguments for a mode; strict is the CLI default, so it adds nothing.
+fn hook_mode_args(mode: HookMode) -> &'static [&'static str] {
+    match mode {
+        HookMode::Strict => &[],
+        HookMode::Lookup => &["--mode", "lookup"],
+    }
+}
+
+fn hook_mode_suffix(mode: HookMode) -> String {
+    hook_mode_args(mode).iter().map(|a| format!(" {a}")).collect()
+}
+
 #[cfg(windows)]
-fn antigravity_hook_command(target_exe: &Path) -> String {
+fn antigravity_hook_command(target_exe: &Path, mode: HookMode) -> String {
     let exe = target_exe.to_string_lossy();
-    format!("if exist \"{exe}\" (\"{exe}\" hook antigravity) else (echo {{\"decision\":\"ask\"}})")
+    let m = hook_mode_suffix(mode);
+    format!("if exist \"{exe}\" (\"{exe}\" hook antigravity{m}) else (echo {{\"decision\":\"ask\"}})")
 }
 
 /// Hook commands run through `sh -c`; if the binary is gone, fall back to asking instead of failing.
 #[cfg(not(windows))]
-fn antigravity_hook_command(target_exe: &Path) -> String {
+fn antigravity_hook_command(target_exe: &Path, mode: HookMode) -> String {
     let exe = sh_quote(&target_exe.to_string_lossy());
-    format!("if [ -x {exe} ]; then {exe} hook antigravity; else echo '{{\"decision\":\"ask\"}}'; fi")
+    let m = hook_mode_suffix(mode);
+    format!("if [ -x {exe} ]; then {exe} hook antigravity{m}; else echo '{{\"decision\":\"ask\"}}'; fi")
 }
 
 #[cfg(windows)]
-fn claude_code_hook_command(target_exe: &Path) -> String {
+fn claude_code_hook_command(target_exe: &Path, mode: HookMode) -> String {
     let fwd = target_exe.to_string_lossy().replace('\\', "/");
-    format!("\"{fwd}\" hook claude-code")
+    format!("\"{fwd}\" hook claude-code{}", hook_mode_suffix(mode))
 }
 
 #[cfg(not(windows))]
-fn claude_code_hook_command(target_exe: &Path) -> String {
-    format!("{} hook claude-code", sh_quote(&target_exe.to_string_lossy()))
+fn claude_code_hook_command(target_exe: &Path, mode: HookMode) -> String {
+    format!(
+        "{} hook claude-code{}",
+        sh_quote(&target_exe.to_string_lossy()),
+        hook_mode_suffix(mode)
+    )
 }
 
 fn is_fastsh_json_hook_item(kind: JsonHookKind, h: &Value) -> bool {
@@ -1871,7 +2120,7 @@ fn json_hook_has_fastsh(path: &Path, kind: JsonHookKind) -> bool {
         .is_some_and(|arr| arr.iter().any(|e| is_fastsh_json_hook_entry(kind, e)))
 }
 
-fn upsert_json_hook(path: &Path, kind: JsonHookKind, target_exe: &Path) -> Result<bool, String> {
+fn upsert_json_hook(path: &Path, kind: JsonHookKind, target_exe: &Path, mode: HookMode) -> Result<bool, String> {
     let mut root_val = read_json_object_or_empty(path)?;
     let root_obj = root_val
         .as_object_mut()
@@ -1884,7 +2133,7 @@ fn upsert_json_hook(path: &Path, kind: JsonHookKind, target_exe: &Path) -> Resul
                     "matcher": "run_command",
                     "hooks": [{
                         "type": "command",
-                        "command": antigravity_hook_command(target_exe),
+                        "command": antigravity_hook_command(target_exe, mode),
                         "timeout": 5
                     }]
                 }]
@@ -1898,7 +2147,7 @@ fn upsert_json_hook(path: &Path, kind: JsonHookKind, target_exe: &Path) -> Resul
             &["hooks"][..],
             json!({
                 "type": "command",
-                "command": claude_code_hook_command(target_exe),
+                "command": claude_code_hook_command(target_exe, mode),
                 "timeout": 5
             }),
         ),
@@ -1910,7 +2159,7 @@ fn upsert_json_hook(path: &Path, kind: JsonHookKind, target_exe: &Path) -> Resul
                 json!({
                     "type": "process",
                     "command": target_exe.to_string_lossy(),
-                    "args": ["hook", "zcode"],
+                    "args": (["hook", "zcode"].iter().chain(hook_mode_args(mode)).collect::<Vec<_>>()),
                     "timeoutMs": 5000,
                     "onError": "allow"
                 }),
@@ -3197,14 +3446,14 @@ mod tests {
         // --no-hooks skips hook files cleanly
         let no_hooks_out =
             run_install_with_opts(&homes, &src_exe, false, None, true, true).unwrap();
-        assert!(!no_hooks_out.contains("Enforcement Hooks:"));
+        assert!(!no_hooks_out.contains("Enforcement Hooks"));
         let agy_hooks_before: Value =
             serde_json::from_str(&fs::read_to_string(&agy_hooks_path).unwrap()).unwrap();
         assert!(agy_hooks_before.get("fastsh-enforce").is_none());
 
         // Full --with-rules writes always_on rules and hooks while preserving existing hooks
         let out = run_install_with_opts(&homes, &src_exe, false, None, true, false).unwrap();
-        assert!(out.contains("Enforcement Hooks:"));
+        assert!(out.contains("Enforcement Hooks"));
 
         let agy_rule = fs::read_to_string(agy_cfg_dir.join("rules").join("fastsh.md")).unwrap();
         assert!(agy_rule.contains("trigger: always_on"));
@@ -3229,7 +3478,7 @@ mod tests {
 
         // Uninstall strips ONLY fastsh rules & hooks
         let uout = run_uninstall_with_paths(&homes, false).unwrap();
-        assert!(uout.contains("Enforcement Hooks:"));
+        assert!(uout.contains("Enforcement Hooks"));
 
         let agy_after: Value =
             serde_json::from_str(&fs::read_to_string(&agy_hooks_path).unwrap()).unwrap();
@@ -3378,14 +3627,14 @@ mod tests {
 
         // --no-hooks skips ZCode hook & DSH fastsh-guard.mjs.
         let no_hooks = run_install_with_opts(&homes, &src_exe, false, None, true, true).unwrap();
-        assert!(!no_hooks.contains("Enforcement Hooks:"));
+        assert!(!no_hooks.contains("Enforcement Hooks"));
         assert!(!dsh_guard_path(&dsh_web).exists());
 
         // Full --with-rules install.
         let inst = run_install_with_opts(&homes, &src_exe, false, None, true, false).unwrap();
         assert!(inst.contains("ZCode"));
         assert!(inst.contains("DSH"));
-        assert!(inst.contains("Enforcement Hooks:"));
+        assert!(inst.contains("Enforcement Hooks"));
 
         // Verify ZCode config, backup, rules, and hook.
         assert!(zcode_cfg.with_file_name("config.json.fastsh.bak").is_file());
@@ -3447,7 +3696,7 @@ mod tests {
 
         // Verify uninstall restores clean state.
         let un = run_uninstall_with_paths(&homes, false).unwrap();
-        assert!(un.contains("Enforcement Hooks:"));
+        assert!(un.contains("Enforcement Hooks"));
 
         let zc_after: Value = serde_json::from_str(&fs::read_to_string(&zcode_cfg).unwrap()).unwrap();
         assert!(zc_after["mcp"]["servers"].get("fastsh").is_none());
@@ -3794,12 +4043,12 @@ model:
         let cc_entry = &cc["hooks"]["PreToolUse"][0];
         assert_eq!(cc_entry["matcher"], "Bash");
         let cc_cmd = cc_entry["hooks"][0]["command"].as_str().unwrap();
-        assert_eq!(run_sh(cc_cmd, "payload"), "hook|claude-code|payload");
+        assert_eq!(run_sh(cc_cmd, "payload"), "hook|claude-code|--mode|lookup|payload");
 
         let agy: Value =
             serde_json::from_str(&fs::read_to_string(agy_dir.join("hooks.json")).unwrap()).unwrap();
         let agy_cmd = agy["fastsh-enforce"]["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap();
-        assert_eq!(run_sh(agy_cmd, "p"), "hook|antigravity|p");
+        assert_eq!(run_sh(agy_cmd, "p"), "hook|antigravity|--mode|lookup|p");
         fs::remove_file(&target).unwrap();
         assert_eq!(run_sh(agy_cmd, "p").trim(), r#"{"decision":"ask"}"#);
 
@@ -3829,5 +4078,64 @@ model:
         }
         let payload = json!({"tool_name": "Bash", "tool_input": {"command": "ls -la"}}).to_string();
         assert!(evaluate_pre_tool_use_hook(HookHost::ClaudeCode, &payload).contains("deny"));
+    }
+
+    #[test]
+    fn lookup_mode_blocks_only_read_only_lookups() {
+        let lookups = [
+            "rg -n TODO src",
+            "cd src && grep -rn 'a|b' . | head -n 20",
+            "cat README.md",
+            "ls -la; wc -l src/*.rs",
+            "find . -name '*.rs' -type f 2>/dev/null | sort | uniq",
+            "fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5",
+            "LC_ALL=C sort file.txt > /dev/null 2>&1",
+            "sed -n '1,20p' src/main.rs",
+            "jq '.dependencies' package.json",
+        ];
+        let passthrough = [
+            "cargo test",
+            "git status",
+            "npm install && rg x",
+            "rg TODO src > todos.txt",
+            "cat a >> b",
+            "sed -i '' 's/a/b/' f.txt",
+            "sed -ni 's/a/b/p' f.txt",
+            "find . -name '*.tmp' -delete",
+            "find . -exec rm {} +",
+            "fd -e log . | xargs rm",
+            "sort -o out.txt in.txt",
+            "cat $(git ls-files)",
+            "cat <<EOF > f\nx\nEOF",
+            "(cd src && ls)",
+            "echo hi",
+            "./script.sh",
+            "rg 'unterminated",
+        ];
+        for cmd in lookups {
+            assert!(is_lookup_command(cmd), "should be a lookup: {cmd}");
+        }
+        for cmd in passthrough {
+            assert!(!is_lookup_command(cmd), "should pass through: {cmd}");
+        }
+
+        let decide = |cmd: &str| {
+            let payload = json!({"tool_name": "Bash", "tool_input": {"command": cmd}}).to_string();
+            evaluate_pre_tool_use_hook_with_mode(HookHost::ClaudeCode, HookMode::Lookup, &payload)
+        };
+        let denied = decide("rg -n TODO src");
+        assert!(denied.contains("deny") && denied.contains("run_batch"), "{denied}");
+        assert_eq!(decide("cargo build --release"), "{}");
+        assert_eq!(decide("rg -n TODO src # allow-shell"), "{}");
+        let agy = evaluate_pre_tool_use_hook_with_mode(
+            HookHost::Antigravity,
+            HookMode::Lookup,
+            r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"git commit -m x"}}}"#,
+        );
+        assert_eq!(agy, r#"{"decision":"ask"}"#);
+
+        assert_eq!(HookMode::parse("Lookup").unwrap(), HookMode::Lookup);
+        assert_eq!(HookMode::parse("strict").unwrap(), HookMode::Strict);
+        assert!(HookMode::parse("loose").is_err());
     }
 }

@@ -86,6 +86,11 @@ enum Commands {
         /// Skip installing PreToolUse enforcement hooks when using --with-rules
         #[arg(long)]
         no_hooks: bool,
+        /// Hook strictness: `strict` blocks every native shell call; `lookup` blocks only
+        /// read-only lookups (rg, grep, find, cat, ls, ...) so they get batched through fastsh.
+        /// Default: strict on Windows, lookup elsewhere.
+        #[arg(long)]
+        hook_mode: Option<String>,
     },
     /// Remove fastsh from detected AI coding agent configs
     Uninstall {
@@ -97,6 +102,9 @@ enum Commands {
     Hook {
         /// Target agent host: antigravity, claude-code, or zcode
         host: String,
+        /// `strict` (default) or `lookup`; FASTSH_HOOK_MODE overrides
+        #[arg(long)]
+        mode: Option<String>,
     },
     /// Start MCP stdio server
     Mcp {
@@ -503,7 +511,7 @@ fn main() -> anyhow::Result<()> {
     };
 
     match cmd {
-        Commands::Hook { host } => match install::run_hook(&host) {
+        Commands::Hook { host, mode } => match install::run_hook(&host, mode.as_deref()) {
             Ok(out) => {
                 println!("{out}");
                 Ok(())
@@ -518,8 +526,15 @@ fn main() -> anyhow::Result<()> {
             root,
             with_rules,
             no_hooks,
+            hook_mode,
         } => {
-            match install::run_install_opts(dry_run, root.as_deref(), with_rules, no_hooks) {
+            match install::run_install_opts(
+                dry_run,
+                root.as_deref(),
+                with_rules,
+                no_hooks,
+                hook_mode.as_deref(),
+            ) {
                 Ok(msg) => println!("{msg}"),
                 Err(e) => {
                     eprintln!("install error: {e}");
