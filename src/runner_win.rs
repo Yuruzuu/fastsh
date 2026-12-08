@@ -186,11 +186,14 @@ type PathCacheMap = HashMap<(u64, String, String), PathBuf>;
 static PATH_CACHE: OnceLock<Mutex<PathCacheMap>> = OnceLock::new();
 static ENV_CACHE: OnceLock<HashMap<OsString, OsString>> = OnceLock::new();
 
+/// Returns a borrowed reference to the cached process environment snapshot.
+pub fn cached_process_env_ref() -> &'static HashMap<OsString, OsString> {
+    ENV_CACHE.get_or_init(|| std::env::vars_os().collect())
+}
+
 /// Returns a cached snapshot of the process environment to avoid scanning PEB on every job.
 pub fn cached_process_env() -> HashMap<OsString, OsString> {
-    ENV_CACHE
-        .get_or_init(|| std::env::vars_os().collect())
-        .clone()
+    cached_process_env_ref().clone()
 }
 
 fn hash_os_str(s: &OsStr) -> u64 {

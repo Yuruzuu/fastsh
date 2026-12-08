@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -32,10 +34,25 @@ pub fn save_overflow_file(text: &str) -> Result<PathBuf, std::io::Error> {
 }
 
 /// Strips ANSI/VT CSI and OSC escape sequences while preserving plain UTF-8 text.
-pub fn strip_ansi(input: &str) -> String {
-    if !input.as_bytes().contains(&0x1b) {
-        return input.to_string();
+pub fn strip_ansi_cow(input: &str) -> Cow<'_, str> {
+    if memchr::memchr(0x1b, input.as_bytes()).is_none() {
+        return Cow::Borrowed(input);
     }
+    Cow::Owned(strip_ansi_slow(input))
+}
+
+pub fn strip_ansi_owned(input: String) -> String {
+    if memchr::memchr(0x1b, input.as_bytes()).is_none() {
+        return input;
+    }
+    strip_ansi_slow(&input)
+}
+
+pub fn strip_ansi(input: &str) -> String {
+    strip_ansi_cow(input).into_owned()
+}
+
+fn strip_ansi_slow(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -107,40 +124,66 @@ pub fn strip_ansi(input: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.len();
+    if n == 0 || h.len() < n {
+        return n == 0;
+    }
+    let first_lo = needle_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let last_start = h.len() - n;
+    let mut i = 0;
+    while i <= last_start {
+        let b = h[i];
+        if (b == first_lo || b == first_hi)
+            && h[i + 1..i + n]
+                .iter()
+                .zip(&needle_lower[1..])
+                .all(|(&hb, &nb)| hb.to_ascii_lowercase() == nb)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 pub(crate) fn is_critical_signal_line(trimmed: &str) -> bool {
-    let lower = trimmed.to_ascii_lowercase();
-    lower.contains("failed")
-        || lower.contains("error")
-        || lower.contains("panic")
-        || lower.contains("warning:")
-        || lower.contains("traceback")
-        || lower.contains("assertion")
-        || lower.starts_with("fail ")
-        || lower.contains(" exit ")
+    let b = trimmed.as_bytes();
+    let starts_fail = b.len() >= 5 && b[..5].eq_ignore_ascii_case(b"fail ");
+    starts_fail
+        || contains_ascii_ci(trimmed, b"failed")
+        || contains_ascii_ci(trimmed, b"error")
+        || contains_ascii_ci(trimmed, b"panic")
+        || contains_ascii_ci(trimmed, b"warning:")
+        || contains_ascii_ci(trimmed, b"traceback")
+        || contains_ascii_ci(trimmed, b"assertion")
+        || contains_ascii_ci(trimmed, b" exit ")
 }
 
 pub(crate) fn is_build_chatter(trimmed: &str) -> bool {
-    !is_critical_signal_line(trimmed)
-        && (trimmed.starts_with("Compiling ")
-            || trimmed.starts_with("Downloading ")
-            || trimmed.starts_with("Downloaded ")
-            || trimmed.starts_with("Updating ")
-            || trimmed.starts_with("Blocking waiting for file lock")
-            || trimmed.starts_with("Locking ")
-            || trimmed.starts_with("Fresh ")
-            || trimmed.starts_with("Checking "))
+    (trimmed.starts_with("Compiling ")
+        || trimmed.starts_with("Downloading ")
+        || trimmed.starts_with("Downloaded ")
+        || trimmed.starts_with("Updating ")
+        || trimmed.starts_with("Blocking waiting for file lock")
+        || trimmed.starts_with("Locking ")
+        || trimmed.starts_with("Fresh ")
+        || trimmed.starts_with("Checking "))
+        && !is_critical_signal_line(trimmed)
 }
 
 pub(crate) fn is_passing_test_line(trimmed: &str) -> bool {
-    !is_critical_signal_line(trimmed)
-        && ((trimmed.starts_with("test ") && trimmed.ends_with("... ok"))
-            || trimmed.starts_with("PASS ")
-            || trimmed.starts_with("PASSED ")
-            || trimmed.ends_with(" PASSED")
-            || (trimmed.contains(" PASSED [") && trimmed.ends_with("%]"))
-            || trimmed.starts_with("--- PASS")
-            || (trimmed.starts_with("ok  ") && trimmed.contains('\t'))
-            || trimmed.starts_with("✓ "))
+    ((trimmed.starts_with("test ") && trimmed.ends_with("... ok"))
+        || trimmed.starts_with("PASS ")
+        || trimmed.starts_with("PASSED ")
+        || trimmed.ends_with(" PASSED")
+        || (trimmed.contains(" PASSED [") && trimmed.ends_with("%]"))
+        || trimmed.starts_with("--- PASS")
+        || (trimmed.starts_with("ok  ") && trimmed.contains('\t'))
+        || trimmed.starts_with("✓ "))
+        && !is_critical_signal_line(trimmed)
 }
 
 /// Deterministic CLI noise compressor: folds verbose build/test chatter and exact duplicates
@@ -151,7 +194,9 @@ pub fn fold_compact(input: &str) -> String {
         return String::new();
     }
 
-    let mut out: Vec<String> = Vec::with_capacity(raw_lines.len());
+    let mut out = String::with_capacity(input.len().min(4096));
+    let mut first = true;
+
     let mut i = 0;
     while i < raw_lines.len() {
         let trimmed = raw_lines[i].trim();
@@ -163,10 +208,18 @@ pub fn fold_compact(input: &str) -> String {
             }
             let count = i - start;
             if count > 4 {
-                out.push(format!("[folded {count} build/compile progress lines]"));
+                if !first {
+                    out.push('\n');
+                }
+                first = false;
+                let _ = write!(out, "[folded {count} build/compile progress lines]");
             } else {
                 for l in &raw_lines[start..i] {
-                    out.push((*l).to_string());
+                    if !first {
+                        out.push('\n');
+                    }
+                    first = false;
+                    out.push_str(l);
                 }
             }
             continue;
@@ -179,10 +232,18 @@ pub fn fold_compact(input: &str) -> String {
             }
             let count = i - start;
             if count > 5 {
-                out.push(format!("[folded {count} passing test lines]"));
+                if !first {
+                    out.push('\n');
+                }
+                first = false;
+                let _ = write!(out, "[folded {count} passing test lines]");
             } else {
                 for l in &raw_lines[start..i] {
-                    out.push((*l).to_string());
+                    if !first {
+                        out.push('\n');
+                    }
+                    first = false;
+                    out.push_str(l);
                 }
             }
             continue;
@@ -193,20 +254,25 @@ pub fn fold_compact(input: &str) -> String {
         while i + rep < raw_lines.len() && raw_lines[i + rep] == line {
             rep += 1;
         }
-        out.push(line.to_string());
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        out.push_str(line);
         if rep > 2 {
-            out.push(format!("... [repeated {} more times]", rep - 1));
+            out.push('\n');
+            let _ = write!(out, "... [repeated {} more times]", rep - 1);
         } else if rep == 2 {
-            out.push(line.to_string());
+            out.push('\n');
+            out.push_str(line);
         }
         i += rep;
     }
 
-    let mut joined = out.join("\n");
-    if input.ends_with('\n') && !joined.is_empty() {
-        joined.push('\n');
+    if input.ends_with('\n') && !out.is_empty() {
+        out.push('\n');
     }
-    joined
+    out
 }
 
 pub fn truncate_cmd_header(cmd: &str, max_chars: usize) -> String {
@@ -305,7 +371,7 @@ pub(crate) fn truncate_head_tail_strict(text: &str, max_bytes: usize, note: &str
 }
 
 pub fn cap_mcp_output(text: String, max_bytes: usize) -> String {
-    let cleaned = strip_ansi(&text);
+    let cleaned = strip_ansi_owned(text);
     if max_bytes == 0 || cleaned.len() <= max_bytes {
         return cleaned;
     }
@@ -320,7 +386,8 @@ pub fn cap_mcp_output(text: String, max_bytes: usize) -> String {
 }
 
 fn prepare_run_body(out: &RunOutput, compact: bool) -> String {
-    let mut body = String::new();
+    let extra = if !out.stderr.is_empty() { 16 } else { 2 };
+    let mut body = String::with_capacity(out.stdout.len() + out.stderr.len() + extra);
     if !out.stdout.is_empty() {
         body.push_str(&out.stdout);
         if !body.ends_with('\n') {
@@ -336,7 +403,7 @@ fn prepare_run_body(out: &RunOutput, compact: bool) -> String {
             body.push('\n');
         }
     }
-    let clean = strip_ansi(&body);
+    let clean = strip_ansi_owned(body);
     if compact {
         fold_compact(&clean)
     } else {
@@ -357,23 +424,21 @@ pub fn format_capped_run(out: &RunOutput, max_bytes: usize, compact: bool) -> St
 }
 
 pub fn format_capped_run_measured(out: &RunOutput, max_bytes: usize, compact: bool) -> FormattedOutput {
-    let body = prepare_run_body(out, compact);
+    let mut body = prepare_run_body(out, compact);
     let footer = out.timing_footer();
     let sep_len = usize::from(!body.is_empty() && !body.ends_with('\n'));
     let raw_bytes = body.len() + sep_len + footer.len();
 
-    let un_capped = || -> String {
-        if body.is_empty() {
-            footer.clone()
-        } else if body.ends_with('\n') {
-            format!("{body}{footer}")
-        } else {
-            format!("{body}\n{footer}")
-        }
-    };
-
     if max_bytes == 0 || raw_bytes <= max_bytes {
-        let text = un_capped();
+        let text = if body.is_empty() {
+            footer
+        } else {
+            if !body.ends_with('\n') {
+                body.push('\n');
+            }
+            body.push_str(&footer);
+            body
+        };
         let sent_bytes = text.len();
         return FormattedOutput {
             text,
@@ -386,13 +451,15 @@ pub fn format_capped_run_measured(out: &RunOutput, max_bytes: usize, compact: bo
     let body_budget = max_bytes.saturating_sub(footer.len() + 1);
     let is_web_source = out.source_ref.is_some();
     if body_budget >= 32 {
-        let capped = digest_for_run(out, &body, body_budget);
+        let mut capped = digest_for_run(out, &body, body_budget);
         let assembled = if capped.is_empty() {
             footer.clone()
-        } else if capped.ends_with('\n') {
-            format!("{capped}{footer}")
         } else {
-            format!("{capped}\n{footer}")
+            if !capped.ends_with('\n') {
+                capped.push('\n');
+            }
+            capped.push_str(&footer);
+            capped
         };
         if assembled.len() <= max_bytes {
             let sent_bytes = assembled.len();
@@ -404,8 +471,11 @@ pub fn format_capped_run_measured(out: &RunOutput, max_bytes: usize, compact: bo
             };
         }
     }
-    let full = un_capped();
-    let text = truncate_head_tail_strict(&full, max_bytes, "");
+    if !body.is_empty() && !body.ends_with('\n') {
+        body.push('\n');
+    }
+    body.push_str(&footer);
+    let text = truncate_head_tail_strict(&body, max_bytes, "");
     let sent_bytes = text.len();
     FormattedOutput {
         text,
@@ -446,7 +516,7 @@ fn digest_for_run(out: &RunOutput, body: &str, body_budget: usize) -> String {
             digest::smart_digest(body, body_budget, Some(&src.kind), 0, &hint)
         }
     } else {
-        let cleaned = strip_ansi(body);
+        let cleaned = strip_ansi_cow(body);
         let hint = match save_overflow_file(&cleaned) {
             Ok(p) => JumpHint::SpillFile {
                 path: p.display().to_string(),

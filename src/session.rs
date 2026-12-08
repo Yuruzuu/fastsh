@@ -158,15 +158,15 @@ impl SessionManager {
             None => None,
         };
 
-        let env = runner::cached_process_env();
-        let launch = resolve_session_command(cmd, &resolved_cwd, &env)?;
+        let env = runner::cached_process_env_ref();
+        let launch = resolve_session_command(cmd, &resolved_cwd, env)?;
 
         let mut spawned = match launch {
             SessionLaunch::Direct(program, args) => {
-                runner::spawn_isolated(&program, &args, &resolved_cwd, &env)?
+                runner::spawn_isolated(&program, &args, &resolved_cwd, env)?
             }
             SessionLaunch::Shell(raw_cmd) => {
-                runner::spawn_shell_command(&raw_cmd, &resolved_cwd, &env)?
+                runner::spawn_shell_command(&raw_cmd, &resolved_cwd, env)?
             }
         };
         let pid = spawned.pid;

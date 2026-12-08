@@ -254,15 +254,17 @@ impl FastshMcp {
         {
             Ok(out) => {
                 let measured = output::format_capped_run_measured(&out, cap, compact);
-                let ev = metrics::build_run_event(
-                    &self.client(),
-                    "run",
-                    &args.cmd,
-                    args.cwd.as_deref(),
-                    &out,
-                    &measured,
-                );
-                metrics::record_event(&ev);
+                if metrics::metrics_enabled() {
+                    let ev = metrics::build_run_event(
+                        &self.client(),
+                        "run",
+                        &args.cmd,
+                        args.cwd.as_deref(),
+                        &out,
+                        &measured,
+                    );
+                    metrics::record_event(&ev);
+                }
                 if out.exit_code != 0 {
                     Ok(CallToolResult::error(vec![ContentBlock::text(measured.text)]))
                 } else {
@@ -321,8 +323,10 @@ impl FastshMcp {
         )
         .await;
         let measured = output::format_budgeted_batch_measured(&batch_out, &jobs, budget, compact);
-        let ev = metrics::build_batch_event(&self.client(), "batch", &jobs, &batch_out, &measured);
-        metrics::record_event(&ev);
+        if metrics::metrics_enabled() {
+            let ev = metrics::build_batch_event(&self.client(), "batch", &jobs, &batch_out, &measured);
+            metrics::record_event(&ev);
+        }
         let all_failed = !batch_out.results.is_empty()
             && batch_out.results.iter().all(|r| match r {
                 Ok(o) => o.exit_code != 0,
@@ -399,43 +403,50 @@ impl FastshMcp {
         .await;
 
         let elapsed_ms = t0.elapsed().as_millis() as u64;
+        let record_metrics = metrics::metrics_enabled();
         match res {
             Ok(Ok(text)) => {
-                let ev = metrics::build_session_event(
-                    &self.client(),
-                    &action_name,
-                    action_cwd.as_deref(),
-                    elapsed_ms,
-                    text.len() as u64,
-                    false,
-                );
-                metrics::record_event(&ev);
+                if record_metrics {
+                    let ev = metrics::build_session_event(
+                        &self.client(),
+                        &action_name,
+                        action_cwd.as_deref(),
+                        elapsed_ms,
+                        text.len() as u64,
+                        false,
+                    );
+                    metrics::record_event(&ev);
+                }
                 Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
             }
             Ok(Err(err)) => {
                 let msg = format!("{err}\n[0ms · error]");
-                let ev = metrics::build_session_event(
-                    &self.client(),
-                    &action_name,
-                    action_cwd.as_deref(),
-                    elapsed_ms,
-                    msg.len() as u64,
-                    true,
-                );
-                metrics::record_event(&ev);
+                if record_metrics {
+                    let ev = metrics::build_session_event(
+                        &self.client(),
+                        &action_name,
+                        action_cwd.as_deref(),
+                        elapsed_ms,
+                        msg.len() as u64,
+                        true,
+                    );
+                    metrics::record_event(&ev);
+                }
                 Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
             }
             Err(e) => {
                 let msg = format!("session task error: {e}\n[0ms · error]");
-                let ev = metrics::build_session_event(
-                    &self.client(),
-                    &action_name,
-                    action_cwd.as_deref(),
-                    elapsed_ms,
-                    msg.len() as u64,
-                    true,
-                );
-                metrics::record_event(&ev);
+                if record_metrics {
+                    let ev = metrics::build_session_event(
+                        &self.client(),
+                        &action_name,
+                        action_cwd.as_deref(),
+                        elapsed_ms,
+                        msg.len() as u64,
+                        true,
+                    );
+                    metrics::record_event(&ev);
+                }
                 Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
             }
         }
@@ -484,26 +495,6 @@ fn main() -> anyhow::Result<()> {
     }
 
     let cli = Cli::parse();
-    if let Some(Commands::Hook { host }) = cli.command {
-        match install::run_hook(&host) {
-            Ok(out) => {
-                println!("{out}");
-                return Ok(());
-            }
-            Err(e) => {
-                eprintln!("hook error: {e}");
-                std::process::exit(1);
-            }
-        }
-    }
-
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(async_main(cli))
-}
-
-async fn async_main(cli: Cli) -> anyhow::Result<()> {
     let Some(cmd) = cli.command else {
         use clap::CommandFactory;
         Cli::command().print_help()?;
@@ -511,38 +502,132 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         return Ok(());
     };
 
-    if cfg!(target_os = "macos") && matches!(cmd, Commands::Install { .. } | Commands::Uninstall { .. }) {
+    if cfg!(target_os = "macos")
+        && matches!(cmd, Commands::Install { .. } | Commands::Uninstall { .. })
+    {
         anyhow::bail!("automatic setup is available on Windows; on macOS register `fastsh mcp` in your client settings");
     }
 
     match cmd {
+        Commands::Hook { host } => match install::run_hook(&host) {
+            Ok(out) => {
+                println!("{out}");
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("hook error: {e}");
+                std::process::exit(1);
+            }
+        },
+        Commands::Install {
+            dry_run,
+            root,
+            with_rules,
+            no_hooks,
+        } => {
+            match install::run_install_opts(dry_run, root.as_deref(), with_rules, no_hooks) {
+                Ok(msg) => println!("{msg}"),
+                Err(e) => {
+                    eprintln!("install error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            Ok(())
+        }
+        Commands::Uninstall { dry_run } => {
+            match install::run_uninstall(dry_run) {
+                Ok(msg) => println!("{msg}"),
+                Err(e) => {
+                    eprintln!("uninstall error: {e}");
+                    std::process::exit(1);
+                }
+            }
+            Ok(())
+        }
+        Commands::Stats { window, json } => {
+            let events = metrics::read_events_from_path(&metrics::metrics_path());
+            let agents = install::inspect_agent_status();
+            let snap = metrics::aggregate(
+                &events,
+                metrics::TimeWindow::parse(&window),
+                None,
+                None,
+                agents,
+                metrics::now_unix_ms(),
+            );
+            if json {
+                println!("{}", serde_json::to_string_pretty(&snap)?);
+            } else {
+                print!("{}", metrics::format_stats_cli(&snap));
+            }
+            Ok(())
+        }
+        Commands::Ui {
+            port,
+            no_open,
+            browser,
+        } => {
+            ui::run_ui_server(port, no_open, browser, None)?;
+            Ok(())
+        }
         Commands::Run {
             cmd,
             cwd,
             timeout_ms,
         } => {
+            // One-shot CLI command exits immediately; avoid starting background directory watchers.
+            workspace_cache::global().set_enabled(false);
             let resolved_root = resolve_cli_root(None)?;
-            let out = shell::run_command_with_root(&cmd, cwd.as_deref(), timeout_ms, resolved_root.as_deref()).await?;
-            let formatted_text = out.format_output();
-            let measured = output::FormattedOutput {
-                text: formatted_text.clone(),
-                raw_bytes: out.stdout.len() + out.stderr.len(),
-                sent_bytes: formatted_text.len(),
-                spilled: false,
-            };
-            metrics::record_event(&metrics::build_run_event(
-                "cli",
-                "cli",
+            let out = if let Some(direct) = shell::try_run_direct_sync(
                 &cmd,
                 cwd.as_deref(),
-                &out,
-                &measured,
-            ));
+                timeout_ms,
+                resolved_root.as_deref(),
+            )? {
+                direct
+            } else {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(shell::run_command_with_root(
+                        &cmd,
+                        cwd.as_deref(),
+                        timeout_ms,
+                        resolved_root.as_deref(),
+                    ))?
+            };
+            let formatted_text = out.format_output();
+            if metrics::metrics_enabled() {
+                let measured = output::FormattedOutput {
+                    text: formatted_text.clone(),
+                    raw_bytes: out.stdout.len() + out.stderr.len(),
+                    sent_bytes: formatted_text.len(),
+                    spilled: false,
+                };
+                metrics::record_event(&metrics::build_run_event(
+                    "cli",
+                    "cli",
+                    &cmd,
+                    cwd.as_deref(),
+                    &out,
+                    &measured,
+                ));
+            }
             println!("{formatted_text}");
             if out.exit_code != 0 {
                 std::process::exit(out.exit_code);
             }
+            Ok(())
         }
+        async_cmd => tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?
+            .block_on(async_main(async_cmd)),
+    }
+}
+
+async fn async_main(cmd: Commands) -> anyhow::Result<()> {
+    match cmd {
         Commands::Batch {
             cmds,
             cwd,
@@ -596,19 +681,21 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             }
             let batch_out = shell::run_batch_with_root(jobs.clone(), max_concurrency, resolved_root.as_deref()).await;
             let formatted_text = batch_out.format_output(&jobs);
-            let measured = output::FormattedOutput {
-                text: formatted_text.clone(),
-                raw_bytes: formatted_text.len(),
-                sent_bytes: formatted_text.len(),
-                spilled: false,
-            };
-            metrics::record_event(&metrics::build_batch_event(
-                "cli",
-                "batch",
-                &jobs,
-                &batch_out,
-                &measured,
-            ));
+            if metrics::metrics_enabled() {
+                let measured = output::FormattedOutput {
+                    text: formatted_text.clone(),
+                    raw_bytes: formatted_text.len(),
+                    sent_bytes: formatted_text.len(),
+                    spilled: false,
+                };
+                metrics::record_event(&metrics::build_batch_event(
+                    "cli",
+                    "batch",
+                    &jobs,
+                    &batch_out,
+                    &measured,
+                ));
+            }
             println!("{formatted_text}");
             let mut exit_code = 0i32;
             for r in &batch_out.results {
@@ -633,26 +720,6 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Commands::Doctor => {
             println!("{}", session::run_doctor().await);
         }
-        Commands::Install {
-            dry_run,
-            root,
-            with_rules,
-            no_hooks,
-        } => match install::run_install_opts(dry_run, root.as_deref(), with_rules, no_hooks) {
-            Ok(msg) => println!("{msg}"),
-            Err(e) => {
-                eprintln!("install error: {e}");
-                std::process::exit(1);
-            }
-        },
-        Commands::Uninstall { dry_run } => match install::run_uninstall(dry_run) {
-            Ok(msg) => println!("{msg}"),
-            Err(e) => {
-                eprintln!("uninstall error: {e}");
-                std::process::exit(1);
-            }
-        },
-        Commands::Hook { .. } => unreachable!("handled cleanly before runtime startup"),
         Commands::Mcp { root } => {
             let resolved_root = resolve_cli_root(root)?;
             let service = FastshMcp::new(resolved_root)
@@ -660,26 +727,12 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 .await?;
             service.waiting().await?;
         }
-        Commands::Stats { window, json } => {
-            let events = metrics::read_events_from_path(&metrics::metrics_path());
-            let agents = install::inspect_agent_status();
-            let snap = metrics::aggregate(
-                &events,
-                metrics::TimeWindow::parse(&window),
-                None,
-                None,
-                agents,
-                metrics::now_unix_ms(),
-            );
-            if json {
-                println!("{}", serde_json::to_string_pretty(&snap)?);
-            } else {
-                print!("{}", metrics::format_stats_cli(&snap));
-            }
-        }
-        Commands::Ui { port, no_open, browser } => {
-            ui::run_ui_server(port, no_open, browser, None)?;
-        }
+        Commands::Run { .. }
+        | Commands::Hook { .. }
+        | Commands::Install { .. }
+        | Commands::Uninstall { .. }
+        | Commands::Stats { .. }
+        | Commands::Ui { .. } => unreachable!("handled cleanly before runtime startup"),
     }
 
     Ok(())

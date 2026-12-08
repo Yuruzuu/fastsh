@@ -1,11 +1,13 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aho_corasick::AhoCorasick;
@@ -472,19 +474,14 @@ pub fn check_path_within_root(root: &Path, candidate: &Path) -> Result<PathBuf, 
 /// Resolves an optional `cwd` string without `\\?\` verbatim prefixes.
 pub fn resolve_cwd(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
     let base = std::env::current_dir()?;
-    let target = match cwd {
+    match cwd {
         Some(raw) if !raw.trim().is_empty() => {
             let p = normalize_path(raw);
-            if p.is_absolute() {
-                p
-            } else {
-                base.join(p)
-            }
+            let target = if p.is_absolute() { p } else { base.join(p) };
+            Ok(std::path::absolute(&target)?)
         }
-        _ => base,
-    };
-    let abs = std::path::absolute(&target)?;
-    Ok(abs)
+        _ => Ok(base),
+    }
 }
 
 pub(crate) fn resolve_arg_path(cwd: &Path, raw: &str) -> PathBuf {
@@ -500,7 +497,7 @@ pub(crate) fn resolve_arg_path(cwd: &Path, raw: &str) -> PathBuf {
 /// Normalizes `/f/...`, `/dev/null`, and `F:\...` tokens inside a POSIX command string
 /// before passing it to `deno_task_shell::parser::parse`.
 #[cfg(windows)]
-pub fn preprocess_command(cmd: &str) -> String {
+pub fn preprocess_command(cmd: &str) -> Cow<'_, str> {
     let bytes = cmd.as_bytes();
     let mut out = String::with_capacity(cmd.len() + 8);
     let mut i = 0;
@@ -619,12 +616,12 @@ pub fn preprocess_command(cmd: &str) -> String {
         i += ch_len;
     }
 
-    out
+    Cow::Owned(out)
 }
 
 #[cfg(target_os = "macos")]
-pub fn preprocess_command(cmd: &str) -> String {
-    cmd.to_owned()
+pub fn preprocess_command(cmd: &str) -> Cow<'_, str> {
+    Cow::Borrowed(cmd)
 }
 
 pub fn is_builtin_name(name: &str) -> bool {
@@ -727,6 +724,8 @@ type SharedCachedByteRecords = Arc<Mutex<Vec<CachedByteRecord>>>;
 #[derive(Default)]
 struct AstWalkInfo {
     has_builtin: bool,
+    has_dynamic_cmd: bool,
+    used_builtins: HashSet<String>,
     externals: Vec<String>,
     builtin_aliases: HashSet<String>,
     fetch_pipes: Vec<FetchPipeSpec>,
@@ -937,6 +936,7 @@ fn collect_command(
                         if name != lower {
                             info.builtin_aliases.insert(name.clone());
                         }
+                        info.used_builtins.insert(lower.clone());
                         if let Some(r) = root {
                             if lower == "export" {
                                 for arg_w in simple.args.iter().skip(1) {
@@ -977,6 +977,7 @@ fn collect_command(
                         info.externals.push(name);
                     }
                 } else {
+                    info.has_dynamic_cmd = true;
                     info.sim_cwd = None;
                 }
             }
@@ -1084,64 +1085,97 @@ fn literal_word_text(word: &parser::Word) -> Option<String> {
     Some(s)
 }
 
-fn build_custom_commands(
+fn make_builtin_command(
+    name: &str,
     ctx: &ExecCtx,
     info: &AstWalkInfo,
-    deadline: Option<Instant>,
-) -> HashMap<String, Rc<dyn ShellCommand>> {
-    let mut map: HashMap<String, Rc<dyn ShellCommand>> = HashMap::new();
-    map.insert("rg".to_string(), Rc::new(SearchCommand { is_rg: true, ctx: ctx.clone() }));
-    map.insert("grep".to_string(), Rc::new(SearchCommand { is_rg: false, ctx: ctx.clone() }));
-    map.insert("fd".to_string(), Rc::new(FdCommand { ctx: ctx.clone() }));
-    map.insert("find".to_string(), Rc::new(FindCommand { ctx: ctx.clone() }));
-    map.insert("ls".to_string(), Rc::new(LsCommand { ctx: ctx.clone() }));
-    map.insert("cat".to_string(), Rc::new(CatCommand { ctx: ctx.clone() }));
-    map.insert("head".to_string(), Rc::new(HeadCommand { ctx: ctx.clone() }));
-    map.insert("tail".to_string(), Rc::new(TailCommand { ctx: ctx.clone() }));
-    map.insert("wc".to_string(), Rc::new(WcCommand { ctx: ctx.clone() }));
-    map.insert("sort".to_string(), Rc::new(SortCommand { ctx: ctx.clone() }));
-    map.insert("uniq".to_string(), Rc::new(UniqCommand { ctx: ctx.clone() }));
-    map.insert("sed".to_string(), Rc::new(SedCommand { ctx: ctx.clone() }));
-    map.insert("diff".to_string(), Rc::new(DiffCommand { ctx: ctx.clone() }));
-    map.insert("[".to_string(), Rc::new(BracketTestCommand { stats: ctx.stats.clone() }));
-    map.insert("cut".to_string(), Rc::new(CutCommand { ctx: ctx.clone() }));
-    map.insert("tr".to_string(), Rc::new(TrCommand { stats: ctx.stats.clone() }));
-    map.insert("tee".to_string(), Rc::new(TeeCommand { ctx: ctx.clone() }));
-    map.insert("xargs".to_string(), Rc::new(XargsCommand { ctx: ctx.clone() }));
-    map.insert("nl".to_string(), Rc::new(NlCommand { ctx: ctx.clone() }));
-    map.insert("stat".to_string(), Rc::new(StatCommand { ctx: ctx.clone() }));
-    map.insert("du".to_string(), Rc::new(DuCommand { ctx: ctx.clone() }));
-    map.insert("basename".to_string(), Rc::new(PathUtilCommand { ctx: ctx.clone(), kind: PathUtilKind::Basename }));
-    map.insert("dirname".to_string(), Rc::new(PathUtilCommand { ctx: ctx.clone(), kind: PathUtilKind::Dirname }));
-    map.insert("realpath".to_string(), Rc::new(PathUtilCommand { ctx: ctx.clone(), kind: PathUtilKind::Realpath }));
-    map.insert("touch".to_string(), Rc::new(TouchCommand { ctx: ctx.clone() }));
-    map.insert("printf".to_string(), Rc::new(PrintfCommand { stats: ctx.stats.clone() }));
-    map.insert("which".to_string(), Rc::new(WhichCommand { stats: ctx.stats.clone() }));
-    map.insert("env".to_string(), Rc::new(EnvCommand { ctx: ctx.clone() }));
-    map.insert("fold".to_string(), Rc::new(FoldCommand { ctx: ctx.clone() }));
-    map.insert("compact".to_string(), Rc::new(CompactCommand { ctx: ctx.clone() }));
-    map.insert("awk".to_string(), Rc::new(AwkCommand { ctx: ctx.clone() }));
-    map.insert("jq".to_string(), Rc::new(JqCommand { ctx: ctx.clone() }));
-    map.insert("iconv".to_string(), Rc::new(IconvCommand { ctx: ctx.clone() }));
-    map.insert("outline".to_string(), Rc::new(OutlineCommand { ctx: ctx.clone() }));
-    map.insert("slice".to_string(), Rc::new(SliceCommand { ctx: ctx.clone() }));
-    map.insert(
-        "fetch".to_string(),
-        Rc::new(FetchCommand {
+) -> Option<Rc<dyn ShellCommand>> {
+    Some(match name {
+        "rg" => Rc::new(SearchCommand { is_rg: true, ctx: ctx.clone() }),
+        "grep" => Rc::new(SearchCommand { is_rg: false, ctx: ctx.clone() }),
+        "fd" => Rc::new(FdCommand { ctx: ctx.clone() }),
+        "find" => Rc::new(FindCommand { ctx: ctx.clone() }),
+        "ls" => Rc::new(LsCommand { ctx: ctx.clone() }),
+        "cat" => Rc::new(CatCommand { ctx: ctx.clone() }),
+        "head" => Rc::new(HeadCommand { ctx: ctx.clone() }),
+        "tail" => Rc::new(TailCommand { ctx: ctx.clone() }),
+        "wc" => Rc::new(WcCommand { ctx: ctx.clone() }),
+        "sort" => Rc::new(SortCommand { ctx: ctx.clone() }),
+        "uniq" => Rc::new(UniqCommand { ctx: ctx.clone() }),
+        "sed" => Rc::new(SedCommand { ctx: ctx.clone() }),
+        "diff" => Rc::new(DiffCommand { ctx: ctx.clone() }),
+        "[" => Rc::new(BracketTestCommand { stats: ctx.stats.clone() }),
+        "cut" => Rc::new(CutCommand { ctx: ctx.clone() }),
+        "tr" => Rc::new(TrCommand { stats: ctx.stats.clone() }),
+        "tee" => Rc::new(TeeCommand { ctx: ctx.clone() }),
+        "xargs" => Rc::new(XargsCommand { ctx: ctx.clone() }),
+        "nl" => Rc::new(NlCommand { ctx: ctx.clone() }),
+        "stat" => Rc::new(StatCommand { ctx: ctx.clone() }),
+        "du" => Rc::new(DuCommand { ctx: ctx.clone() }),
+        "basename" => Rc::new(PathUtilCommand { ctx: ctx.clone(), kind: PathUtilKind::Basename }),
+        "dirname" => Rc::new(PathUtilCommand { ctx: ctx.clone(), kind: PathUtilKind::Dirname }),
+        "realpath" => Rc::new(PathUtilCommand { ctx: ctx.clone(), kind: PathUtilKind::Realpath }),
+        "touch" => Rc::new(TouchCommand { ctx: ctx.clone() }),
+        "printf" => Rc::new(PrintfCommand { stats: ctx.stats.clone() }),
+        "which" => Rc::new(WhichCommand { stats: ctx.stats.clone() }),
+        "env" => Rc::new(EnvCommand { ctx: ctx.clone() }),
+        "fold" => Rc::new(FoldCommand { ctx: ctx.clone() }),
+        "compact" => Rc::new(CompactCommand { ctx: ctx.clone() }),
+        "awk" => Rc::new(AwkCommand { ctx: ctx.clone() }),
+        "jq" => Rc::new(JqCommand { ctx: ctx.clone() }),
+        "iconv" => Rc::new(IconvCommand { ctx: ctx.clone() }),
+        "outline" => Rc::new(OutlineCommand { ctx: ctx.clone() }),
+        "slice" => Rc::new(SliceCommand { ctx: ctx.clone() }),
+        "fetch" => Rc::new(FetchCommand {
             ctx: ctx.clone(),
             fetch_pipes: Arc::new(info.fetch_pipes.clone()),
             has_unpiped_fetch: info.has_unpiped_fetch,
             is_single_fetch: info.is_single_fetch,
         }),
-    );
-    map.insert("websearch".to_string(), Rc::new(WebsearchCommand { stats: ctx.stats.clone() }));
-    map.insert("mkdir".to_string(), Rc::new(GuardedMkdirCommand { ctx: ctx.clone() }));
-    map.insert("rm".to_string(), Rc::new(GuardedRmCommand { ctx: ctx.clone() }));
-    map.insert("cp".to_string(), Rc::new(GuardedCpCommand { ctx: ctx.clone() }));
-    map.insert("mv".to_string(), Rc::new(GuardedMvCommand { ctx: ctx.clone() }));
-    map.insert("unset".to_string(), Rc::new(WindowsUnsetCommand { stats: ctx.stats.clone() }));
-    if let Some(ref root_dir) = ctx.root {
-        map.insert("cd".to_string(), Rc::new(GuardedCdCommand { stats: ctx.stats.clone(), root: root_dir.clone() }));
+        "websearch" => Rc::new(WebsearchCommand { stats: ctx.stats.clone() }),
+        "mkdir" => Rc::new(GuardedMkdirCommand { ctx: ctx.clone() }),
+        "rm" => Rc::new(GuardedRmCommand { ctx: ctx.clone() }),
+        "cp" => Rc::new(GuardedCpCommand { ctx: ctx.clone() }),
+        "mv" => Rc::new(GuardedMvCommand { ctx: ctx.clone() }),
+        "unset" => Rc::new(WindowsUnsetCommand { stats: ctx.stats.clone() }),
+        "cd" => {
+            let root_dir = ctx.root.as_ref()?;
+            Rc::new(GuardedCdCommand { stats: ctx.stats.clone(), root: root_dir.clone() })
+        }
+        _ => return None,
+    })
+}
+
+const ALL_CUSTOM_BUILTINS: &[&str] = &[
+    "rg", "grep", "fd", "find", "ls", "cat", "head", "tail", "wc", "sort", "uniq", "sed", "diff",
+    "[", "cut", "tr", "tee", "xargs", "nl", "stat", "du", "basename", "dirname", "realpath",
+    "touch", "printf", "which", "env", "fold", "compact", "awk", "jq", "iconv", "outline", "slice",
+    "fetch", "websearch", "mkdir", "rm", "cp", "mv", "unset", "cd",
+];
+
+fn build_custom_commands(
+    ctx: &ExecCtx,
+    info: &AstWalkInfo,
+    deadline: Option<Instant>,
+) -> HashMap<String, Rc<dyn ShellCommand>> {
+    let cap = if info.has_dynamic_cmd {
+        ALL_CUSTOM_BUILTINS.len() + info.externals.len() + info.builtin_aliases.len()
+    } else {
+        info.used_builtins.len() + info.externals.len() + info.builtin_aliases.len()
+    };
+    let mut map: HashMap<String, Rc<dyn ShellCommand>> = HashMap::with_capacity(cap);
+    if info.has_dynamic_cmd {
+        for &name in ALL_CUSTOM_BUILTINS {
+            if let Some(cmd) = make_builtin_command(name, ctx, info) {
+                map.insert(name.to_string(), cmd);
+            }
+        }
+    } else {
+        for name in &info.used_builtins {
+            if let Some(cmd) = make_builtin_command(name, ctx, info) {
+                map.insert(name.clone(), cmd);
+            }
+        }
     }
     for alias in &info.builtin_aliases {
         let lower = alias.to_ascii_lowercase();
@@ -1731,10 +1765,237 @@ fn literal_simple_command(list: &SequentialList) -> Option<(String, Vec<String>)
     Some((args.remove(0), args))
 }
 
-async fn try_direct_builtin(
+fn build_run_output_from_stats(
+    start: Instant,
+    stdout: String,
+    stderr: String,
+    exit_code: i32,
+    used_builtin: bool,
+    stats: &ExecStats,
+) -> RunOutput {
+    let elapsed = start.elapsed();
+    RunOutput {
+        stdout,
+        stderr,
+        exit_code,
+        elapsed_ms: elapsed.as_millis(),
+        elapsed_us: elapsed.as_micros(),
+        used_builtin,
+        used_external: stats.used_external.load(Ordering::Relaxed),
+        reaped_helpers: stats.reaped_helpers.load(Ordering::Relaxed),
+        timed_out: stats.timed_out.load(Ordering::Relaxed),
+        web_tag: stats.web_tag.lock().ok().and_then(|g| g.clone()),
+        hint: stats.hint.lock().ok().and_then(|g| g.clone()),
+        source_ref: stats.source_ref.lock().ok().and_then(|g| g.clone()),
+        web_raw_bytes: stats.web_raw_bytes.load(Ordering::Relaxed),
+        web_hits: stats.web_hits.load(Ordering::Relaxed),
+        web_cached_hits: stats.web_cached_hits.load(Ordering::Relaxed),
+    }
+}
+
+fn can_direct_builtin(name: &str, lower: &str, args: &[String]) -> bool {
+    is_fast_builtin(lower)
+        && !(matches!(lower, "echo" | "true" | "false" | ":" | "pwd") && name != lower)
+        && !(lower == "pwd" && args.iter().any(|a| a.starts_with('-')))
+}
+
+fn run_direct_external_sync(
+    name: &str,
+    args: &[String],
+    cwd: &Path,
+    extra_env: Option<&HashMap<OsString, OsString>>,
+    deadline: Option<Instant>,
+    start: Instant,
+) -> RunOutput {
+    let owned_env;
+    let env_ref: &HashMap<OsString, OsString> = match extra_env {
+        Some(extra) if !extra.is_empty() => {
+            let mut m = runner::cached_process_env();
+            for (k, v) in extra {
+                #[cfg(windows)]
+                {
+                    let stale_key = m
+                        .keys()
+                        .find(|existing| {
+                            existing
+                                .to_string_lossy()
+                                .eq_ignore_ascii_case(&k.to_string_lossy())
+                        })
+                        .cloned();
+                    if let Some(sk) = stale_key {
+                        m.remove(&sk);
+                    }
+                }
+                m.insert(k.clone(), v.clone());
+            }
+            owned_env = m;
+            &owned_env
+        }
+        _ => runner::cached_process_env_ref(),
+    };
+
+    let exe = match runner::resolve_executable(OsStr::new(name), cwd, env_ref) {
+        Ok(p) => p,
+        Err(msg) => {
+            let code = if msg.contains("command not found") { 127 } else { 1 };
+            let elapsed = start.elapsed();
+            return RunOutput {
+                stdout: String::new(),
+                stderr: format!("{msg}\n"),
+                exit_code: code,
+                elapsed_ms: elapsed.as_millis(),
+                elapsed_us: elapsed.as_micros(),
+                used_builtin: false,
+                used_external: true,
+                reaped_helpers: 0,
+                timed_out: false,
+                web_tag: None,
+                hint: None,
+                source_ref: None,
+                web_raw_bytes: 0,
+                web_hits: 0,
+                web_cached_hits: 0,
+            };
+        }
+    };
+
+    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let abort_flag = AtomicBool::new(false);
+    match runner::run_external::<io::Empty>(
+        &exe,
+        &os_args,
+        cwd,
+        env_ref,
+        None,
+        deadline,
+        &abort_flag,
+        None,
+    ) {
+        Ok(ext) => {
+            let elapsed = start.elapsed();
+            RunOutput {
+                stdout: String::from_utf8_lossy(&ext.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&ext.stderr).into_owned(),
+                exit_code: ext.exit_code,
+                elapsed_ms: elapsed.as_millis(),
+                elapsed_us: elapsed.as_micros(),
+                used_builtin: false,
+                used_external: true,
+                reaped_helpers: ext.reaped_helpers,
+                timed_out: ext.timed_out,
+                web_tag: None,
+                hint: None,
+                source_ref: None,
+                web_raw_bytes: 0,
+                web_hits: 0,
+                web_cached_hits: 0,
+            }
+        }
+        Err(msg) => {
+            let elapsed = start.elapsed();
+            RunOutput {
+                stdout: String::new(),
+                stderr: format!("{msg}\n"),
+                exit_code: 1,
+                elapsed_ms: elapsed.as_millis(),
+                elapsed_us: elapsed.as_micros(),
+                used_builtin: false,
+                used_external: true,
+                reaped_helpers: 0,
+                timed_out: false,
+                web_tag: None,
+                hint: None,
+                source_ref: None,
+                web_raw_bytes: 0,
+                web_hits: 0,
+                web_cached_hits: 0,
+            }
+        }
+    }
+}
+
+/// Synchronous direct fast path for single-shot CLI `fastsh run` so simple commands
+/// execute without starting a Tokio runtime.
+pub fn try_run_direct_sync(
+    cmd: &str,
+    cwd: Option<&str>,
+    timeout_ms: Option<u64>,
+    root: Option<&Path>,
+) -> anyhow::Result<Option<RunOutput>> {
+    let start = Instant::now();
+    let root_owned = root
+        .map(|r| canonicalize_clean(r).map_err(|_| blocked_root_err()))
+        .transpose()
+        .map_err(anyhow::Error::msg)?;
+    let resolved_cwd = match (&root_owned, cwd) {
+        (Some(r), None) => r.clone(),
+        (Some(r), Some(raw)) if raw.trim().is_empty() => r.clone(),
+        (Some(r), Some(raw)) => {
+            let candidate = resolve_arg_path(r, raw);
+            match check_path_within_root_access(r, &candidate, PathAccess::Read) {
+                Ok(ok_path) => ok_path,
+                Err(msg) => return Ok(Some(quick_error_output(start, &msg, 1))),
+            }
+        }
+        (None, _) => resolve_cwd(cwd)?,
+    };
+    if root_owned.is_some() && !resolved_cwd.is_dir() {
+        return Ok(Some(quick_error_output(
+            start,
+            &format!("cwd is not an existing directory: {}", resolved_cwd.display()),
+            1,
+        )));
+    }
+
+    let normalized_cmd = preprocess_command(cmd);
+    let list = parser::parse(&normalized_cmd)
+        .map_err(|e| anyhow::anyhow!("shell parse error: {e}"))?;
+
+    let Some((name, args)) = literal_simple_command(&list) else {
+        return Ok(None);
+    };
+    let lower = name.to_ascii_lowercase();
+    if can_direct_builtin(&name, &lower, &args) {
+        if timeout_ms.is_some() && !is_instant_builtin(&lower) {
+            return Ok(None);
+        }
+        let stats = Arc::new(ExecStats::default());
+        stats.used_builtin.store(true, Ordering::Relaxed);
+        let ctx = ExecCtx {
+            stats: stats.clone(),
+            root: root_owned,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        let (exit_code, stdout, stderr, used_external) =
+            dispatch_subcommand(&lower, &args, &resolved_cwd, &HashMap::new(), &ctx);
+        if used_external {
+            stats.used_external.store(true, Ordering::Relaxed);
+        }
+        return Ok(Some(build_run_output_from_stats(
+            start, stdout, stderr, exit_code, true, &stats,
+        )));
+    }
+    if !is_builtin_name(&name) {
+        let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+        return Ok(Some(run_direct_external_sync(
+            &name,
+            &args,
+            &resolved_cwd,
+            None,
+            deadline,
+            start,
+        )));
+    }
+    Ok(None)
+}
+
+async fn try_direct_simple(
     list: &SequentialList,
     cwd: &Path,
+    timeout_ms: Option<u64>,
     root: Option<&Path>,
+    extra_env: Option<&HashMap<OsString, OsString>>,
     allowed_read_files: &Arc<Vec<PathBuf>>,
     start: Instant,
 ) -> anyhow::Result<Option<RunOutput>> {
@@ -1742,49 +2003,61 @@ async fn try_direct_builtin(
         return Ok(None);
     };
     let lower = name.to_ascii_lowercase();
-    // deno looks up echo/pwd/true/false/: case-sensitively. Unknown pwd flags stay there.
-    if !is_fast_builtin(&lower)
-        || (matches!(lower.as_str(), "echo" | "true" | "false" | ":" | "pwd") && name != lower)
-        || (lower == "pwd" && args.iter().any(|a| a.starts_with('-')))
-    {
-        return Ok(None);
+    let has_extra_env = extra_env.is_some_and(|env| !env.is_empty());
+
+    if !has_extra_env && can_direct_builtin(&name, &lower, &args) {
+        let stats = Arc::new(ExecStats::default());
+        stats.used_builtin.store(true, Ordering::Relaxed);
+        let ctx = ExecCtx {
+            stats: stats.clone(),
+            root: root.map(|p| p.to_path_buf()),
+            abort_event: None,
+            allowed_read_files: Arc::clone(allowed_read_files),
+        };
+        let (exit_code, stdout, stderr, used_external) = if is_instant_builtin(&lower) {
+            dispatch_subcommand(&lower, &args, cwd, &HashMap::new(), &ctx)
+        } else {
+            let cwd_owned = cwd.to_path_buf();
+            let lower_owned = lower.clone();
+            let ctx_owned = ctx.clone();
+            let join = tokio::task::spawn_blocking(move || {
+                dispatch_subcommand(&lower_owned, &args, &cwd_owned, &HashMap::new(), &ctx_owned)
+            });
+            if let Some(ms) = timeout_ms {
+                match tokio::time::timeout(Duration::from_millis(ms), join).await {
+                    Ok(res) => res.map_err(|e| anyhow::anyhow!("direct builtin task failed: {e}"))?,
+                    Err(_) => {
+                        stats.timed_out.store(true, Ordering::Relaxed);
+                        stats.abort_flag.store(true, Ordering::Relaxed);
+                        (124, String::new(), String::new(), false)
+                    }
+                }
+            } else {
+                join.await
+                    .map_err(|e| anyhow::anyhow!("direct builtin task failed: {e}"))?
+            }
+        };
+        if used_external {
+            stats.used_external.store(true, Ordering::Relaxed);
+        }
+        return Ok(Some(build_run_output_from_stats(
+            start, stdout, stderr, exit_code, true, &stats,
+        )));
     }
-    let stats = Arc::new(ExecStats::default());
-    stats.used_builtin.store(true, Ordering::Relaxed);
-    let ctx = ExecCtx {
-        stats: stats.clone(),
-        root: root.map(|p| p.to_path_buf()),
-        abort_event: None,
-        allowed_read_files: Arc::clone(allowed_read_files),
-    };
-    let (exit_code, stdout, stderr, used_external) = if is_instant_builtin(&lower) {
-        dispatch_subcommand(&lower, &args, cwd, &HashMap::new(), &ctx)
-    } else {
+
+    if !is_builtin_name(&name) {
+        let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
         let cwd_owned = cwd.to_path_buf();
-        let lower_owned = lower.clone();
-        let ctx_owned = ctx.clone();
-        tokio::task::spawn_blocking(move || {
-            dispatch_subcommand(&lower_owned, &args, &cwd_owned, &HashMap::new(), &ctx_owned)
+        let extra_owned = extra_env.cloned();
+        let out = tokio::task::spawn_blocking(move || {
+            run_direct_external_sync(&name, &args, &cwd_owned, extra_owned.as_ref(), deadline, start)
         })
         .await
-        .map_err(|e| anyhow::anyhow!("direct builtin task failed: {e}"))?
-    };
-    if used_external {
-        stats.used_external.store(true, Ordering::Relaxed);
+        .map_err(|e| anyhow::anyhow!("direct external task failed: {e}"))?;
+        return Ok(Some(out));
     }
-    let elapsed = start.elapsed();
-    Ok(Some(RunOutput {
-        stdout, stderr, exit_code, used_builtin: true, timed_out: false,
-        elapsed_ms: elapsed.as_millis(), elapsed_us: elapsed.as_micros(),
-        used_external: stats.used_external.load(Ordering::Relaxed),
-        reaped_helpers: stats.reaped_helpers.load(Ordering::Relaxed),
-        web_tag: stats.web_tag.lock().ok().and_then(|g| g.clone()),
-        hint: stats.hint.lock().ok().and_then(|g| g.clone()),
-        source_ref: stats.source_ref.lock().ok().and_then(|g| g.clone()),
-        web_raw_bytes: stats.web_raw_bytes.load(Ordering::Relaxed),
-        web_hits: stats.web_hits.load(Ordering::Relaxed),
-        web_cached_hits: stats.web_cached_hits.load(Ordering::Relaxed),
-    }))
+
+    Ok(None)
 }
 
 async fn run_command_with_root_env_and_files(
@@ -1824,6 +2097,21 @@ async fn run_command_with_root_env_and_files(
     let list = parser::parse(&normalized_cmd)
         .map_err(|e| anyhow::anyhow!("shell parse error: {e}"))?;
 
+    let allowed_read_files = Arc::new(allowed_read_files);
+    if let Some(out) = try_direct_simple(
+        &list,
+        &resolved_cwd,
+        timeout_ms,
+        root_owned.as_deref(),
+        extra_env,
+        &allowed_read_files,
+        start,
+    )
+    .await?
+    {
+        return Ok(out);
+    }
+
     let mut ast_info = AstWalkInfo::default();
     #[cfg(windows)]
     if let Some(extra) = extra_env {
@@ -1834,12 +2122,6 @@ async fn run_command_with_root_env_and_files(
     }
     if let Err(msg) = collect_ast_commands(&list, &resolved_cwd, root_owned.as_deref(), &mut ast_info) {
         return Ok(quick_error_output(start, &msg, 1));
-    }
-    let allowed_read_files = Arc::new(allowed_read_files);
-    if timeout_ms.is_none() && extra_env.is_none_or(|env| env.is_empty()) {
-        if let Some(out) = try_direct_builtin(&list, &resolved_cwd, root_owned.as_deref(), &allowed_read_files, start).await? {
-            return Ok(out);
-        }
     }
     #[cfg(windows)]
     let list = {
@@ -2344,11 +2626,46 @@ pub(crate) fn format_path_display(base: &Path, path: &Path) -> String {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn format_path_display(base: &Path, path: &Path) -> String {
-    let relative = path.strip_prefix(base).unwrap_or(path);
+    let relative = path.strip_prefix(base).unwrap_or_else(|_| {
+        if let Some(rest) = path.to_str().and_then(|p| p.strip_prefix("/private")) {
+            if let Ok(rel) = Path::new(rest).strip_prefix(base) {
+                return rel;
+            }
+        }
+        if let Some(rest) = base.to_str().and_then(|b| b.strip_prefix("/private")) {
+            if let Ok(rel) = path.strip_prefix(Path::new(rest)) {
+                return rel;
+            }
+        }
+        path
+    });
     if relative.as_os_str().is_empty() {
         ".".to_string()
     } else {
         relative.to_string_lossy().into_owned()
+    }
+}
+
+fn cached_tree_display_prefix(cwd: &Path, root: &Path, canon_root: &Path) -> String {
+    let direct = format_path_display(cwd, root);
+    if direct == "." || !Path::new(&direct).is_absolute() {
+        return direct;
+    }
+    if let Ok(canon_cwd) = canonicalize_clean(cwd) {
+        let via_canon = format_path_display(&canon_cwd, canon_root);
+        if via_canon == "." || !Path::new(&via_canon).is_absolute() {
+            return via_canon;
+        }
+    }
+    direct
+}
+
+fn cached_entry_display<'a>(prefix: &str, rel_path: &'a str) -> Cow<'a, str> {
+    if prefix == "." || prefix.is_empty() {
+        Cow::Borrowed(rel_path)
+    } else {
+        let p = prefix.trim_end_matches('/');
+        Cow::Owned(format!("{p}/{rel_path}"))
     }
 }
 
@@ -2442,7 +2759,8 @@ impl ShellCommand for SearchCommand {
             let mut stdin = context.stdin;
 
             let code = tokio::task::spawn_blocking(move || {
-                match run_search_sync(is_rg, &args, &cwd, has_stdin, &mut stdin, Some(&env), &ctx) {
+                let stdin_opt = if has_stdin { Some(&mut stdin) } else { None };
+                match run_search_sync(is_rg, &args, &cwd, stdin_opt, Some(&env), &ctx) {
                     Ok((code, out, err)) => {
                         if !out.is_empty() {
                             let _ = stdout.write_all(out.as_bytes());
@@ -2512,20 +2830,44 @@ impl Sink for SearchSink<'_> {
             let _ = self.matcher.find_iter(line_bytes, |m| {
                 let snip = String::from_utf8_lossy(&line_bytes[m.start()..m.end()]);
                 match (self.prefix_name, self.line_nums) {
-                    (Some(p), true) => self.out.push_str(&format!("{p}:{lnum}:{snip}\n")),
-                    (Some(p), false) => self.out.push_str(&format!("{p}:{snip}\n")),
-                    (None, true) => self.out.push_str(&format!("{lnum}:{snip}\n")),
-                    (None, false) => self.out.push_str(&format!("{snip}\n")),
+                    (Some(p), true) => {
+                        let _ = writeln!(self.out, "{p}:{lnum}:{snip}");
+                    }
+                    (Some(p), false) => {
+                        self.out.push_str(p);
+                        self.out.push(':');
+                        self.out.push_str(&snip);
+                        self.out.push('\n');
+                    }
+                    (None, true) => {
+                        let _ = writeln!(self.out, "{lnum}:{snip}");
+                    }
+                    (None, false) => {
+                        self.out.push_str(&snip);
+                        self.out.push('\n');
+                    }
                 }
                 true
             });
         } else {
             let text = String::from_utf8_lossy(line_bytes);
             match (self.prefix_name, self.line_nums) {
-                (Some(p), true) => self.out.push_str(&format!("{p}:{lnum}:{text}\n")),
-                (Some(p), false) => self.out.push_str(&format!("{p}:{text}\n")),
-                (None, true) => self.out.push_str(&format!("{lnum}:{text}\n")),
-                (None, false) => self.out.push_str(&format!("{text}\n")),
+                (Some(p), true) => {
+                    let _ = writeln!(self.out, "{p}:{lnum}:{text}");
+                }
+                (Some(p), false) => {
+                    self.out.push_str(p);
+                    self.out.push(':');
+                    self.out.push_str(&text);
+                    self.out.push('\n');
+                }
+                (None, true) => {
+                    let _ = writeln!(self.out, "{lnum}:{text}");
+                }
+                (None, false) => {
+                    self.out.push_str(&text);
+                    self.out.push('\n');
+                }
             }
         }
         Ok(true)
@@ -2546,10 +2888,22 @@ impl Sink for SearchSink<'_> {
         let text = String::from_utf8_lossy(line_bytes);
         let lnum = ctx.line_number().unwrap_or(0);
         match (self.prefix_name, self.line_nums) {
-            (Some(p), true) => self.out.push_str(&format!("{p}-{lnum}-{text}\n")),
-            (Some(p), false) => self.out.push_str(&format!("{p}-{text}\n")),
-            (None, true) => self.out.push_str(&format!("{lnum}-{text}\n")),
-            (None, false) => self.out.push_str(&format!("{text}\n")),
+            (Some(p), true) => {
+                let _ = writeln!(self.out, "{p}-{lnum}-{text}");
+            }
+            (Some(p), false) => {
+                self.out.push_str(p);
+                self.out.push('-');
+                self.out.push_str(&text);
+                self.out.push('\n');
+            }
+            (None, true) => {
+                let _ = writeln!(self.out, "{lnum}-{text}");
+            }
+            (None, false) => {
+                self.out.push_str(&text);
+                self.out.push('\n');
+            }
         }
         Ok(true)
     }
@@ -2607,8 +2961,10 @@ fn search_slice_matches(
     Ok((count, out, binary_offset))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_searcher(
     bin_det: BinaryDetection,
+    line_number: bool,
     invert_match: bool,
     before_ctx: usize,
     after_ctx: usize,
@@ -2619,7 +2975,7 @@ fn build_searcher(
     let mut b = SearcherBuilder::new();
     b.binary_detection(bin_det)
         .line_terminator(grep_matcher::LineTerminator::crlf())
-        .line_number(true)
+        .line_number(line_number)
         .invert_match(invert_match)
         .before_context(before_ctx)
         .after_context(after_ctx)
@@ -2629,6 +2985,112 @@ fn build_searcher(
         b.encoding(grep_encoding);
     }
     b.build()
+}
+
+#[derive(Hash, PartialEq, Eq, Clone)]
+struct MatcherCacheKey {
+    patterns: Vec<String>,
+    fixed_strings: bool,
+    ignore_case: bool,
+    smart_case: bool,
+    word_regexp: bool,
+}
+
+type MatcherCache = VecDeque<(MatcherCacheKey, Arc<grep_regex::RegexMatcher>)>;
+
+fn get_or_build_matcher(
+    cmd_name: &str,
+    patterns: &[String],
+    fixed_strings: bool,
+    ignore_case: bool,
+    smart_case: bool,
+    word_regexp: bool,
+) -> Result<Arc<grep_regex::RegexMatcher>, (i32, String)> {
+    static CACHE: OnceLock<parking_lot::Mutex<MatcherCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| parking_lot::Mutex::new(VecDeque::with_capacity(64)));
+    {
+        let guard = cache.lock();
+        for (k, v) in guard.iter() {
+            if k.fixed_strings == fixed_strings
+                && k.ignore_case == ignore_case
+                && k.smart_case == smart_case
+                && k.word_regexp == word_regexp
+                && k.patterns == patterns
+            {
+                return Ok(v.clone());
+            }
+        }
+    }
+
+    let mut builder = RegexMatcherBuilder::new();
+    builder.fixed_strings(fixed_strings);
+    builder.crlf(true);
+    // Enable `(?m)` so `^` and `$` match every line boundary rather than whole-buffer ends.
+    builder.multi_line(true);
+    if ignore_case {
+        builder.case_insensitive(true);
+    } else if smart_case {
+        builder.case_smart(true);
+    }
+    if word_regexp {
+        builder.word(true);
+    }
+    let compiled = if patterns.len() == 1 {
+        builder.build(&patterns[0])
+    } else {
+        builder.build_many(patterns)
+    }
+    .map_err(|e| (2, format!("{cmd_name}: invalid pattern: {e}")))?;
+    let arc = Arc::new(compiled);
+
+    let key = MatcherCacheKey {
+        patterns: patterns.to_vec(),
+        fixed_strings,
+        ignore_case,
+        smart_case,
+        word_regexp,
+    };
+    let mut guard = cache.lock();
+    if guard.len() >= 64 {
+        guard.pop_front();
+    }
+    guard.push_back((key, arc.clone()));
+    Ok(arc)
+}
+
+fn is_plain_literal_pattern(pat: &str, fixed_strings: bool) -> bool {
+    if pat.is_empty() || pat.bytes().any(|b| matches!(b, b'\n' | b'\r' | 0)) {
+        return false;
+    }
+    if fixed_strings {
+        return true;
+    }
+    pat.bytes().all(|b| {
+        b.is_ascii()
+            && !matches!(
+                b,
+                b'\\' | b'.' | b'+' | b'*' | b'?' | b'(' | b')' | b'|' | b'[' | b']' | b'{' | b'}' | b'^' | b'$'
+            )
+    })
+}
+
+fn has_utf16_bom(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF])
+}
+
+fn count_literal_lines(buf: &[u8], finder: &memchr::memmem::Finder<'_>) -> u64 {
+    let needle_len = finder.needle().len();
+    let mut count = 0u64;
+    let mut pos = 0usize;
+    while let Some(rel) = finder.find(&buf[pos..]) {
+        count += 1;
+        let hit_end = pos + rel + needle_len;
+        match memchr::memchr(b'\n', &buf[hit_end..]) {
+            Some(nl) => pos = hit_end + nl + 1,
+            None => break,
+        }
+    }
+    count
 }
 
 fn search_exit_code(found: bool, quiet: bool, had_error: bool) -> i32 {
@@ -2643,11 +3105,11 @@ fn run_search_sync(
     is_rg: bool,
     args: &[String],
     cwd: &Path,
-    has_stdin: bool,
-    stdin: &mut ShellPipeReader,
+    stdin: Option<&mut ShellPipeReader>,
     env: Option<&HashMap<OsString, OsString>>,
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
+    let has_stdin = stdin.is_some();
     let stats = &ctx.stats;
     let cmd_name = if is_rg { "rg" } else { "grep" };
     let mut ignore_case = false;
@@ -2931,27 +3393,28 @@ fn run_search_sync(
             max_depth,
             &globs,
             &types,
-            has_stdin,
             stdin,
         );
     }
 
-    let mut builder = RegexMatcherBuilder::new();
-    builder.fixed_strings(fixed_strings);
-    builder.crlf(true);
-    // Enable `(?m)` so `^` and `$` match every line boundary rather than whole-buffer ends.
-    builder.multi_line(true);
-    if ignore_case {
-        builder.case_insensitive(true);
-    } else if smart_case {
-        builder.case_smart(true);
-    }
-    if word_regexp {
-        builder.word(true);
-    }
-    let matcher = builder
-        .build_many(&patterns)
-        .map_err(|e| (2, format!("{cmd_name}: invalid pattern: {e}")))?;
+    let literal_count_needle: Option<&[u8]> = if count_only
+        && !invert_match
+        && !only_matching
+        && !quiet
+        && !files_with_matches
+        && max_count.is_none()
+        && patterns.len() == 1
+        && !ignore_case
+        && (!smart_case || patterns[0].bytes().any(|b| b.is_ascii_uppercase()))
+        && !word_regexp
+        && is_plain_literal_pattern(&patterns[0], fixed_strings)
+        && (matches!(encoding_mode, EncodingMode::Auto | EncodingMode::None)
+            || matches!(encoding_mode, EncodingMode::Explicit(enc) if enc == encoding_rs::UTF_8))
+    {
+        Some(patterns[0].as_bytes())
+    } else {
+        None
+    };
 
     let explicit_grep_enc = match encoding_mode {
         EncodingMode::Explicit(enc) => to_grep_encoding(enc),
@@ -2960,67 +3423,79 @@ fn run_search_sync(
     let bom_sniffing = encoding_mode.bom_sniffing();
 
     // Piped stdin search when no path arguments are given and stdin is connected
-    if path_args.is_empty() && has_stdin {
-        let mut buf = Vec::new();
-        stdin
-            .clone()
-            .pipe_to(&mut buf)
-            .map_err(|e| (2, format!("{cmd_name}: stdin read error: {e}")))?;
-        let line_nums = show_line_numbers.unwrap_or(false);
-        let bin_det = if text_mode {
-            BinaryDetection::none()
-        } else {
-            BinaryDetection::convert(b'\x00')
-        };
-        let use_fb = encoding_mode == EncodingMode::Auto
-            && fallback_enc.is_some_and(|fb| {
-                probe_needs_fallback(
-                    &buf[..buf.len().min(FALLBACK_PROBE_BYTES)],
-                    buf.len() <= FALLBACK_PROBE_BYTES,
-                    fb,
-                    text_mode,
-                )
-            });
-        let searcher_enc = if use_fb {
-            fallback_enc.and_then(to_grep_encoding)
-        } else {
-            explicit_grep_enc
-        };
-        let mut searcher = build_searcher(
-            bin_det,
-            invert_match,
-            before_ctx,
-            after_ctx,
-            max_count,
-            searcher_enc,
-            if use_fb { false } else { bom_sniffing },
-        );
-        let (match_count, mut out, binary_offset) = search_slice_matches(
-            &mut searcher,
-            &matcher,
-            &buf,
-            invert_match,
-            only_matching,
-            quiet,
-            count_only,
-            files_with_matches,
-            line_nums,
-            None,
-        )
-        .map_err(|e| (2, format!("{cmd_name}: {e}")))?;
-        if quiet {
-            return Ok((if match_count > 0 { 0 } else { 1 }, String::new(), String::new()));
-        }
-        if files_with_matches && match_count > 0 {
-            out = "(standard input)\n".to_string();
-        } else if count_only {
-            out = format!("{match_count}\n");
-        } else if !text_mode && match_count > 0 {
-            if let Some(off) = binary_offset {
-                out = format!("binary file matches (found \"\\0\" byte around offset {off})\n");
+    if path_args.is_empty() {
+        if let Some(stdin_pipe) = stdin {
+            let matcher = get_or_build_matcher(
+                cmd_name,
+                &patterns,
+                fixed_strings,
+                ignore_case,
+                smart_case,
+                word_regexp,
+            )?;
+            let mut buf = Vec::new();
+            stdin_pipe
+                .clone()
+                .pipe_to(&mut buf)
+                .map_err(|e| (2, format!("{cmd_name}: stdin read error: {e}")))?;
+            let line_nums = show_line_numbers.unwrap_or(false);
+            let need_line_nums = line_nums && !quiet && !count_only && !files_with_matches;
+            let bin_det = if text_mode {
+                BinaryDetection::none()
+            } else {
+                BinaryDetection::convert(b'\x00')
+            };
+            let use_fb = encoding_mode == EncodingMode::Auto
+                && fallback_enc.is_some_and(|fb| {
+                    probe_needs_fallback(
+                        &buf[..buf.len().min(FALLBACK_PROBE_BYTES)],
+                        buf.len() <= FALLBACK_PROBE_BYTES,
+                        fb,
+                        text_mode,
+                    )
+                });
+            let searcher_enc = if use_fb {
+                fallback_enc.and_then(to_grep_encoding)
+            } else {
+                explicit_grep_enc
+            };
+            let mut searcher = build_searcher(
+                bin_det,
+                need_line_nums,
+                invert_match,
+                before_ctx,
+                after_ctx,
+                max_count,
+                searcher_enc,
+                if use_fb { false } else { bom_sniffing },
+            );
+            let (match_count, mut out, binary_offset) = search_slice_matches(
+                &mut searcher,
+                &matcher,
+                &buf,
+                invert_match,
+                only_matching,
+                quiet,
+                count_only,
+                files_with_matches,
+                line_nums,
+                None,
+            )
+            .map_err(|e| (2, format!("{cmd_name}: {e}")))?;
+            if quiet {
+                return Ok((if match_count > 0 { 0 } else { 1 }, String::new(), String::new()));
             }
+            if files_with_matches && match_count > 0 {
+                out = "(standard input)\n".to_string();
+            } else if count_only {
+                out = format!("{match_count}\n");
+            } else if !text_mode && match_count > 0 {
+                if let Some(off) = binary_offset {
+                    out = format!("binary file matches (found \"\\0\" byte around offset {off})\n");
+                }
+            }
+            return Ok((if match_count > 0 { 0 } else { 1 }, out, String::new()));
         }
-        return Ok((if match_count > 0 { 0 } else { 1 }, out, String::new()));
     }
 
     if !is_rg && path_args.is_empty() {
@@ -3030,15 +3505,61 @@ fn run_search_sync(
     let single_file = roots.len() == 1 && roots[0].is_file();
     let show_prefix = force_heading.unwrap_or(!single_file);
     let line_nums = show_line_numbers.unwrap_or(is_rg);
+    let need_line_nums = line_nums && !quiet && !count_only && !files_with_matches;
+
+    // Fast path when all targets are explicit regular files: skip WalkBuilder and worker thread pools.
+    if !roots.is_empty() && roots.iter().all(|r| r.is_file()) {
+        return search_explicit_files(
+            is_rg,
+            cmd_name,
+            &roots,
+            cwd,
+            &patterns,
+            fixed_strings,
+            ignore_case,
+            smart_case,
+            word_regexp,
+            literal_count_needle,
+            &types,
+            &globs,
+            invert_match,
+            only_matching,
+            quiet,
+            count_only,
+            files_with_matches,
+            show_prefix,
+            line_nums,
+            need_line_nums,
+            text_mode,
+            encoding_mode,
+            fallback_enc,
+            explicit_grep_enc,
+            bom_sniffing,
+            before_ctx,
+            after_ctx,
+            max_count,
+        );
+    }
+
+    let matcher = get_or_build_matcher(
+        cmd_name,
+        &patterns,
+        fixed_strings,
+        ignore_case,
+        smart_case,
+        word_regexp,
+    )?;
 
     // Hot cache fast path when searching a single watched directory
     if roots.len() == 1 && roots[0].is_dir() {
         if let Some(tree) = workspace_cache::global().get_tree(&roots[0], hidden, no_ignore, max_depth) {
+            let display_prefix = cached_tree_display_prefix(cwd, &roots[0], &tree.root);
             return search_cached_tree(
                 is_rg,
                 &tree.entries,
-                cwd,
+                &display_prefix,
                 &matcher,
+                literal_count_needle,
                 &types,
                 &globs,
                 invert_match,
@@ -3048,6 +3569,7 @@ fn run_search_sync(
                 files_with_matches,
                 show_prefix,
                 line_nums,
+                need_line_nums,
                 text_mode,
                 encoding_mode,
                 fallback_enc,
@@ -3148,6 +3670,7 @@ fn run_search_sync(
         };
         let mut walk_searcher = build_searcher(
             walk_bin_det.clone(),
+            need_line_nums,
             invert_match,
             before_ctx,
             after_ctx,
@@ -3158,6 +3681,7 @@ fn run_search_sync(
         let mut explicit_searcher = if !text_mode && !explicit_files.is_empty() {
             Some(build_searcher(
                 BinaryDetection::convert(b'\x00'),
+                need_line_nums,
                 invert_match,
                 before_ctx,
                 after_ctx,
@@ -3172,6 +3696,7 @@ fn run_search_sync(
             fallback_enc.and_then(to_grep_encoding).map(|ge| {
                 build_searcher(
                     walk_bin_det,
+                    need_line_nums,
                     invert_match,
                     before_ctx,
                     after_ctx,
@@ -3251,7 +3776,7 @@ fn run_search_sync(
                         let m = f.metadata().ok()?;
                         let (sz, mt) = workspace_cache::metadata_sig(&m);
                         if sz <= workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES as u64 {
-                            let mut bytes = Vec::with_capacity(sz as usize);
+                            let mut bytes = Vec::with_capacity((sz as usize).saturating_add(1));
                             f.read_to_end(&mut bytes).ok()?;
                             Some((sz, mt, Arc::new(bytes)))
                         } else {
@@ -3283,7 +3808,7 @@ fn run_search_sync(
                 } else {
                     active_searcher
                 };
-                let res = s.search_slice(&matcher, &arc_bytes, &mut sink);
+                let res = s.search_slice(matcher.as_ref(), &arc_bytes, &mut sink);
                 if flush.local_bytes_total < 8 * 1024 * 1024
                     && memchr::memchr(0, &arc_bytes[..arc_bytes.len().min(8192)]).is_none()
                 {
@@ -3299,7 +3824,7 @@ fn run_search_sync(
                 } else {
                     active_searcher
                 };
-                s.search_path(&matcher, path, &mut sink)
+                s.search_path(matcher.as_ref(), path, &mut sink)
             };
             let count = sink.count;
             let binary_offset = sink.binary_offset;
@@ -3428,11 +3953,17 @@ fn cached_search_bytes(path: &Path, text_mode: bool) -> io::Result<Option<Arc<Ve
 }
 
 #[allow(clippy::too_many_arguments)]
-fn search_cached_tree(
+fn search_explicit_files(
     is_rg: bool,
-    entries: &[CachedFileEntry],
+    cmd_name: &str,
+    roots: &[PathBuf],
     cwd: &Path,
-    matcher: &grep_regex::RegexMatcher,
+    patterns: &[String],
+    fixed_strings: bool,
+    ignore_case: bool,
+    smart_case: bool,
+    word_regexp: bool,
+    literal_count_needle: Option<&[u8]>,
     types: &[String],
     globs: &[(bool, Pattern)],
     invert_match: bool,
@@ -3442,6 +3973,267 @@ fn search_cached_tree(
     files_with_matches: bool,
     show_prefix: bool,
     line_nums: bool,
+    need_line_nums: bool,
+    text_mode: bool,
+    encoding_mode: EncodingMode,
+    fallback_enc: Option<&'static encoding_rs::Encoding>,
+    explicit_grep_enc: Option<grep_searcher::Encoding>,
+    bom_sniffing: bool,
+    before_ctx: usize,
+    after_ctx: usize,
+    max_count: Option<u64>,
+) -> Result<(i32, String, String), (i32, String)> {
+    const MAX_INLINE_READ_BYTES: u64 = 4 * 1024 * 1024;
+    let finder = literal_count_needle.map(memchr::memmem::Finder::new);
+    let mut matcher_opt: Option<Arc<grep_regex::RegexMatcher>> = if finder.is_none() {
+        Some(get_or_build_matcher(
+            cmd_name,
+            patterns,
+            fixed_strings,
+            ignore_case,
+            smart_case,
+            word_regexp,
+        )?)
+    } else {
+        None
+    };
+
+    let bin_det = if text_mode {
+        BinaryDetection::none()
+    } else {
+        BinaryDetection::convert(b'\x00')
+    };
+    let mut searcher_opt: Option<grep_searcher::Searcher> = None;
+    let mut fallback_searcher_opt: Option<grep_searcher::Searcher> = None;
+    let cache = workspace_cache::global();
+
+    let mut found_any = false;
+    let mut results: Vec<(String, String)> = Vec::with_capacity(roots.len());
+    let mut errs = String::new();
+
+    for path in roots {
+        let display = format_path_display(cwd, path);
+        if !matches_type_and_glob(path, &display, types, globs) {
+            continue;
+        }
+
+        let loaded: io::Result<Option<Arc<Vec<u8>>>> = if cache.is_enabled() {
+            match fs::metadata(path) {
+                Ok(m) if m.len() <= workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES as u64 => {
+                    cache.read_file_verified(path).map(Some)
+                }
+                Ok(m) if m.len() <= MAX_INLINE_READ_BYTES => fs::read(path).map(|v| Some(Arc::new(v))),
+                Ok(_) => Ok(None),
+                Err(e) => Err(e),
+            }
+        } else {
+            match fs::metadata(path) {
+                Ok(m) if m.len() <= MAX_INLINE_READ_BYTES => fs::read(path).map(|v| Some(Arc::new(v))),
+                Ok(_) => Ok(None),
+                Err(e) => Err(e),
+            }
+        };
+
+        let buf_opt = match loaded {
+            Ok(b) => b,
+            Err(err) => {
+                let _ = writeln!(errs, "{cmd_name}: {display}: {err}");
+                continue;
+            }
+        };
+
+        if let (Some(ref fnd), Some(ref bytes)) = (&finder, &buf_opt) {
+            let use_fb = encoding_mode == EncodingMode::Auto
+                && fallback_enc.is_some_and(|fb| {
+                    probe_needs_fallback(
+                        &bytes[..bytes.len().min(FALLBACK_PROBE_BYTES)],
+                        bytes.len() <= FALLBACK_PROBE_BYTES,
+                        fb,
+                        text_mode,
+                    )
+                });
+            let can_fast = !use_fb
+                && !has_utf16_bom(bytes)
+                && (text_mode || memchr::memchr(0, bytes).is_none());
+            if can_fast {
+                let count = count_literal_lines(bytes, fnd);
+                if count > 0 {
+                    found_any = true;
+                    let file_out = if show_prefix {
+                        format!("{display}:{count}\n")
+                    } else {
+                        format!("{count}\n")
+                    };
+                    results.push((display, file_out));
+                }
+                continue;
+            }
+        }
+
+        let matcher = match matcher_opt.as_ref() {
+            Some(m) => m,
+            None => {
+                let m = get_or_build_matcher(
+                    cmd_name,
+                    patterns,
+                    fixed_strings,
+                    ignore_case,
+                    smart_case,
+                    word_regexp,
+                )?;
+                matcher_opt.insert(m)
+            }
+        };
+        let searcher = searcher_opt.get_or_insert_with(|| {
+            build_searcher(
+                bin_det.clone(),
+                need_line_nums,
+                invert_match,
+                before_ctx,
+                after_ctx,
+                max_count,
+                explicit_grep_enc.clone(),
+                bom_sniffing,
+            )
+        });
+
+        let mut file_out = String::new();
+        let prefix_opt = if show_prefix { Some(display.as_str()) } else { None };
+        let mut sink = SearchSink {
+            matcher,
+            prefix_name: prefix_opt,
+            invert_match,
+            only_matching,
+            quiet,
+            count_only,
+            files_with_matches,
+            line_nums,
+            out: &mut file_out,
+            count: 0,
+            found_any: None,
+            binary_offset: None,
+        };
+
+        let search_res = if let Some(ref bytes) = buf_opt {
+            let use_fb = encoding_mode == EncodingMode::Auto
+                && fallback_enc.is_some_and(|fb| {
+                    probe_needs_fallback(
+                        &bytes[..bytes.len().min(FALLBACK_PROBE_BYTES)],
+                        bytes.len() <= FALLBACK_PROBE_BYTES,
+                        fb,
+                        text_mode,
+                    )
+                });
+            let active = if use_fb {
+                fallback_searcher_opt
+                    .get_or_insert_with(|| {
+                        build_searcher(
+                            bin_det.clone(),
+                            need_line_nums,
+                            invert_match,
+                            before_ctx,
+                            after_ctx,
+                            max_count,
+                            fallback_enc.and_then(to_grep_encoding),
+                            false,
+                        )
+                    })
+            } else {
+                searcher
+            };
+            active.search_slice(matcher.as_ref(), bytes, &mut sink)
+        } else {
+            let use_fb = encoding_mode == EncodingMode::Auto
+                && fallback_enc.is_some_and(|fb| file_needs_fallback(path, fb, text_mode));
+            let active = if use_fb {
+                fallback_searcher_opt
+                    .get_or_insert_with(|| {
+                        build_searcher(
+                            bin_det.clone(),
+                            need_line_nums,
+                            invert_match,
+                            before_ctx,
+                            after_ctx,
+                            max_count,
+                            fallback_enc.and_then(to_grep_encoding),
+                            false,
+                        )
+                    })
+            } else {
+                searcher
+            };
+            active.search_path(matcher.as_ref(), path, &mut sink)
+        };
+
+        let count = sink.count;
+        let binary_offset = sink.binary_offset;
+        if let Err(err) = search_res {
+            let _ = writeln!(errs, "{cmd_name}: {display}: {err}");
+            continue;
+        }
+        if count > 0 {
+            found_any = true;
+            if quiet {
+                return Ok((0, String::new(), String::new()));
+            }
+            if files_with_matches {
+                file_out = format!("{display}\n");
+            } else if count_only {
+                file_out = if show_prefix {
+                    format!("{display}:{count}\n")
+                } else {
+                    format!("{count}\n")
+                };
+            } else if !text_mode {
+                if let Some(off) = binary_offset {
+                    file_out = if show_prefix {
+                        format!(
+                            "{display}: binary file matches (found \"\\0\" byte around offset {off})\n"
+                        )
+                    } else {
+                        format!("binary file matches (found \"\\0\" byte around offset {off})\n")
+                    };
+                }
+            }
+            if !file_out.is_empty() {
+                results.push((display, file_out));
+            }
+        }
+    }
+
+    let code = search_exit_code(found_any, quiet, is_rg && !errs.is_empty());
+    if quiet {
+        let err_out = if is_rg { errs } else { String::new() };
+        return Ok((code, String::new(), err_out));
+    }
+    if results.len() == 1 {
+        return Ok((code, results.pop().unwrap().1, errs));
+    }
+    results.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = String::new();
+    for (_, chunk) in results {
+        out.push_str(&chunk);
+    }
+    Ok((code, out, errs))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_cached_tree(
+    is_rg: bool,
+    entries: &[CachedFileEntry],
+    display_prefix: &str,
+    matcher: &grep_regex::RegexMatcher,
+    literal_count_needle: Option<&[u8]>,
+    types: &[String],
+    globs: &[(bool, Pattern)],
+    invert_match: bool,
+    only_matching: bool,
+    quiet: bool,
+    count_only: bool,
+    files_with_matches: bool,
+    show_prefix: bool,
+    line_nums: bool,
+    need_line_nums: bool,
     text_mode: bool,
     encoding_mode: EncodingMode,
     fallback_enc: Option<&'static encoding_rs::Encoding>,
@@ -3453,7 +4245,11 @@ fn search_cached_tree(
         return Ok((1, String::new(), String::new()));
     }
     let _permit = WalkPermit::acquire();
-    let workers = _permit.threads().min(entries.len()).max(1);
+    let workers = if entries.len() <= 24 {
+        1
+    } else {
+        _permit.threads().min(entries.len()).max(1)
+    };
     let chunk_sz = entries.len().div_ceil(workers);
     let found_any = AtomicBool::new(false);
     let shard_results = std::sync::Mutex::new(Vec::<(String, String)>::new());
@@ -3464,129 +4260,197 @@ fn search_cached_tree(
     let bom_sniffing = encoding_mode.bom_sniffing();
     let errors = Mutex::new(Vec::<String>::new());
 
-    std::thread::scope(|s| {
-        for chunk in entries.chunks(chunk_sz) {
-            let found_any_ref = &found_any;
-            let shard_results_ref = &shard_results;
-            let explicit_grep_enc_worker = explicit_grep_enc.clone();
-            let errors = &errors;
-            s.spawn(move || {
-                let mut local = Vec::new();
-                let bin_det = if text_mode {
-                    BinaryDetection::none()
-                } else {
-                    BinaryDetection::quit(b'\x00')
-                };
-                let mut searcher = build_searcher(
+    let process_chunk = |chunk: &[CachedFileEntry]| {
+        let mut local = Vec::new();
+        let finder = literal_count_needle.map(memchr::memmem::Finder::new);
+        let bin_det = if text_mode {
+            BinaryDetection::none()
+        } else {
+            BinaryDetection::quit(b'\x00')
+        };
+        let mut searcher_opt: Option<grep_searcher::Searcher> = None;
+        let mut fallback_searcher_opt: Option<grep_searcher::Searcher> = None;
+        for e in chunk {
+            if quiet && found_any.load(Ordering::Relaxed) {
+                break;
+            }
+            if !e.is_file {
+                continue;
+            }
+            let display = cached_entry_display(display_prefix, &e.rel_path);
+            if !matches_type_and_glob(&e.abs_path, &display, types, globs) {
+                continue;
+            }
+            let cached_res = cached_search_bytes(&e.abs_path, text_mode);
+            let bytes_opt = match cached_res {
+                Ok(b) => b,
+                Err(err) => {
+                    if is_rg {
+                        if let Ok(mut errs) = errors.lock() {
+                            errs.push(format!("rg: {display}: {err}\n"));
+                        }
+                    }
+                    continue;
+                }
+            };
+
+            if let (Some(ref fnd), Some(ref bytes)) = (&finder, &bytes_opt) {
+                let use_fb = encoding_mode == EncodingMode::Auto
+                    && fallback_enc.is_some_and(|fb| {
+                        probe_needs_fallback(
+                            &bytes[..bytes.len().min(FALLBACK_PROBE_BYTES)],
+                            bytes.len() <= FALLBACK_PROBE_BYTES,
+                            fb,
+                            text_mode,
+                        )
+                    });
+                let can_fast = !use_fb
+                    && !has_utf16_bom(bytes)
+                    && (text_mode || memchr::memchr(0, bytes).is_none());
+                if can_fast {
+                    let count = count_literal_lines(bytes, fnd);
+                    if count > 0 {
+                        found_any.store(true, Ordering::Relaxed);
+                        let file_out = if show_prefix {
+                            format!("{display}:{count}\n")
+                        } else {
+                            format!("{count}\n")
+                        };
+                        local.push((display.into_owned(), file_out));
+                    }
+                    continue;
+                }
+            }
+
+            let searcher = searcher_opt.get_or_insert_with(|| {
+                build_searcher(
                     bin_det.clone(),
+                    need_line_nums,
                     invert_match,
                     before_ctx,
                     after_ctx,
                     max_count,
-                    explicit_grep_enc_worker,
+                    explicit_grep_enc.clone(),
                     bom_sniffing,
-                );
-                let mut fallback_searcher = if encoding_mode == EncodingMode::Auto {
-                    fallback_enc.and_then(to_grep_encoding).map(|ge| {
-                        build_searcher(bin_det, invert_match, before_ctx, after_ctx, max_count, Some(ge), false)
-                    })
-                } else {
-                    None
-                };
-                for e in chunk {
-                    if quiet && found_any_ref.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    if !e.is_file {
-                        continue;
-                    }
-                    let display = format_path_display(cwd, &e.abs_path);
-                    if !matches_type_and_glob(&e.abs_path, &display, types, globs) {
-                        continue;
-                    }
-                    let mut file_out = String::new();
-                    let prefix_opt = if show_prefix { Some(display.as_str()) } else { None };
-                    let mut sink = SearchSink {
-                        matcher,
-                        prefix_name: prefix_opt,
-                        invert_match,
-                        only_matching,
-                        quiet,
-                        count_only,
-                        files_with_matches,
-                        line_nums,
-                        out: &mut file_out,
-                        count: 0,
-                        found_any: Some(found_any_ref),
-                        binary_offset: None,
-                    };
-                    let result = match cached_search_bytes(&e.abs_path, text_mode) {
-                        Ok(Some(bytes)) => {
-                            let use_fb = encoding_mode == EncodingMode::Auto
-                                && fallback_enc.is_some_and(|fb| {
-                                    probe_needs_fallback(
-                                        &bytes[..bytes.len().min(FALLBACK_PROBE_BYTES)],
-                                        bytes.len() <= FALLBACK_PROBE_BYTES,
-                                        fb,
-                                        text_mode,
-                                    )
-                                });
-                            let active = if use_fb {
-                                fallback_searcher.as_mut().unwrap_or(&mut searcher)
-                            } else {
-                                &mut searcher
-                            };
-                            active.search_slice(matcher, &bytes, &mut sink)
-                        }
-                        Ok(None) => {
-                            let use_fb = encoding_mode == EncodingMode::Auto
-                                && fallback_enc
-                                    .is_some_and(|fb| file_needs_fallback(&e.abs_path, fb, text_mode));
-                            let active = if use_fb {
-                                fallback_searcher.as_mut().unwrap_or(&mut searcher)
-                            } else {
-                                &mut searcher
-                            };
-                            active.search_path(matcher, &e.abs_path, &mut sink)
-                        }
-                        Err(err) => Err(err),
-                    };
-                    if let Err(err) = result {
-                        if is_rg {
-                            if let Ok(mut errors) = errors.lock() {
-                                errors.push(format!("rg: {display}: {err}\n"));
-                            }
-                        }
-                        continue;
-                    }
-
-                    let count = sink.count;
-                    if count > 0 {
-                        if quiet {
-                            break;
-                        }
-                        if files_with_matches {
-                            file_out = format!("{display}\n");
-                        } else if count_only {
-                            file_out = if show_prefix {
-                                format!("{display}:{count}\n")
-                            } else {
-                                format!("{count}\n")
-                            };
-                        }
-                        if !file_out.is_empty() {
-                            local.push((display, file_out));
-                        }
-                    }
-                }
-                if !local.is_empty() {
-                    if let Ok(mut g) = shard_results_ref.lock() {
-                        g.extend(local);
-                    }
-                }
+                )
             });
+
+            let mut file_out = String::new();
+            let prefix_opt = if show_prefix { Some(display.as_ref()) } else { None };
+            let mut sink = SearchSink {
+                matcher,
+                prefix_name: prefix_opt,
+                invert_match,
+                only_matching,
+                quiet,
+                count_only,
+                files_with_matches,
+                line_nums,
+                out: &mut file_out,
+                count: 0,
+                found_any: Some(&found_any),
+                binary_offset: None,
+            };
+            let result = match bytes_opt {
+                Some(bytes) => {
+                    let use_fb = encoding_mode == EncodingMode::Auto
+                        && fallback_enc.is_some_and(|fb| {
+                            probe_needs_fallback(
+                                &bytes[..bytes.len().min(FALLBACK_PROBE_BYTES)],
+                                bytes.len() <= FALLBACK_PROBE_BYTES,
+                                fb,
+                                text_mode,
+                            )
+                        });
+                    let active = if use_fb {
+                        fallback_searcher_opt.get_or_insert_with(|| {
+                            build_searcher(
+                                bin_det.clone(),
+                                need_line_nums,
+                                invert_match,
+                                before_ctx,
+                                after_ctx,
+                                max_count,
+                                fallback_enc.and_then(to_grep_encoding),
+                                false,
+                            )
+                        })
+                    } else {
+                        searcher
+                    };
+                    active.search_slice(matcher, &bytes, &mut sink)
+                }
+                None => {
+                    let use_fb = encoding_mode == EncodingMode::Auto
+                        && fallback_enc
+                            .is_some_and(|fb| file_needs_fallback(&e.abs_path, fb, text_mode));
+                    let active = if use_fb {
+                        fallback_searcher_opt.get_or_insert_with(|| {
+                            build_searcher(
+                                bin_det.clone(),
+                                need_line_nums,
+                                invert_match,
+                                before_ctx,
+                                after_ctx,
+                                max_count,
+                                fallback_enc.and_then(to_grep_encoding),
+                                false,
+                            )
+                        })
+                    } else {
+                        searcher
+                    };
+                    active.search_path(matcher, &e.abs_path, &mut sink)
+                }
+            };
+            if let Err(err) = result {
+                if is_rg {
+                    if let Ok(mut errs) = errors.lock() {
+                        errs.push(format!("rg: {display}: {err}\n"));
+                    }
+                }
+                continue;
+            }
+
+            let count = sink.count;
+            if count > 0 {
+                if quiet {
+                    break;
+                }
+                if files_with_matches {
+                    file_out = format!("{display}\n");
+                } else if count_only {
+                    file_out = if show_prefix {
+                        format!("{display}:{count}\n")
+                    } else {
+                        format!("{count}\n")
+                    };
+                }
+                if !file_out.is_empty() {
+                    local.push((display.into_owned(), file_out));
+                }
+            }
         }
-    });
+        if !local.is_empty() {
+            if let Ok(mut g) = shard_results.lock() {
+                g.extend(local);
+            }
+        }
+    };
+
+    if workers == 1 {
+        process_chunk(entries);
+    } else {
+        let mut chunks = entries.chunks(chunk_sz);
+        let first = chunks.next().unwrap_or(&[]);
+        std::thread::scope(|s| {
+            for chunk in chunks {
+                let proc_ref = &process_chunk;
+                s.spawn(move || proc_ref(chunk));
+            }
+            process_chunk(first);
+        });
+    }
 
     let err_out = errors.into_inner().map_err(|_| (2, "lock poisoned".to_string()))?.concat();
     let code = search_exit_code(found_any.load(Ordering::Relaxed), quiet, !err_out.is_empty());
@@ -3619,8 +4483,7 @@ fn run_rg_counts(
     max_depth: Option<usize>,
     globs: &[(bool, Pattern)],
     types: &[String],
-    has_stdin: bool,
-    stdin: &mut ShellPipeReader,
+    stdin: Option<&mut ShellPipeReader>,
 ) -> Result<(i32, String, String), (i32, String)> {
     let mut counts = vec![0usize; patterns.len()];
     let all_lower = !patterns.iter().any(|p| p.chars().any(|c| c.is_uppercase()));
@@ -3705,16 +4568,18 @@ fn run_rg_counts(
         None
     };
     let errors = Mutex::new(Vec::new());
-    if roots.is_empty() && has_stdin {
-        let mut seen = vec![false; patterns.len()];
-        for_each_decoded_line(
-            PipeReaderAdapter(stdin.clone()),
-            encoding_mode,
-            fallback_enc,
-            text_mode,
-            |line| count_line(line, &mut counts, &mut seen),
-        )
-        .map_err(|e| (2, format!("rg: {e}")))?;
+    if roots.is_empty() {
+        if let Some(stdin_pipe) = stdin {
+            let mut seen = vec![false; patterns.len()];
+            for_each_decoded_line(
+                PipeReaderAdapter(stdin_pipe.clone()),
+                encoding_mode,
+                fallback_enc,
+                text_mode,
+                |line| count_line(line, &mut counts, &mut seen),
+            )
+            .map_err(|e| (2, format!("rg: {e}")))?;
+        }
     } else if let Some(tree) = tree {
         let entries = &tree.entries;
         if !entries.is_empty() {
@@ -3909,7 +4774,7 @@ fn run_rg_counts(
                     let mut file = File::open(p)?;
                     let (sz, mt) = workspace_cache::metadata_sig(&file.metadata()?);
                     if sz <= workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES as u64 {
-                        let mut bytes = Vec::with_capacity(sz as usize);
+                        let mut bytes = Vec::with_capacity((sz as usize).saturating_add(1));
                         file.read_to_end(&mut bytes)?;
                         for_each_decoded_slice_line(
                             &bytes,
@@ -3976,11 +4841,17 @@ fn run_rg_files(
 ) -> Result<(i32, String, String), (i32, String)> {
     if roots.len() == 1 && roots[0].is_dir() {
         if let Some(tree) = workspace_cache::global().get_tree(&roots[0], hidden, no_ignore, max_depth) {
+            let display_prefix = cached_tree_display_prefix(cwd, &roots[0], &tree.root);
             let mut list: Vec<String> = tree
                 .entries
                 .iter()
-                .filter(|e| e.is_file && matches_type_and_glob(&e.abs_path, &format_path_display(cwd, &e.abs_path), types, globs))
-                .map(|e| format_path_display(cwd, &e.abs_path))
+                .filter_map(|e| {
+                    if !e.is_file {
+                        return None;
+                    }
+                    let disp = cached_entry_display(&display_prefix, &e.rel_path);
+                    matches_type_and_glob(&e.abs_path, &disp, types, globs).then(|| disp.into_owned())
+                })
                 .collect();
             list.sort();
             emit_skipped_hint(stats, tree.skipped_ignored, "--hidden --no-ignore");
@@ -4423,11 +5294,12 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
     // Hot cache fast path when scanning a single watched directory
     if roots.len() == 1 && roots[0].is_dir() {
         if let Some(tree) = workspace_cache::global().get_tree(&roots[0], hidden, no_ignore, max_depth) {
+            let display_prefix = cached_tree_display_prefix(cwd, &roots[0], &tree.root);
             let mut list: Vec<String> = tree
                 .entries
                 .iter()
                 .filter_map(|e| {
-                    let rel = format_path_display(cwd, &e.abs_path);
+                    let rel = cached_entry_display(&display_prefix, &e.rel_path);
                     match_entry(&e.abs_path, &rel, &e.file_name, &e.ext_lower, e.is_file, e.is_dir, e.is_symlink)
                 })
                 .collect();
@@ -5290,6 +6162,23 @@ fn run_cat_sync(
                         continue;
                     }
                 };
+                if workspace_cache::global().is_enabled() {
+                    if let Ok(meta) = fs::metadata(&full) {
+                        if meta.len() <= workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES as u64 {
+                            match workspace_cache::global().read_file_verified(&full) {
+                                Ok(bytes) => {
+                                    let _ = stdout.write_all(&bytes);
+                                    continue;
+                                }
+                                Err(e) => {
+                                    let _ = stderr.write_line(&format!("cat: {path_str}: {e}"));
+                                    exit_code = 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
                 match File::open(&full) {
                     Ok(mut f) => {
                         let mut buf = vec![0u8; 64 * 1024];
@@ -5380,6 +6269,69 @@ fn run_cat_sync(
 // ============================================================================
 // Built-in: `head` & `tail`
 // ============================================================================
+
+fn run_cat_files_direct(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Option<(i32, String, String)> {
+    let mut files = Vec::new();
+    let mut after_dashdash = false;
+    for arg in args {
+        if !after_dashdash && arg == "--" {
+            after_dashdash = true;
+            continue;
+        }
+        if !after_dashdash && arg.starts_with('-') && arg.len() > 1 {
+            return None;
+        }
+        if arg == "-" {
+            return None;
+        }
+        files.push(arg);
+    }
+    if files.is_empty() {
+        return None;
+    }
+
+    let mut exit_code = 0;
+    let mut out = String::new();
+    let mut err = String::new();
+    let cache = workspace_cache::global();
+
+    for path_str in files {
+        let full = match ctx.resolve_path(cwd, path_str, PathAccess::Read) {
+            Ok(p) => p,
+            Err(msg) => {
+                err.push_str(&msg);
+                err.push('\n');
+                exit_code = 1;
+                continue;
+            }
+        };
+        let bytes_res = if cache.is_enabled() {
+            match fs::metadata(&full) {
+                Ok(m) if m.len() <= workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES as u64 => {
+                    cache.read_file_verified(&full)
+                }
+                Ok(_) => fs::read(&full).map(Arc::new),
+                Err(e) => Err(e),
+            }
+        } else {
+            fs::read(&full).map(Arc::new)
+        };
+        match bytes_res {
+            Ok(bytes) => {
+                if out.is_empty() {
+                    out = String::from_utf8_lossy(&bytes).into_owned();
+                } else {
+                    out.push_str(&String::from_utf8_lossy(&bytes));
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(err, "cat: {path_str}: {e}");
+                exit_code = 1;
+            }
+        }
+    }
+    Some((exit_code, out, err))
+}
 
 struct HeadCommand {
     ctx: ExecCtx,
@@ -5701,7 +6653,14 @@ impl ShellCommand for WcCommand {
             let mut stdout = context.stdout;
             let mut stderr = context.stderr;
             let code = tokio::task::spawn_blocking(move || {
-                run_wc_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                let (code, out, err) = run_wc_sync(&args, &cwd, &ctx, Some(stdin));
+                if !out.is_empty() {
+                    let _ = stdout.write_all(out.as_bytes());
+                }
+                if !err.is_empty() {
+                    let _ = stderr.write_all(err.as_bytes());
+                }
+                code
             })
             .await
             .unwrap_or(1);
@@ -5715,10 +6674,8 @@ fn run_wc_sync(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
-) -> i32 {
+    stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
     let mut show_l = false;
     let mut show_w = false;
     let mut show_c = false;
@@ -5726,6 +6683,8 @@ fn run_wc_sync(
     let mut show_max = false;
     let mut files = Vec::new();
     let mut after_dashdash = false;
+    let mut out = String::new();
+    let mut err = String::new();
 
     for arg in args {
         if !after_dashdash && arg == "--" {
@@ -5741,8 +6700,8 @@ fn run_wc_sync(
                     'm' => show_m = true,
                     'L' => show_max = true,
                     other => {
-                        let _ = stderr.write_line(&format!("wc: unsupported flag '-{other}'"));
-                        return 1;
+                        let _ = writeln!(err, "wc: unsupported flag '-{other}'");
+                        return (1, out, err);
                     }
                 }
             }
@@ -5765,19 +6724,27 @@ fn run_wc_sync(
     let mut total = WcCounts::default();
     let mut rows: Vec<(WcCounts, Option<String>)> = Vec::new();
     let mut exit_code = 0;
-    let parallel = files.len() > 1 && files.iter().all(|f| f != "-");
+    let parallel = files.len() > 4 && files.iter().all(|f| f != "-");
     if parallel {
-        let n = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4).min(files.len()).max(1);
+        let n = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(4)
+            .min(files.len())
+            .max(1);
         let mut loaded = Vec::new();
         std::thread::scope(|scope| {
             let mut jobs = Vec::new();
             for c in files.chunks(files.len().div_ceil(n)) {
                 jobs.push(scope.spawn(|| {
-                    c.iter().map(|f| -> Result<WcCounts, String> {
-                        let full = ctx.resolve_path(cwd, f, PathAccess::Read)?;
-                        let data = workspace_cache::global().read_file_verified(&full).map_err(|e| format!("wc: {f}: {e}"))?;
-                        Ok(count_wc(&data, show_w, show_m, show_max))
-                    }).collect::<Vec<_>>()
+                    c.iter()
+                        .map(|f| -> Result<WcCounts, String> {
+                            let full = ctx.resolve_path(cwd, f, PathAccess::Read)?;
+                            let data = workspace_cache::global()
+                                .read_file_verified(&full)
+                                .map_err(|e| format!("wc: {f}: {e}"))?;
+                            Ok(count_wc(&data, show_w, show_m, show_max))
+                        })
+                        .collect::<Vec<_>>()
                 }));
             }
             for job in jobs {
@@ -5787,50 +6754,60 @@ fn run_wc_sync(
         for (f, res) in files.iter().zip(loaded) {
             match res {
                 Ok(c) => {
-                    total.lines += c.lines; total.words += c.words; total.bytes += c.bytes; total.chars += c.chars;
+                    total.lines += c.lines;
+                    total.words += c.words;
+                    total.bytes += c.bytes;
+                    total.chars += c.chars;
                     total.max_line = total.max_line.max(c.max_line);
                     rows.push((c, Some(f.clone())));
                 }
-                Err(msg) => { let _ = stderr.write_line(&msg); exit_code = 1; }
+                Err(msg) => {
+                    err.push_str(&msg);
+                    err.push('\n');
+                    exit_code = 1;
+                }
             }
         }
     }
     if !parallel {
-    for f in &files {
-        let mut owned_buf = Vec::new();
-        let data_slice: Arc<Vec<u8>> = if f == "-" {
-            if let Err(e) = stdin.clone().pipe_to(&mut owned_buf) {
-                let _ = stderr.write_line(&format!("wc: {f}: {e}"));
-                exit_code = 1;
-                continue;
-            }
-            Arc::new(owned_buf)
-        } else {
-            let full = match ctx.resolve_path(cwd, f, PathAccess::Read) {
-                Ok(p) => p,
-                Err(msg) => {
-                    let _ = stderr.write_line(&msg);
-                    exit_code = 1;
-                    continue;
+        for f in &files {
+            let mut owned_buf = Vec::new();
+            let data_slice: Arc<Vec<u8>> = if f == "-" {
+                if let Some(ref s) = stdin {
+                    if let Err(e) = s.clone().pipe_to(&mut owned_buf) {
+                        let _ = writeln!(err, "wc: {f}: {e}");
+                        exit_code = 1;
+                        continue;
+                    }
+                }
+                Arc::new(owned_buf)
+            } else {
+                let full = match ctx.resolve_path(cwd, f, PathAccess::Read) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        err.push_str(&msg);
+                        err.push('\n');
+                        exit_code = 1;
+                        continue;
+                    }
+                };
+                match workspace_cache::global().read_file_verified(&full) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = writeln!(err, "wc: {f}: {e}");
+                        exit_code = 1;
+                        continue;
+                    }
                 }
             };
-            match workspace_cache::global().read_file_verified(&full) {
-                Ok(b) => b,
-                Err(e) => {
-                    let _ = stderr.write_line(&format!("wc: {f}: {e}"));
-                    exit_code = 1;
-                    continue;
-                }
-            }
-        };
-        let counts = count_wc(&data_slice, show_w, show_m, show_max);
-        total.lines += counts.lines;
-        total.words += counts.words;
-        total.bytes += counts.bytes;
-        total.chars += counts.chars;
-        total.max_line = total.max_line.max(counts.max_line);
-        rows.push((counts, if is_stdin_only { None } else { Some(f.clone()) }));
-    }
+            let counts = count_wc(&data_slice, show_w, show_m, show_max);
+            total.lines += counts.lines;
+            total.words += counts.words;
+            total.bytes += counts.bytes;
+            total.chars += counts.chars;
+            total.max_line = total.max_line.max(counts.max_line);
+            rows.push((counts, if is_stdin_only { None } else { Some(f.clone()) }));
+        }
     }
 
     let multi = rows.len() > 1;
@@ -5851,14 +6828,25 @@ fn run_wc_sync(
             show_max,
             only_one_metric && name.is_none(),
         );
-        let _ = stdout.write_line(&line);
+        out.push_str(&line);
+        out.push('\n');
     }
     if multi {
-        let line = format_wc_row(total, Some("total"), show_l, show_w, show_c, show_m, show_max, false);
-        let _ = stdout.write_line(&line);
+        let line = format_wc_row(
+            total,
+            Some("total"),
+            show_l,
+            show_w,
+            show_c,
+            show_m,
+            show_max,
+            false,
+        );
+        out.push_str(&line);
+        out.push('\n');
     }
 
-    exit_code
+    (exit_code, out, err)
 }
 
 fn count_wc(data: &[u8], need_words: bool, need_chars: bool, need_max: bool) -> WcCounts {
@@ -7583,7 +8571,7 @@ fn run_with_captured_pipes<F>(f: F) -> (i32, String, String)
 where
     F: FnOnce(ShellPipeReader, &mut ShellPipeWriter, &mut ShellPipeWriter) -> i32,
 {
-    let stdin = match File::open("NUL") {
+    let stdin = match File::open(if cfg!(windows) { "NUL" } else { "/dev/null" }) {
         Ok(f) => ShellPipeReader::from_std(f),
         Err(_) => {
             let (r, w) = pipe();
@@ -7639,31 +8627,15 @@ pub(crate) fn dispatch_subcommand(
             return (0, format!("{}\n", cwd.display()), String::new(), false);
         }
         "wc" => {
-            let (c, o, e) = run_with_captured_pipes(|stdin, stdout, stderr| {
-                run_wc_sync(args, cwd, ctx, stdin, stdout, stderr)
-            });
+            let (c, o, e) = run_wc_sync(args, cwd, ctx, None);
             return (c, o, e, false);
         }
         "rg" | "grep" => {
             let is_rg = lower == "rg";
-            let (c, o, e) = run_with_captured_pipes(|mut stdin, _stdout, _stderr| {
-                match run_search_sync(is_rg, args, cwd, false, &mut stdin, Some(env), ctx) {
-                    Ok((code, out, err)) => {
-                        if !out.is_empty() {
-                            let _ = _stdout.write_all(out.as_bytes());
-                        }
-                        if !err.is_empty() {
-                            let _ = _stderr.write_all(err.as_bytes());
-                        }
-                        code
-                    }
-                    Err((code, err)) => {
-                        let _ = _stderr.write_line(&err);
-                        code
-                    }
-                }
-            });
-            return (c, o, e, false);
+            return match run_search_sync(is_rg, args, cwd, None, Some(env), ctx) {
+                Ok((code, out, err)) => (code, out, err, false),
+                Err((code, err)) => (code, String::new(), format!("{err}\n"), false),
+            };
         }
         "fd" => {
             return match run_fd_sync(args, cwd, ctx) {
@@ -7688,6 +8660,9 @@ pub(crate) fn dispatch_subcommand(
             };
         }
         "cat" => {
+            if let Some((c, o, e)) = run_cat_files_direct(args, cwd, ctx) {
+                return (c, o, e, false);
+            }
             let (c, o, e) = run_with_captured_pipes(|stdin, stdout, stderr| {
                 run_cat_sync(args, cwd, ctx, stdin, stdout, stderr)
             });
@@ -8981,6 +9956,7 @@ mod tests {
         assert_eq!(run.exit_code, 0);
         assert_eq!(run.stdout, "done\n");
         assert_eq!(run.stderr, "diagnostic\n");
+        assert!(run.reaped_helpers >= 1);
         assert!(start.elapsed() < Duration::from_secs(2));
 
         let start = Instant::now();
@@ -8991,6 +9967,21 @@ mod tests {
         assert_eq!(timed.exit_code, 124);
         assert_eq!(timed.stdout, "before\n");
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn literal_line_counter_and_direct_cli_sync_match_semantics() {
+        let finder = memchr::memmem::Finder::new(b"NEEDLE");
+        assert_eq!(count_literal_lines(b"NEEDLE NEEDLE\nmiss\r\nNEEDLE\r\nNEEDLE", &finder), 3);
+        assert_eq!(count_literal_lines(b"no hits here\n", &finder), 0);
+
+        let direct = try_run_direct_sync("echo direct_ok", None, None, None)
+            .unwrap()
+            .expect("simple echo should run synchronously");
+        assert_eq!(direct.exit_code, 0);
+        assert_eq!(direct.stdout, "direct_ok\n");
+        assert!(direct.used_builtin);
+        assert!(!direct.used_external);
     }
 
     #[tokio::test]

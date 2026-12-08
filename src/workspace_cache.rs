@@ -170,7 +170,14 @@ impl ContentLru {
     }
 
     fn remove_under(&mut self, prefix: &str) {
+        #[cfg(windows)]
         let slash_prefix = format!("{}\\", prefix.trim_end_matches('\\'));
+        #[cfg(not(windows))]
+        let slash_prefix = if prefix == "/" {
+            "/".to_string()
+        } else {
+            format!("{}/", prefix.trim_end_matches('/'))
+        };
         let to_remove: Vec<String> = self
             .map
             .keys()
@@ -196,11 +203,14 @@ pub struct DirWatcher {
     pub(crate) content_epoch: Arc<AtomicU64>,
     #[cfg(windows)]
     stop_event: Option<Arc<OwnedHandle>>,
+    #[cfg(target_os = "macos")]
+    mac_stream: Mutex<Option<MacFsStream>>,
 }
 
 impl DirWatcher {
     fn stop(&self) {
         self.stop.store(true, Ordering::Release);
+        self.active.store(false, Ordering::Release);
         #[cfg(windows)]
         if let Some(evt) = &self.stop_event {
             if evt.is_valid() {
@@ -208,6 +218,10 @@ impl DirWatcher {
                     SetEvent(evt.raw());
                 }
             }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(stream) = self.mac_stream.lock().take() {
+            stream.stop_and_release();
         }
     }
 }
@@ -236,7 +250,7 @@ pub fn global() -> &'static WorkspaceCache {
             .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
             .unwrap_or(false);
         WorkspaceCache {
-            enabled: AtomicBool::new(cfg!(windows) && !disabled),
+            enabled: AtomicBool::new((cfg!(windows) || cfg!(target_os = "macos")) && !disabled),
             trees: Mutex::new(HashMap::new()),
             watchers: Mutex::new(VecDeque::new()),
             contents: RwLock::new(ContentLru::new(MAX_CACHE_CONTENT_BYTES)),
@@ -247,6 +261,7 @@ pub fn global() -> &'static WorkspaceCache {
 }
 
 thread_local! { static LRU_KEY_SCRATCH: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) }; }
+#[cfg(windows)]
 fn lru_key_into(p: &Path, buf: &mut String) {
     buf.clear();
     let s = p.to_string_lossy();
@@ -254,16 +269,53 @@ fn lru_key_into(p: &Path, buf: &mut String) {
     buf.push_str(prefix);
     buf.extend(raw.chars().map(|c| if c == '/' { '\\' } else { c.to_ascii_lowercase() }));
 }
+#[cfg(not(windows))]
+fn lru_key_into(p: &Path, buf: &mut String) {
+    buf.clear();
+    let s = p.to_string_lossy();
+    let trimmed = s.trim_end_matches('/');
+    if trimmed.is_empty() && s.starts_with('/') {
+        buf.push('/');
+    } else {
+        buf.push_str(trimmed);
+    }
+}
 fn lru_key(p: &Path) -> String { let mut buf = String::new(); lru_key_into(p, &mut buf); buf }
 fn with_lru_key<T>(p: &Path, f: impl FnOnce(&str) -> T) -> T {
     LRU_KEY_SCRATCH.with(|c| { let mut b = c.borrow_mut(); lru_key_into(p, &mut b); f(&b) })
 }
 
+#[cfg(windows)]
 fn canonical_key(p: &Path) -> PathBuf {
     let clean = crate::shell::canonicalize_clean(p).unwrap_or_else(|_| p.to_path_buf());
     PathBuf::from(clean.to_string_lossy().replace('/', "\\"))
 }
 
+#[cfg(not(windows))]
+fn canonical_key(p: &Path) -> PathBuf {
+    if let Ok(clean) = crate::shell::canonicalize_clean(p) {
+        return clean;
+    }
+    let mut suffix = Vec::new();
+    let mut cur = p;
+    while let Some(name) = cur.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else { break };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(mut resolved) = crate::shell::canonicalize_clean(parent) {
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        cur = parent;
+    }
+    p.to_path_buf()
+}
+
+#[cfg(windows)]
 fn paths_ci_prefix(candidate: &Path, root: &Path) -> bool {
     let c = candidate.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
     let r = root
@@ -277,6 +329,11 @@ fn paths_ci_prefix(candidate: &Path, root: &Path) -> bool {
     c.starts_with(&format!("{r}\\"))
 }
 
+#[cfg(not(windows))]
+fn paths_ci_prefix(candidate: &Path, root: &Path) -> bool {
+    candidate.starts_with(root)
+}
+
 pub(crate) fn metadata_sig(meta: &fs::Metadata) -> (u64, u128) {
     let size = meta.len();
     let mtime_ns = meta
@@ -285,6 +342,11 @@ pub(crate) fn metadata_sig(meta: &fs::Metadata) -> (u64, u128) {
         .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    #[cfg(unix)]
+    let mtime_ns = {
+        use std::os::unix::fs::MetadataExt;
+        ((meta.ino() as u128) << 64) | (mtime_ns & 0xFFFF_FFFF_FFFF_FFFF)
+    };
     (size, mtime_ns)
 }
 
@@ -295,7 +357,7 @@ impl WorkspaceCache {
 
     #[allow(dead_code)]
     pub fn set_enabled(&self, val: bool) {
-        let enabled = cfg!(windows) && val;
+        let enabled = (cfg!(windows) || cfg!(target_os = "macos")) && val;
         self.enabled.store(enabled, Ordering::Relaxed);
         if !enabled {
             self.clear_all();
@@ -305,8 +367,11 @@ impl WorkspaceCache {
     #[allow(dead_code)]
     pub fn clear_all(&self) {
         self.trees.lock().clear();
-        let mut w = self.watchers.lock();
-        while let Some((_, dw)) = w.pop_front() {
+        let stopped: Vec<Arc<DirWatcher>> = {
+            let mut w = self.watchers.lock();
+            w.drain(..).map(|(_, dw)| dw).collect()
+        };
+        for dw in stopped {
             dw.stop();
         }
         self.contents.write().clear();
@@ -318,16 +383,23 @@ impl WorkspaceCache {
         self.trees
             .lock()
             .retain(|k, _| !paths_ci_prefix(&k.root, &key_root));
-        let mut w = self.watchers.lock();
-        let mut kept = VecDeque::new();
-        while let Some((p, dw)) = w.pop_front() {
-            if paths_ci_prefix(&p, &key_root) || paths_ci_prefix(&key_root, &p) {
-                dw.stop();
-            } else {
-                kept.push_back((p, dw));
+        let stopped: Vec<Arc<DirWatcher>> = {
+            let mut w = self.watchers.lock();
+            let mut kept = VecDeque::new();
+            let mut to_stop = Vec::new();
+            while let Some((p, dw)) = w.pop_front() {
+                if paths_ci_prefix(&p, &key_root) || paths_ci_prefix(&key_root, &p) {
+                    to_stop.push(dw);
+                } else {
+                    kept.push_back((p, dw));
+                }
             }
+            *w = kept;
+            to_stop
+        };
+        for dw in stopped {
+            dw.stop();
         }
-        *w = kept;
         self.contents.write().remove_under(&lru_key(&key_root));
     }
 
@@ -487,7 +559,14 @@ impl WorkspaceCache {
 
         for e in &mut entries {
             if !e.rel_path.is_empty() && e.rel_path != "." && !e.rel_path.starts_with("..") {
-                e.abs_path = canon_root.join(e.rel_path.replace('/', "\\"));
+                #[cfg(windows)]
+                {
+                    e.abs_path = canon_root.join(e.rel_path.replace('/', "\\"));
+                }
+                #[cfg(not(windows))]
+                {
+                    e.abs_path = canon_root.join(&e.rel_path);
+                }
             }
         }
 
@@ -521,7 +600,8 @@ impl WorkspaceCache {
 
     fn ensure_watcher(&self, canon_root: &Path) -> Arc<DirWatcher> {
         let mut evicted_roots = Vec::new();
-        {
+        let mut evicted_watchers = Vec::new();
+        let result = {
             let mut watchers = self.watchers.lock();
             let mut i = 0;
             while i < watchers.len() {
@@ -529,7 +609,7 @@ impl WorkspaceCache {
                     || watchers[i].1.stop.load(Ordering::Acquire)
                 {
                     if let Some((dead_root, dead_w)) = watchers.remove(i) {
-                        dead_w.stop();
+                        evicted_watchers.push(dead_w);
                         evicted_roots.push(dead_root);
                     }
                 } else {
@@ -537,33 +617,30 @@ impl WorkspaceCache {
                 }
             }
             if let Some((_, existing)) = watchers.iter().find(|(p, _)| p == canon_root) {
-                let ret = existing.clone();
-                drop(watchers);
-                for old_root in evicted_roots {
-                    self.trees.lock().retain(|k, _| k.root != old_root);
-                    self.contents.write().remove_under(&lru_key(&old_root));
+                existing.clone()
+            } else {
+                while watchers.len() >= MAX_WATCHED_ROOTS {
+                    if let Some((old_root, old_w)) = watchers.pop_front() {
+                        evicted_watchers.push(old_w);
+                        evicted_roots.push(old_root);
+                    }
                 }
-                return ret;
-            }
 
-            while watchers.len() >= MAX_WATCHED_ROOTS {
-                if let Some((old_root, old_w)) = watchers.pop_front() {
-                    old_w.stop();
-                    evicted_roots.push(old_root);
+                let watcher = spawn_dir_watcher(canon_root.to_path_buf());
+                if watcher.active.load(Ordering::Acquire) {
+                    watchers.push_back((canon_root.to_path_buf(), watcher.clone()));
                 }
+                watcher
             }
-
-            let watcher = spawn_dir_watcher(canon_root.to_path_buf());
-            if watcher.active.load(Ordering::Acquire) {
-                watchers.push_back((canon_root.to_path_buf(), watcher.clone()));
-            }
-            drop(watchers);
-            for old_root in evicted_roots {
-                self.trees.lock().retain(|k, _| k.root != old_root);
-                self.contents.write().remove_under(&lru_key(&old_root));
-            }
-            watcher
+        };
+        for dead_w in evicted_watchers {
+            dead_w.stop();
         }
+        for old_root in evicted_roots {
+            self.trees.lock().retain(|k, _| k.root != old_root);
+            self.contents.write().remove_under(&lru_key(&old_root));
+        }
+        result
     }
 
     /// Fast O(1) read-lock cache lookup returning `None` on miss (used for cache-only fast path).
@@ -581,11 +658,21 @@ impl WorkspaceCache {
         if !self.is_enabled() {
             return fs::read(path).map(Arc::new);
         }
-        let canon = canonical_key(path);
-        let meta = fs::metadata(&canon)?;
+        let meta = fs::metadata(path)?;
         let (size, mtime_ns) = metadata_sig(&meta);
         if size as usize <= MAX_SINGLE_CACHED_FILE_BYTES {
-            if let Some(hit) = with_lru_key(&canon, |k| self.contents.read().get_if_matching(k, size, mtime_ns)) {
+            if let Some(hit) = with_lru_key(path, |k| {
+                self.contents.read().get_if_matching(k, size, mtime_ns)
+            }) {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(hit);
+            }
+        }
+        let canon = canonical_key(path);
+        if canon != path && size as usize <= MAX_SINGLE_CACHED_FILE_BYTES {
+            if let Some(hit) = with_lru_key(&canon, |k| {
+                self.contents.read().get_if_matching(k, size, mtime_ns)
+            }) {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(hit);
             }
@@ -614,11 +701,13 @@ impl WorkspaceCache {
             }
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let file = fs::File::open(path)?;
+        let mut file = fs::File::open(path)?;
         let meta = file.metadata()?;
         let (size, mtime_ns) = metadata_sig(&meta);
-        let mut raw = Vec::with_capacity(size.min(MAX_SINGLE_CACHED_FILE_BYTES as u64) as usize);
-        std::io::Read::read_to_end(&mut std::io::BufReader::new(file), &mut raw)?;
+        let mut raw = Vec::with_capacity(
+            (size.min(MAX_SINGLE_CACHED_FILE_BYTES as u64) as usize).saturating_add(1),
+        );
+        std::io::Read::read_to_end(&mut file, &mut raw)?;
         let bytes = Arc::new(raw);
         if bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES
             && memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_none()
@@ -862,18 +951,384 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
 }
 
 #[cfg(target_os = "macos")]
-fn spawn_dir_watcher(_root: PathBuf) -> Arc<DirWatcher> {
-    Arc::new(DirWatcher {
-        active: Arc::new(AtomicBool::new(false)),
-        stop: Arc::new(AtomicBool::new(false)),
-        tree_epoch: Arc::new(AtomicU64::new(0)),
-        content_epoch: Arc::new(AtomicU64::new(0)),
-    })
+struct MacFsStream {
+    stream: *mut core::ffi::c_void,
+    queue: *mut core::ffi::c_void,
 }
 
-#[cfg(all(test, windows))]
+#[cfg(target_os = "macos")]
+unsafe impl Send for MacFsStream {}
+
+#[cfg(target_os = "macos")]
+impl MacFsStream {
+    fn stop_and_release(self) {
+        if let Some(api) = fsevents_api() {
+            unsafe {
+                (api.stream_stop)(self.stream);
+                (api.stream_invalidate)(self.stream);
+                (api.stream_release)(self.stream);
+                dispatch_release(self.queue);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct FSEventStreamContext {
+    version: isize,
+    info: *mut core::ffi::c_void,
+    retain: Option<unsafe extern "C" fn(*const core::ffi::c_void) -> *const core::ffi::c_void>,
+    release: Option<unsafe extern "C" fn(*const core::ffi::c_void)>,
+    copy_description: Option<unsafe extern "C" fn(*const core::ffi::c_void) -> *const core::ffi::c_void>,
+}
+
+#[cfg(target_os = "macos")]
+type FSEventStreamCallback = unsafe extern "C" fn(
+    stream_ref: *const core::ffi::c_void,
+    client_info: *mut core::ffi::c_void,
+    num_events: usize,
+    event_paths: *mut core::ffi::c_void,
+    event_flags: *const u32,
+    event_ids: *const u64,
+);
+
+#[cfg(target_os = "macos")]
+struct FSEventsApi {
+    cf_string_create_with_bytes: unsafe extern "C" fn(
+        *const core::ffi::c_void,
+        *const u8,
+        isize,
+        u32,
+        u8,
+    ) -> *const core::ffi::c_void,
+    cf_array_create: unsafe extern "C" fn(
+        *const core::ffi::c_void,
+        *const *const core::ffi::c_void,
+        isize,
+        *const core::ffi::c_void,
+    ) -> *const core::ffi::c_void,
+    cf_release: unsafe extern "C" fn(*const core::ffi::c_void),
+    cf_type_array_callbacks: *const core::ffi::c_void,
+    stream_create: unsafe extern "C" fn(
+        *const core::ffi::c_void,
+        FSEventStreamCallback,
+        *mut FSEventStreamContext,
+        *const core::ffi::c_void,
+        u64,
+        f64,
+        u32,
+    ) -> *mut core::ffi::c_void,
+    stream_set_dispatch_queue: unsafe extern "C" fn(*mut core::ffi::c_void, *mut core::ffi::c_void),
+    stream_start: unsafe extern "C" fn(*mut core::ffi::c_void) -> u8,
+    stream_stop: unsafe extern "C" fn(*mut core::ffi::c_void),
+    stream_invalidate: unsafe extern "C" fn(*mut core::ffi::c_void),
+    stream_release: unsafe extern "C" fn(*mut core::ffi::c_void),
+}
+
+#[cfg(target_os = "macos")]
+unsafe impl Send for FSEventsApi {}
+
+#[cfg(target_os = "macos")]
+unsafe impl Sync for FSEventsApi {}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn dispatch_queue_create(
+        label: *const libc::c_char,
+        attr: *const core::ffi::c_void,
+    ) -> *mut core::ffi::c_void;
+    fn dispatch_release(object: *mut core::ffi::c_void);
+}
+
+#[cfg(target_os = "macos")]
+fn fsevents_api() -> Option<&'static FSEventsApi> {
+    static API: OnceLock<Option<FSEventsApi>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let cf = libc::dlopen(
+            c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation".as_ptr(),
+            libc::RTLD_LAZY | libc::RTLD_LOCAL,
+        );
+        let cs = libc::dlopen(
+            c"/System/Library/Frameworks/CoreServices.framework/CoreServices".as_ptr(),
+            libc::RTLD_LAZY | libc::RTLD_LOCAL,
+        );
+        if cf.is_null() || cs.is_null() {
+            return None;
+        }
+        macro_rules! load_sym {
+            ($lib:expr, $name:literal, $ty:ty) => {{
+                let ptr = libc::dlsym($lib, $name.as_ptr());
+                if ptr.is_null() {
+                    return None;
+                }
+                std::mem::transmute::<*mut core::ffi::c_void, $ty>(ptr)
+            }};
+        }
+        let cf_type_array_callbacks =
+            libc::dlsym(cf, c"kCFTypeArrayCallBacks".as_ptr()) as *const core::ffi::c_void;
+        if cf_type_array_callbacks.is_null() {
+            return None;
+        }
+        Some(FSEventsApi {
+            cf_string_create_with_bytes: load_sym!(
+                cf,
+                c"CFStringCreateWithBytes",
+                unsafe extern "C" fn(*const core::ffi::c_void, *const u8, isize, u32, u8) -> *const core::ffi::c_void
+            ),
+            cf_array_create: load_sym!(
+                cf,
+                c"CFArrayCreate",
+                unsafe extern "C" fn(*const core::ffi::c_void, *const *const core::ffi::c_void, isize, *const core::ffi::c_void) -> *const core::ffi::c_void
+            ),
+            cf_release: load_sym!(cf, c"CFRelease", unsafe extern "C" fn(*const core::ffi::c_void)),
+            cf_type_array_callbacks,
+            stream_create: load_sym!(
+                cs,
+                c"FSEventStreamCreate",
+                unsafe extern "C" fn(*const core::ffi::c_void, FSEventStreamCallback, *mut FSEventStreamContext, *const core::ffi::c_void, u64, f64, u32) -> *mut core::ffi::c_void
+            ),
+            stream_set_dispatch_queue: load_sym!(
+                cs,
+                c"FSEventStreamSetDispatchQueue",
+                unsafe extern "C" fn(*mut core::ffi::c_void, *mut core::ffi::c_void)
+            ),
+            stream_start: load_sym!(cs, c"FSEventStreamStart", unsafe extern "C" fn(*mut core::ffi::c_void) -> u8),
+            stream_stop: load_sym!(cs, c"FSEventStreamStop", unsafe extern "C" fn(*mut core::ffi::c_void)),
+            stream_invalidate: load_sym!(cs, c"FSEventStreamInvalidate", unsafe extern "C" fn(*mut core::ffi::c_void)),
+            stream_release: load_sym!(cs, c"FSEventStreamRelease", unsafe extern "C" fn(*mut core::ffi::c_void)),
+        })
+    })
+    .as_ref()
+}
+
+#[cfg(target_os = "macos")]
+struct MacWatcherCtx {
+    root_key: String,
+    stop: Arc<AtomicBool>,
+    tree_epoch: Arc<AtomicU64>,
+    content_epoch: Arc<AtomicU64>,
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn release_mac_watcher_ctx(info: *const core::ffi::c_void) {
+    if !info.is_null() {
+        drop(Box::from_raw(info as *mut MacWatcherCtx));
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn mac_fsevents_callback(
+    _stream_ref: *const core::ffi::c_void,
+    client_info: *mut core::ffi::c_void,
+    num_events: usize,
+    event_paths: *mut core::ffi::c_void,
+    event_flags: *const u32,
+    _event_ids: *const u64,
+) {
+    if client_info.is_null() || num_events == 0 {
+        return;
+    }
+    let ctx = &*(client_info as *const MacWatcherCtx);
+    if ctx.stop.load(Ordering::Acquire) {
+        return;
+    }
+
+    const FLAG_MUST_SCAN_SUBDIRS: u32 = 0x0000_0001;
+    const FLAG_USER_DROPPED: u32 = 0x0000_0002;
+    const FLAG_KERNEL_DROPPED: u32 = 0x0000_0004;
+    const FLAG_ROOT_CHANGED: u32 = 0x0000_0020;
+    const FLAG_MOUNT: u32 = 0x0000_0040;
+    const FLAG_UNMOUNT: u32 = 0x0000_0080;
+    const FLAG_RESCAN_MASK: u32 = FLAG_MUST_SCAN_SUBDIRS
+        | FLAG_USER_DROPPED
+        | FLAG_KERNEL_DROPPED
+        | FLAG_ROOT_CHANGED
+        | FLAG_MOUNT
+        | FLAG_UNMOUNT;
+    const FLAG_ITEM_CREATED: u32 = 0x0000_0100;
+    const FLAG_ITEM_REMOVED: u32 = 0x0000_0200;
+    const FLAG_ITEM_RENAMED: u32 = 0x0000_0800;
+    const FLAG_ITEM_IS_FILE: u32 = 0x0001_0000;
+    const FLAG_ITEM_IS_DIR: u32 = 0x0002_0000;
+    const FLAG_STRUCTURAL_MASK: u32 =
+        FLAG_ITEM_CREATED | FLAG_ITEM_REMOVED | FLAG_ITEM_RENAMED | FLAG_ITEM_IS_DIR;
+
+    let paths = std::slice::from_raw_parts(event_paths as *const *const libc::c_char, num_events);
+    let flags = std::slice::from_raw_parts(event_flags, num_events);
+
+    let mut full_rescan = false;
+    let mut structural_change = false;
+    let mut single_removals: Vec<String> = Vec::new();
+    let mut tree_removals: Vec<String> = Vec::new();
+
+    for (&c_path, &fl) in paths.iter().zip(flags.iter()) {
+        if (fl & FLAG_RESCAN_MASK) != 0 {
+            full_rescan = true;
+            structural_change = true;
+            break;
+        }
+        if c_path.is_null() {
+            continue;
+        }
+        let Ok(raw_str) = std::ffi::CStr::from_ptr(c_path).to_str() else {
+            full_rescan = true;
+            structural_change = true;
+            break;
+        };
+        let key = {
+            let trimmed = raw_str.trim_end_matches('/');
+            if trimmed.is_empty() && raw_str.starts_with('/') {
+                "/".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let is_file_only = (fl & FLAG_ITEM_IS_FILE) != 0 && (fl & FLAG_STRUCTURAL_MASK) == 0;
+        let is_ignore_file = key.ends_with("/.gitignore")
+            || key.ends_with("/.ignore")
+            || key == ".gitignore"
+            || key == ".ignore";
+        if is_file_only && !is_ignore_file {
+            single_removals.push(key);
+        } else {
+            structural_change = true;
+            tree_removals.push(key);
+        }
+    }
+
+    {
+        let mut lru = global().contents.write();
+        if full_rescan {
+            lru.remove_under(&ctx.root_key);
+        } else {
+            for k in &single_removals {
+                lru.remove(k);
+            }
+            for k in &tree_removals {
+                lru.remove_under(k);
+            }
+        }
+    }
+    ctx.content_epoch.fetch_add(1, Ordering::AcqRel);
+    if structural_change {
+        ctx.tree_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
+    let active = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let tree_epoch = Arc::new(AtomicU64::new(1));
+    let content_epoch = Arc::new(AtomicU64::new(1));
+
+    let inactive = || {
+        Arc::new(DirWatcher {
+            active: active.clone(),
+            stop: stop.clone(),
+            tree_epoch: tree_epoch.clone(),
+            content_epoch: content_epoch.clone(),
+            mac_stream: Mutex::new(None),
+        })
+    };
+
+    let Some(api) = fsevents_api() else {
+        return inactive();
+    };
+    let Some(root_str) = root.to_str() else {
+        return inactive();
+    };
+
+    const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const FS_EVENT_STREAM_EVENT_ID_SINCE_NOW: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+    const FS_EVENT_CREATE_FLAGS: u32 = 0x0000_0002 | 0x0000_0004 | 0x0000_0010; // NoDefer | WatchRoot | FileEvents
+
+    unsafe {
+        let cf_path = (api.cf_string_create_with_bytes)(
+            std::ptr::null(),
+            root_str.as_ptr(),
+            root_str.len() as isize,
+            CF_STRING_ENCODING_UTF8,
+            0,
+        );
+        if cf_path.is_null() {
+            return inactive();
+        }
+        let paths_arr = (api.cf_array_create)(
+            std::ptr::null(),
+            &cf_path,
+            1,
+            api.cf_type_array_callbacks,
+        );
+        (api.cf_release)(cf_path);
+        if paths_arr.is_null() {
+            return inactive();
+        }
+
+        let ctx_box = Box::new(MacWatcherCtx {
+            root_key: lru_key(&root),
+            stop: stop.clone(),
+            tree_epoch: tree_epoch.clone(),
+            content_epoch: content_epoch.clone(),
+        });
+        let ctx_ptr = Box::into_raw(ctx_box);
+        let mut fs_ctx = FSEventStreamContext {
+            version: 0,
+            info: ctx_ptr as *mut core::ffi::c_void,
+            retain: None,
+            release: Some(release_mac_watcher_ctx),
+            copy_description: None,
+        };
+
+        let stream = (api.stream_create)(
+            std::ptr::null(),
+            mac_fsevents_callback,
+            &mut fs_ctx,
+            paths_arr,
+            FS_EVENT_STREAM_EVENT_ID_SINCE_NOW,
+            0.0,
+            FS_EVENT_CREATE_FLAGS,
+        );
+        (api.cf_release)(paths_arr);
+        if stream.is_null() {
+            drop(Box::from_raw(ctx_ptr));
+            return inactive();
+        }
+
+        let queue = dispatch_queue_create(c"fastsh.fsevents".as_ptr(), std::ptr::null());
+        if queue.is_null() {
+            (api.stream_release)(stream);
+            return inactive();
+        }
+
+        (api.stream_set_dispatch_queue)(stream, queue);
+        let started = (api.stream_start)(stream) != 0;
+        if !started {
+            (api.stream_invalidate)(stream);
+            (api.stream_release)(stream);
+            dispatch_release(queue);
+            return inactive();
+        }
+
+        active.store(true, Ordering::Release);
+        Arc::new(DirWatcher {
+            active,
+            stop,
+            tree_epoch,
+            content_epoch,
+            mac_stream: Mutex::new(Some(MacFsStream { stream, queue })),
+        })
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(windows))]
+    use std::thread;
+    #[cfg(not(windows))]
+    use std::time::Duration;
 
     #[test]
     fn cache_invalidates_synchronously_and_via_watcher() {
@@ -898,14 +1353,22 @@ mod tests {
 
     #[test]
     fn lru_key_normalizes_unc_and_lru_evicts_old_entries() {
-        assert_eq!(
-            lru_key(Path::new(r"\\?\UNC\Server\Share\Repo\File.RS")),
-            r"\\server\share\repo\file.rs"
-        );
-        assert_eq!(
-            lru_key(Path::new(r"\\?\F:\Repos\Fastsh\SRC\Main.rs")),
-            r"f:\repos\fastsh\src\main.rs"
-        );
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                lru_key(Path::new(r"\\?\UNC\Server\Share\Repo\File.RS")),
+                r"\\server\share\repo\file.rs"
+            );
+            assert_eq!(
+                lru_key(Path::new(r"\\?\F:\Repos\Fastsh\SRC\Main.rs")),
+                r"f:\repos\fastsh\src\main.rs"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(lru_key(Path::new("/tmp/Repo/Main.rs/")), "/tmp/Repo/Main.rs");
+            assert_eq!(lru_key(Path::new("/")), "/");
+        }
 
         let mut lru = ContentLru::new(10);
         lru.insert("a".into(), 1, 0, Arc::new(vec![1; 6]));
@@ -964,17 +1427,18 @@ mod tests {
         let d1 = cache.read_file_verified(&child).unwrap();
         assert_eq!(&*d1, b"cached_payload\n");
 
-        // Remove child directory directly and wait briefly for ReadDirectoryChangesW event
+        let child_key = lru_key(&canonical_key(&child));
+        // Remove child directory directly and wait briefly for directory watcher event
         fs::remove_dir_all(&sub).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while std::time::Instant::now() < deadline {
-            if cache.contents.read().get_unchecked(&lru_key(&child)).is_none() {
+            if cache.contents.read().get_unchecked(&child_key).is_none() {
                 break;
             }
             thread::sleep(Duration::from_millis(25));
         }
         assert!(
-            cache.contents.read().get_unchecked(&lru_key(&child)).is_none(),
+            cache.contents.read().get_unchecked(&child_key).is_none(),
             "stale child remained in content LRU after directory deletion"
         );
 

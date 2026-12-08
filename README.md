@@ -80,7 +80,7 @@ cargo build --release --locked
 ./target/release/fastsh run 'echo hello | rg hello'
 ```
 
-For an MCP client, register the absolute path to `target/release/fastsh` as the stdio command and pass `mcp` as its argument. The server exposes `run`, `run_batch`, and `session`. On macOS, FastSH reads workspace files directly. Automatic configuration and enforcement hooks are Windows installer features.
+For an MCP client, register the absolute path to `target/release/fastsh` as the stdio command and pass `mcp` as its argument. The server exposes `run`, `run_batch`, and `session`, backed on macOS by a native `posix_spawn` + `kqueue` runner and an FSEvents workspace cache (`FASTSH_NO_CACHE=1` disables caching). Automatic configuration and enforcement hooks are Windows installer features.
 
 To benchmark with Node.js and `rg` on `PATH`, run the following. The harness compares local stdio MCP round trips with fresh `zsh` commands and native `rg` processes, checks each result, and reports medians, p95s, and raw samples.
 

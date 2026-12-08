@@ -1,15 +1,17 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
+use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,6 +19,23 @@ use parking_lot::Mutex;
 
 const ORPHAN_DRAIN: Duration = Duration::from_millis(150);
 const STOPPED_PIPE_DRAIN: Duration = Duration::from_millis(25);
+const ABORT_POLL_SLICE: Duration = Duration::from_millis(250);
+
+const POSIX_SPAWN_SETPGROUP: libc::c_short = 0x0002;
+const POSIX_SPAWN_SETSIGDEF: libc::c_short = 0x0004;
+const POSIX_SPAWN_SETSIGMASK: libc::c_short = 0x0008;
+const POSIX_SPAWN_CLOEXEC_DEFAULT: libc::c_short = 0x4000;
+
+extern "C" {
+    fn posix_spawn_file_actions_addchdir_np(
+        file_actions: *mut libc::posix_spawn_file_actions_t,
+        path: *const libc::c_char,
+    ) -> libc::c_int;
+    fn posix_spawn_file_actions_addinherit_np(
+        file_actions: *mut libc::posix_spawn_file_actions_t,
+        filedes: libc::c_int,
+    ) -> libc::c_int;
+}
 
 pub type AbortEvent = ();
 pub type JobHandle = Arc<ProcessGroup>;
@@ -42,20 +61,47 @@ impl ProcessGroup {
     }
 }
 
+fn wait_pid_status(pid: libc::pid_t) -> io::Result<i32> {
+    let mut status: libc::c_int = 0;
+    loop {
+        let res = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if res >= 0 {
+            return Ok(decode_wait_status(status));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+fn decode_wait_status(status: libc::c_int) -> i32 {
+    if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else if libc::WIFSIGNALED(status) {
+        128 + libc::WTERMSIG(status)
+    } else {
+        1
+    }
+}
+
 pub struct Process {
-    child: Child,
+    pid: Option<libc::pid_t>,
     group: JobHandle,
 }
 
 impl Process {
     fn observe_exit(&self) -> io::Result<()> {
+        let Some(pid) = self.pid else {
+            return Ok(());
+        };
         let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
         // WNOWAIT observes exit without allowing the group leader's PID to be reused.
         loop {
             let result = unsafe {
                 libc::waitid(
                     libc::P_PID,
-                    self.child.id(),
+                    pid as libc::id_t,
                     info.as_mut_ptr(),
                     libc::WEXITED | libc::WNOWAIT,
                 )
@@ -72,17 +118,19 @@ impl Process {
 
     fn reap(mut self) -> io::Result<i32> {
         self.group.terminate();
-        let status = self.child.wait()?;
-        Ok(status
-            .code()
-            .unwrap_or_else(|| 128 + status.signal().unwrap_or_default()))
+        let Some(pid) = self.pid.take() else {
+            return Ok(1);
+        };
+        wait_pid_status(pid)
     }
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
         self.group.terminate();
-        let _ = self.child.wait();
+        if let Some(pid) = self.pid.take() {
+            let _ = wait_pid_status(pid);
+        }
     }
 }
 
@@ -150,9 +198,74 @@ pub struct ExternalResult {
     pub timed_out: bool,
 }
 
+type PathCacheMap = HashMap<(u64, OsString, OsString), PathBuf>;
+
+struct CachedEnvp {
+    _storage: Vec<CString>,
+    ptrs: Vec<*const libc::c_char>,
+}
+
+unsafe impl Send for CachedEnvp {}
+unsafe impl Sync for CachedEnvp {}
+
+static ENV_CACHE: OnceLock<HashMap<OsString, OsString>> = OnceLock::new();
+static ENVP_CACHE: OnceLock<CachedEnvp> = OnceLock::new();
+static PATH_CACHE: OnceLock<Mutex<PathCacheMap>> = OnceLock::new();
+
+pub fn cached_process_env_ref() -> &'static HashMap<OsString, OsString> {
+    ENV_CACHE.get_or_init(|| std::env::vars_os().collect())
+}
+
 pub fn cached_process_env() -> HashMap<OsString, OsString> {
-    static ENV: OnceLock<HashMap<OsString, OsString>> = OnceLock::new();
-    ENV.get_or_init(|| std::env::vars_os().collect()).clone()
+    cached_process_env_ref().clone()
+}
+
+fn build_envp(env: &HashMap<OsString, OsString>) -> CachedEnvp {
+    let mut storage = Vec::with_capacity(env.len());
+    let mut ptrs = Vec::with_capacity(env.len() + 1);
+    for (k, v) in env {
+        let kb = k.as_bytes();
+        let vb = v.as_bytes();
+        if kb.is_empty() || kb.contains(&0) || kb.contains(&b'=') || vb.contains(&0) {
+            continue;
+        }
+        let mut entry = Vec::with_capacity(kb.len() + 1 + vb.len() + 1);
+        entry.extend_from_slice(kb);
+        entry.push(b'=');
+        entry.extend_from_slice(vb);
+        if let Ok(cs) = CString::new(entry) {
+            ptrs.push(cs.as_ptr());
+            storage.push(cs);
+        }
+    }
+    ptrs.push(std::ptr::null());
+    CachedEnvp {
+        _storage: storage,
+        ptrs,
+    }
+}
+
+fn cached_envp_ref() -> &'static CachedEnvp {
+    ENVP_CACHE.get_or_init(|| build_envp(cached_process_env_ref()))
+}
+
+fn hash_os_str(s: &OsStr) -> u64 {
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+        return false;
+    }
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
 }
 
 pub fn resolve_executable(
@@ -160,9 +273,269 @@ pub fn resolve_executable(
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
 ) -> Result<PathBuf, String> {
-    let paths = env.get(OsStr::new("PATH")).map(OsString::as_os_str);
-    which::which_in(name, paths.or(Some(OsStr::new("/usr/bin:/bin"))), cwd)
-        .map_err(|_| format!("command not found: {}", name.to_string_lossy()))
+    let raw_bytes = name.as_bytes();
+    if raw_bytes.contains(&b'/') {
+        let p = Path::new(name);
+        let candidate = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        };
+        if is_executable_file(&candidate) {
+            return Ok(candidate);
+        }
+        return Err(format!("command not found: {}", name.to_string_lossy()));
+    }
+
+    let path_var = env
+        .get(OsStr::new("PATH"))
+        .map(OsString::as_os_str)
+        .unwrap_or(OsStr::new("/usr/bin:/bin"));
+    let path_hash = hash_os_str(path_var);
+    let path_has_relative = std::env::split_paths(path_var)
+        .any(|seg| seg.as_os_str().is_empty() || seg.is_relative());
+    let cwd_key = if path_has_relative {
+        cwd.as_os_str().to_os_string()
+    } else {
+        OsString::new()
+    };
+    let name_key = name.to_os_string();
+
+    let cache = PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = cache.lock();
+        if let Some(hit) = guard.get(&(path_hash, cwd_key.clone(), name_key.clone())) {
+            if is_executable_file(hit) {
+                return Ok(hit.clone());
+            }
+        }
+    }
+
+    let resolved = which::which_in(name, Some(path_var), cwd)
+        .map_err(|_| format!("command not found: {}", name.to_string_lossy()))?;
+
+    let mut guard = cache.lock();
+    if guard.len() >= 256 {
+        guard.clear();
+    }
+    guard.insert((path_hash, cwd_key, name_key), resolved.clone());
+    Ok(resolved)
+}
+
+fn create_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as RawFd; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    if unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0
+        || unsafe { libc::fcntl(write_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((read_fd, write_fd))
+}
+
+struct FileActionsGuard(libc::posix_spawn_file_actions_t);
+
+impl FileActionsGuard {
+    fn new() -> Result<Self, String> {
+        let mut actions: libc::posix_spawn_file_actions_t = std::ptr::null_mut();
+        let rc = unsafe { libc::posix_spawn_file_actions_init(&mut actions) };
+        if rc != 0 {
+            return Err(format!("posix_spawn_file_actions_init: {}", io::Error::from_raw_os_error(rc)));
+        }
+        Ok(Self(actions))
+    }
+
+    fn add_dup_or_inherit(&mut self, src: RawFd, dst: RawFd) -> Result<(), String> {
+        let rc = unsafe {
+            if src == dst {
+                posix_spawn_file_actions_addinherit_np(&mut self.0, dst)
+            } else {
+                libc::posix_spawn_file_actions_adddup2(&mut self.0, src, dst)
+            }
+        };
+        if rc != 0 {
+            return Err(format!("posix_spawn file action: {}", io::Error::from_raw_os_error(rc)));
+        }
+        Ok(())
+    }
+
+    fn add_open_devnull(&mut self, dst: RawFd) -> Result<(), String> {
+        let rc = unsafe {
+            libc::posix_spawn_file_actions_addopen(
+                &mut self.0,
+                dst,
+                c"/dev/null".as_ptr(),
+                libc::O_RDONLY,
+                0,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("posix_spawn addopen: {}", io::Error::from_raw_os_error(rc)));
+        }
+        Ok(())
+    }
+
+    fn add_chdir(&mut self, cwd: &CString) -> Result<(), String> {
+        let rc = unsafe { posix_spawn_file_actions_addchdir_np(&mut self.0, cwd.as_ptr()) };
+        if rc != 0 {
+            return Err(format!("posix_spawn addchdir: {}", io::Error::from_raw_os_error(rc)));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for FileActionsGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::posix_spawn_file_actions_destroy(&mut self.0);
+        }
+    }
+}
+
+struct SpawnAttrGuard(libc::posix_spawnattr_t);
+
+impl SpawnAttrGuard {
+    fn new_isolated() -> Result<Self, String> {
+        let mut attr: libc::posix_spawnattr_t = std::ptr::null_mut();
+        let rc = unsafe { libc::posix_spawnattr_init(&mut attr) };
+        if rc != 0 {
+            return Err(format!("posix_spawnattr_init: {}", io::Error::from_raw_os_error(rc)));
+        }
+        let mut guard = Self(attr);
+        let flags = POSIX_SPAWN_SETPGROUP
+            | POSIX_SPAWN_SETSIGDEF
+            | POSIX_SPAWN_SETSIGMASK
+            | POSIX_SPAWN_CLOEXEC_DEFAULT;
+        let rc = unsafe { libc::posix_spawnattr_setflags(&mut guard.0, flags) };
+        if rc != 0 {
+            return Err(format!("posix_spawnattr_setflags: {}", io::Error::from_raw_os_error(rc)));
+        }
+        let rc = unsafe { libc::posix_spawnattr_setpgroup(&mut guard.0, 0) };
+        if rc != 0 {
+            return Err(format!("posix_spawnattr_setpgroup: {}", io::Error::from_raw_os_error(rc)));
+        }
+        let mut sigdefault: libc::sigset_t = 0;
+        unsafe {
+            libc::sigemptyset(&mut sigdefault);
+            libc::sigaddset(&mut sigdefault, libc::SIGPIPE);
+        }
+        let rc = unsafe { libc::posix_spawnattr_setsigdefault(&mut guard.0, &sigdefault) };
+        if rc != 0 {
+            return Err(format!("posix_spawnattr_setsigdefault: {}", io::Error::from_raw_os_error(rc)));
+        }
+        let mut sigmask: libc::sigset_t = 0;
+        unsafe {
+            libc::sigemptyset(&mut sigmask);
+        }
+        let rc = unsafe { libc::posix_spawnattr_setsigmask(&mut guard.0, &sigmask) };
+        if rc != 0 {
+            return Err(format!("posix_spawnattr_setsigmask: {}", io::Error::from_raw_os_error(rc)));
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for SpawnAttrGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::posix_spawnattr_destroy(&mut self.0);
+        }
+    }
+}
+
+struct RawSpawned {
+    pid: libc::pid_t,
+    stdin_write: Option<OwnedFd>,
+    stdout_read: OwnedFd,
+    stderr_read: OwnedFd,
+}
+
+fn posix_spawn_isolated(
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    pipe_stdin: bool,
+) -> Result<RawSpawned, String> {
+    let prog_c = CString::new(program.as_os_str().as_bytes())
+        .map_err(|_| format!("{}: path contains NUL byte", program.display()))?;
+    let cwd_c = CString::new(cwd.as_os_str().as_bytes())
+        .map_err(|_| format!("{}: cwd contains NUL byte", cwd.display()))?;
+
+    let mut argv_storage = Vec::with_capacity(args.len() + 1);
+    let mut argv_ptrs = Vec::with_capacity(args.len() + 2);
+    argv_ptrs.push(prog_c.as_ptr());
+    argv_storage.push(prog_c);
+    for arg in args {
+        let cs = CString::new(arg.as_bytes())
+            .map_err(|_| format!("{}: argument contains NUL byte", program.display()))?;
+        argv_ptrs.push(cs.as_ptr());
+        argv_storage.push(cs);
+    }
+    argv_ptrs.push(std::ptr::null());
+
+    let custom_envp;
+    let envp_ptr = if std::ptr::eq(env, cached_process_env_ref()) {
+        cached_envp_ref().ptrs.as_ptr()
+    } else {
+        custom_envp = build_envp(env);
+        custom_envp.ptrs.as_ptr()
+    };
+
+    let (stdin_read, stdin_write) = if pipe_stdin {
+        let (r, w) = create_cloexec_pipe().map_err(|e| format!("create stdin pipe: {e}"))?;
+        (Some(r), Some(w))
+    } else {
+        (None, None)
+    };
+    let (stdout_read, stdout_write) =
+        create_cloexec_pipe().map_err(|e| format!("create stdout pipe: {e}"))?;
+    let (stderr_read, stderr_write) =
+        create_cloexec_pipe().map_err(|e| format!("create stderr pipe: {e}"))?;
+
+    let mut actions = FileActionsGuard::new()?;
+    if let Some(ref r) = stdin_read {
+        actions.add_dup_or_inherit(r.as_raw_fd(), libc::STDIN_FILENO)?;
+    } else {
+        actions.add_open_devnull(libc::STDIN_FILENO)?;
+    }
+    actions.add_dup_or_inherit(stdout_write.as_raw_fd(), libc::STDOUT_FILENO)?;
+    actions.add_dup_or_inherit(stderr_write.as_raw_fd(), libc::STDERR_FILENO)?;
+    actions.add_chdir(&cwd_c)?;
+
+    let attr = SpawnAttrGuard::new_isolated()?;
+
+    let mut pid: libc::pid_t = 0;
+    let rc = unsafe {
+        libc::posix_spawn(
+            &mut pid,
+            argv_storage[0].as_ptr(),
+            &actions.0,
+            &attr.0,
+            argv_ptrs.as_ptr() as *const *mut libc::c_char,
+            envp_ptr as *const *mut libc::c_char,
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::from_raw_os_error(rc);
+        return Err(format!("{}: {err}", program.display()));
+    }
+
+    // Drop child-side pipe ends in parent immediately so EOF is observed when child exits.
+    drop(stdin_read);
+    drop(stdout_write);
+    drop(stderr_write);
+
+    Ok(RawSpawned {
+        pid,
+        stdin_write,
+        stdout_read,
+        stderr_read,
+    })
 }
 
 pub fn spawn_isolated(
@@ -172,37 +545,26 @@ pub fn spawn_isolated(
     env: &HashMap<OsString, OsString>,
 ) -> Result<SpawnedProcess, String> {
     let (stop_read, stop_write) = UnixStream::pair().map_err(|error| error.to_string())?;
-    let child = Command::new(program)
-        .args(args)
-        .current_dir(cwd)
-        .env_clear()
-        .envs(env)
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("{}: {error}", program.display()))?;
-    let pid = child.id();
+    let raw = posix_spawn_isolated(program, args, cwd, env, true)?;
+    let pid = raw.pid as u32;
     let job = Arc::new(ProcessGroup {
-        leader: Mutex::new(Some(pid as libc::pid_t)),
+        leader: Mutex::new(Some(raw.pid)),
         stop_read,
         stop_write,
     });
-    let mut process = Process {
-        child,
+    let process = Process {
+        pid: Some(raw.pid),
         group: job.clone(),
     };
 
     let pipes = (|| -> io::Result<_> {
-        let stdout = PipeReader::new(process.child.stdout.take().unwrap().into(), job.clone())?;
-        let stderr = PipeReader::new(process.child.stderr.take().unwrap().into(), job.clone())?;
-        let stdin = process.child.stdin.take().unwrap();
-        set_nonblocking(stdin.as_raw_fd())?;
-        let fd: OwnedFd = stdin.into();
+        let stdout = PipeReader::new(raw.stdout_read, job.clone())?;
+        let stderr = PipeReader::new(raw.stderr_read, job.clone())?;
+        let stdin_fd = raw.stdin_write.unwrap();
+        set_nonblocking(stdin_fd.as_raw_fd())?;
         Ok((
             PipeWriter {
-                file: File::from(fd),
+                file: File::from(stdin_fd),
                 group: job.clone(),
             },
             stdout,
@@ -305,21 +667,141 @@ pub fn wait_process_exit(process: Process) -> i32 {
     process.reap().unwrap_or(1)
 }
 
-enum Completion {
-    ProcessExited(io::Result<()>),
-    PipeClosed,
+/// Ensures the child's process group is killed and the child is reaped on any early exit.
+struct ChildCleanup {
+    pid: Option<libc::pid_t>,
 }
 
-fn collect_pipe(
-    mut pipe: PipeReader,
-    ready: mpsc::Sender<Completion>,
-) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = pipe.read_to_end(&mut bytes);
-        let _ = ready.send(Completion::PipeClosed);
-        bytes
-    })
+impl ChildCleanup {
+    fn new(pid: libc::pid_t) -> Self {
+        Self { pid: Some(pid) }
+    }
+
+    fn kill_group(&self) {
+        if let Some(pid) = self.pid {
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+    }
+
+    fn reap(mut self) -> io::Result<i32> {
+        self.kill_group();
+        let Some(pid) = self.pid.take() else {
+            return Ok(1);
+        };
+        wait_pid_status(pid)
+    }
+}
+
+impl Drop for ChildCleanup {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+            let _ = wait_pid_status(pid);
+        }
+    }
+}
+
+fn child_has_exited_nowait(pid: libc::pid_t) -> bool {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let res = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+        )
+    };
+    res == 0 && info.si_pid != 0
+}
+
+fn drain_nonblocking(file: &mut File, out: &mut Vec<u8>) -> bool {
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => return false,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return true,
+            Err(_) => return false,
+        }
+    }
+}
+
+fn duration_to_timespec(dur: Duration) -> libc::timespec {
+    libc::timespec {
+        tv_sec: dur.as_secs().min(i64::MAX as u64) as libc::time_t,
+        tv_nsec: dur.subsec_nanos() as libc::c_long,
+    }
+}
+
+fn drain_after_kill(
+    kq_fd: RawFd,
+    stdout_file: &mut Option<File>,
+    stderr_file: &mut Option<File>,
+    stdout_buf: &mut Vec<u8>,
+    stderr_buf: &mut Vec<u8>,
+) {
+    if let Some(f) = stdout_file.as_mut() {
+        if !drain_nonblocking(f, stdout_buf) {
+            *stdout_file = None;
+        }
+    }
+    if let Some(f) = stderr_file.as_mut() {
+        if !drain_nonblocking(f, stderr_buf) {
+            *stderr_file = None;
+        }
+    }
+    if stdout_file.is_none() && stderr_file.is_none() {
+        return;
+    }
+
+    let drain_end = Instant::now() + STOPPED_PIPE_DRAIN;
+    let mut events: [libc::kevent; 4] = unsafe { std::mem::zeroed() };
+    while stdout_file.is_some() || stderr_file.is_some() {
+        let rem = drain_end.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        let ts = duration_to_timespec(rem);
+        let n = unsafe {
+            libc::kevent(
+                kq_fd,
+                std::ptr::null(),
+                0,
+                events.as_mut_ptr(),
+                events.len() as libc::c_int,
+                &ts,
+            )
+        };
+        if n < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        for ev in &events[..n as usize] {
+            match ev.udata as usize {
+                1 => {
+                    if let Some(f) = stdout_file.as_mut() {
+                        if !drain_nonblocking(f, stdout_buf) {
+                            *stdout_file = None;
+                        }
+                    }
+                }
+                2 => {
+                    if let Some(f) = stderr_file.as_mut() {
+                        if !drain_nonblocking(f, stderr_buf) {
+                            *stderr_file = None;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -344,75 +826,300 @@ pub fn run_external<R: Read + Send + 'static>(
         return Ok(result);
     }
 
-    let mut spawned = spawn_isolated(program, args, cwd, env)?;
-    let (ready, completions) = mpsc::channel();
-    let stdout = collect_pipe(spawned.stdout_read.take().unwrap(), ready.clone());
-    let stderr = collect_pipe(spawned.stderr_read.take().unwrap(), ready.clone());
-    let stdin = spawned.stdin_write.take().unwrap();
+    let raw = posix_spawn_isolated(program, args, cwd, env, stdin_reader.is_some())?;
+    let pid = raw.pid;
+    let guard = ChildCleanup::new(pid);
+
+    set_nonblocking(raw.stdout_read.as_raw_fd())
+        .map_err(|e| format!("configure stdout pipe: {e}"))?;
+    set_nonblocking(raw.stderr_read.as_raw_fd())
+        .map_err(|e| format!("configure stderr pipe: {e}"))?;
+    let mut stdout_file: Option<File> = Some(File::from(raw.stdout_read));
+    let mut stderr_file: Option<File> = Some(File::from(raw.stderr_read));
+
     if let Some(mut input) = stdin_reader {
+        let mut stdin = File::from(raw.stdin_write.unwrap());
         thread::spawn(move || {
-            let mut buf = [0; 16 * 1024];
+            let mut buf = [0u8; 16 * 1024];
             while let Ok(count @ 1..) = input.read(&mut buf) {
-                if write_all_handle(&stdin, &buf[..count]).is_err() {
+                if stdin.write_all(&buf[..count]).is_err() {
                     break;
                 }
             }
         });
-    } else {
-        drop(stdin);
     }
-    let process = spawned.process;
-    let watcher = thread::spawn(move || {
-        let _ = ready.send(Completion::ProcessExited(process.observe_exit()));
-        process
-    });
 
-    let mut pipes_open = 2;
-    let mut observed_exit = None;
-    while let Ok(completion) = match deadline {
-        Some(end) => completions.recv_timeout(end.saturating_duration_since(Instant::now())),
-        None => completions
-            .recv()
-            .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
-    } {
-        match completion {
-            Completion::PipeClosed => pipes_open -= 1,
-            Completion::ProcessExited(status) => {
-                observed_exit = Some(status);
-                break;
+    let kq_raw = unsafe { libc::kqueue() };
+    if kq_raw < 0 {
+        return Err(format!("kqueue failed: {}", io::Error::last_os_error()));
+    }
+    let kq = unsafe { OwnedFd::from_raw_fd(kq_raw) };
+    let _ = unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+
+    let stdout_fd = stdout_file.as_ref().unwrap().as_raw_fd();
+    let stderr_fd = stderr_file.as_ref().unwrap().as_raw_fd();
+    let changes = [
+        libc::kevent {
+            ident: stdout_fd as usize,
+            filter: libc::EVFILT_READ,
+            flags: libc::EV_ADD,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::without_provenance_mut(1),
+        },
+        libc::kevent {
+            ident: stderr_fd as usize,
+            filter: libc::EVFILT_READ,
+            flags: libc::EV_ADD,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::without_provenance_mut(2),
+        },
+        libc::kevent {
+            ident: pid as usize,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::without_provenance_mut(3),
+        },
+    ];
+
+    let mut events: [libc::kevent; 8] = unsafe { std::mem::zeroed() };
+    let zero_ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let n = loop {
+        let n = unsafe {
+            libc::kevent(
+                kq.as_raw_fd(),
+                changes.as_ptr(),
+                changes.len() as libc::c_int,
+                events.as_mut_ptr(),
+                events.len() as libc::c_int,
+                &zero_ts,
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
             }
+            return Err(format!("kevent register failed: {err}"));
+        }
+        break n as usize;
+    };
+
+    let mut exited = false;
+    let mut proc_filter_error = false;
+    for ev in &events[..n] {
+        if (ev.flags & libc::EV_ERROR) != 0 {
+            if ev.udata as usize == 3 || ev.filter == libc::EVFILT_PROC {
+                if ev.data == libc::ESRCH as isize || child_has_exited_nowait(pid) {
+                    exited = true;
+                } else {
+                    proc_filter_error = true;
+                }
+            }
+            continue;
+        }
+        match ev.udata as usize {
+            1 => {
+                if let Some(f) = stdout_file.as_mut() {
+                    if !drain_nonblocking(f, &mut result.stdout) {
+                        stdout_file = None;
+                    }
+                }
+            }
+            2 => {
+                if let Some(f) = stderr_file.as_mut() {
+                    if !drain_nonblocking(f, &mut result.stderr) {
+                        stderr_file = None;
+                    }
+                }
+            }
+            3 => exited = true,
+            _ => {}
         }
     }
 
-    if matches!(observed_exit, Some(Ok(()))) {
-        let drain_end = Instant::now() + ORPHAN_DRAIN;
-        let drain_end = deadline.map_or(drain_end, |end| end.min(drain_end));
-        while pipes_open > 0 {
-            if completions
-                .recv_timeout(drain_end.saturating_duration_since(Instant::now()))
-                .is_err()
-            {
+    if !exited && proc_filter_error && child_has_exited_nowait(pid) {
+        exited = true;
+    }
+
+    let mut orphan_deadline: Option<Instant> = None;
+    let mut timed_out = false;
+
+    loop {
+        if exited {
+            if let Some(f) = stdout_file.as_mut() {
+                if !drain_nonblocking(f, &mut result.stdout) {
+                    stdout_file = None;
+                }
+            }
+            if let Some(f) = stderr_file.as_mut() {
+                if !drain_nonblocking(f, &mut result.stderr) {
+                    stderr_file = None;
+                }
+            }
+            if stdout_file.is_none() && stderr_file.is_none() {
                 break;
             }
-            pipes_open -= 1;
+            let now = Instant::now();
+            let drain_end = *orphan_deadline.get_or_insert_with(|| {
+                let target = now + ORPHAN_DRAIN;
+                deadline.map_or(target, |end| end.min(target))
+            });
+            if now >= drain_end {
+                result.reaped_helpers = 1;
+                guard.kill_group();
+                drain_after_kill(
+                    kq.as_raw_fd(),
+                    &mut stdout_file,
+                    &mut stderr_file,
+                    &mut result.stdout,
+                    &mut result.stderr,
+                );
+                break;
+            }
+            let ts = duration_to_timespec(drain_end.saturating_duration_since(now));
+            let n = unsafe {
+                libc::kevent(
+                    kq.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    events.as_mut_ptr(),
+                    events.len() as libc::c_int,
+                    &ts,
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("kevent drain failed: {err}"));
+            }
+            for ev in &events[..n as usize] {
+                match ev.udata as usize {
+                    1 => {
+                        if let Some(f) = stdout_file.as_mut() {
+                            if !drain_nonblocking(f, &mut result.stdout) {
+                                stdout_file = None;
+                            }
+                        }
+                    }
+                    2 => {
+                        if let Some(f) = stderr_file.as_mut() {
+                            if !drain_nonblocking(f, &mut result.stderr) {
+                                stderr_file = None;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        if abort_flag.load(Ordering::Relaxed) {
+            timed_out = true;
+            guard.kill_group();
+            drain_after_kill(
+                kq.as_raw_fd(),
+                &mut stdout_file,
+                &mut stderr_file,
+                &mut result.stdout,
+                &mut result.stderr,
+            );
+            break;
+        }
+
+        let wait_dur = match deadline {
+            Some(end) => {
+                let rem = end.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    timed_out = true;
+                    guard.kill_group();
+                    drain_after_kill(
+                        kq.as_raw_fd(),
+                        &mut stdout_file,
+                        &mut stderr_file,
+                        &mut result.stdout,
+                        &mut result.stderr,
+                    );
+                    break;
+                }
+                if proc_filter_error {
+                    rem.min(Duration::from_millis(10))
+                } else {
+                    rem
+                }
+            }
+            None => {
+                if proc_filter_error {
+                    Duration::from_millis(10)
+                } else {
+                    ABORT_POLL_SLICE
+                }
+            }
+        };
+
+        let ts = duration_to_timespec(wait_dur);
+        let n = unsafe {
+            libc::kevent(
+                kq.as_raw_fd(),
+                std::ptr::null(),
+                0,
+                events.as_mut_ptr(),
+                events.len() as libc::c_int,
+                &ts,
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("kevent wait failed: {err}"));
+        }
+
+        for ev in &events[..n as usize] {
+            match ev.udata as usize {
+                1 => {
+                    if let Some(f) = stdout_file.as_mut() {
+                        if !drain_nonblocking(f, &mut result.stdout) {
+                            stdout_file = None;
+                        }
+                    }
+                }
+                2 => {
+                    if let Some(f) = stderr_file.as_mut() {
+                        if !drain_nonblocking(f, &mut result.stderr) {
+                            stderr_file = None;
+                        }
+                    }
+                }
+                3 => exited = true,
+                _ => {}
+            }
+        }
+
+        if !exited
+            && (proc_filter_error || (stdout_file.is_none() && stderr_file.is_none()))
+            && child_has_exited_nowait(pid)
+        {
+            exited = true;
         }
     }
 
-    spawned.job.terminate();
-    let process = watcher
-        .join()
-        .map_err(|_| "child watcher failed".to_string())?;
-    let exit_code = process
+    let exit_code = guard
         .reap()
         .map_err(|error| format!("wait for child: {error}"))?;
-    result.stdout = stdout.join().unwrap_or_default();
-    result.stderr = stderr.join().unwrap_or_default();
-    if let Some(status) = observed_exit {
-        status.map_err(|error| format!("observe child exit: {error}"))?;
-        if !abort_flag.load(Ordering::Relaxed) {
-            result.exit_code = exit_code;
-            result.timed_out = false;
-        }
+    if !timed_out && !abort_flag.load(Ordering::Relaxed) {
+        result.exit_code = exit_code;
+        result.timed_out = false;
     }
     Ok(result)
 }
