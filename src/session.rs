@@ -10,10 +10,8 @@ use std::time::{Duration, Instant};
 use deno_task_shell::parser::{self, CommandInner, PipelineInner, Sequence, Word, WordPart};
 use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
-use windows_sys::Win32::Storage::FileSystem::ReadFile;
-
 use crate::output;
-use crate::runner_win::{self, OwnedHandle};
+use crate::runner::{self, JobHandle, PipeReader, PipeWriter};
 use crate::shell::{self, BatchJob};
 use crate::workspace_cache;
 
@@ -40,7 +38,7 @@ enum WaitForSpec {
 
 enum SessionLaunch {
     Direct(PathBuf, Vec<OsString>),
-    CmdRaw(String),
+    Shell(String),
 }
 
 struct SessionOutputState {
@@ -91,8 +89,8 @@ impl SessionOutputState {
 
 struct Session {
     pid: u32,
-    job: OwnedHandle,
-    stdin_write: Arc<Mutex<Option<OwnedHandle>>>,
+    job: JobHandle,
+    stdin_write: Arc<Mutex<Option<PipeWriter>>>,
     shared: Arc<(Mutex<SessionOutputState>, Condvar)>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -142,8 +140,7 @@ impl SessionManager {
                 shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf())
             }
             (Some(r), Some(raw)) => {
-                let p = shell::normalize_windows_path(raw);
-                let candidate = if p.is_absolute() { p } else { r.join(p) };
+                let candidate = shell::resolve_arg_path(r, raw);
                 shell::check_path_within_root(r, &candidate)?
             }
             (None, _) => shell::resolve_cwd(cwd).map_err(|e| e.to_string())?,
@@ -161,15 +158,15 @@ impl SessionManager {
             None => None,
         };
 
-        let env = runner_win::cached_process_env();
+        let env = runner::cached_process_env();
         let launch = resolve_session_command(cmd, &resolved_cwd, &env)?;
 
         let mut spawned = match launch {
             SessionLaunch::Direct(program, args) => {
-                runner_win::spawn_isolated(&program, &args, &resolved_cwd, &env)?
+                runner::spawn_isolated(&program, &args, &resolved_cwd, &env)?
             }
-            SessionLaunch::CmdRaw(raw_cmd) => {
-                runner_win::spawn_cmd_raw(&raw_cmd, &resolved_cwd, &env)?
+            SessionLaunch::Shell(raw_cmd) => {
+                runner::spawn_shell_command(&raw_cmd, &resolved_cwd, &env)?
             }
         };
         let pid = spawned.pid;
@@ -194,7 +191,7 @@ impl SessionManager {
         let err_thread = spawn_session_reader(stderr_h, shared.clone(), false);
         let shared_wait = shared.clone();
         let watch_thread = thread::spawn(move || {
-            let code = runner_win::wait_process_exit(&process_h);
+            let code = runner::wait_process_exit(process_h);
             let (lock, cvar) = &*shared_wait;
             let mut guard = lock_unpoisoned(lock);
             guard.exited = true;
@@ -202,7 +199,6 @@ impl SessionManager {
             guard.generation = guard.generation.wrapping_add(1);
             cvar.notify_all();
             drop(guard);
-            drop(process_h);
         });
 
         let id = format!("s{}", self.next_id.fetch_add(1, Ordering::Relaxed));
@@ -343,7 +339,7 @@ impl SessionManager {
             let stdin_h = stdin_guard
                 .as_ref()
                 .ok_or_else(|| format!("session '{id}' stdin is closed"))?;
-            runner_win::write_all_handle(stdin_h, input.as_bytes())?;
+            runner::write_all_handle(stdin_h, input.as_bytes())?;
         }
 
         if wait_for.is_none() && wait_ms.is_none() && timeout_ms.is_none() {
@@ -400,8 +396,8 @@ impl SessionManager {
         };
 
         let pid = sess.pid;
-        // Terminate the job before taking stdin_write so any blocked WriteFile unblocks with ERROR_BROKEN_PIPE.
-        runner_win::terminate_job(&sess.job, 1);
+        // Terminate before taking the stdin lock to unblock any concurrent writer.
+        runner::terminate_job(&sess.job, 1);
         drop(lock_unpoisoned(&sess.stdin_write).take());
         drop(sess.job);
 
@@ -593,7 +589,7 @@ impl Drop for SessionManager {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.sessions.lock() {
             for (_, sess) in guard.drain() {
-                runner_win::terminate_job(&sess.job, 1);
+                runner::terminate_job(&sess.job, 1);
                 drop(lock_unpoisoned(&sess.stdin_write).take());
             }
         }
@@ -601,29 +597,16 @@ impl Drop for SessionManager {
 }
 
 fn spawn_session_reader(
-    handle: OwnedHandle,
+    mut handle: PipeReader,
     shared: Arc<(Mutex<SessionOutputState>, Condvar)>,
     is_stdout: bool,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut buf = [0u8; 8192];
-        loop {
-            let mut read_bytes: u32 = 0;
-            let ok = unsafe {
-                ReadFile(
-                    handle.raw(),
-                    buf.as_mut_ptr(),
-                    buf.len() as u32,
-                    &mut read_bytes,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok == 0 || read_bytes == 0 {
-                break;
-            }
+        while let Some(count) = runner::read_pipe(&mut handle, &mut buf) {
             let (lock, cvar) = &*shared;
             if let Ok(mut guard) = lock.lock() {
-                guard.push_bytes(&buf[..read_bytes as usize]);
+                guard.push_bytes(&buf[..count]);
                 cvar.notify_all();
             }
         }
@@ -656,14 +639,21 @@ fn resolve_session_command(
                             if let CommandInner::Simple(s) = &c.inner {
                                 if s.env_vars.is_empty() && !s.args.is_empty() {
                                     if let Some(parts) = try_literal_args(&s.args) {
-                                        let prog = runner_win::resolve_executable(
+                                        let program = runner::resolve_executable(
                                             OsStr::new(&parts[0]),
                                             cwd,
                                             env,
-                                        )?;
-                                        let args: Vec<OsString> =
-                                            parts.into_iter().skip(1).map(OsString::from).collect();
-                                        return Ok(SessionLaunch::Direct(prog, args));
+                                        );
+                                        match program {
+                                            Ok(program) => {
+                                                let args = parts.into_iter().skip(1).map(OsString::from).collect();
+                                                return Ok(SessionLaunch::Direct(program, args));
+                                            }
+                                            #[cfg(windows)]
+                                            Err(error) => return Err(error),
+                                            #[cfg(target_os = "macos")]
+                                            Err(_) => return Ok(SessionLaunch::Shell(cmd.to_string())),
+                                        }
                                     }
                                 }
                             }
@@ -674,7 +664,7 @@ fn resolve_session_command(
         }
     }
 
-    Ok(SessionLaunch::CmdRaw(cmd.to_string()))
+    Ok(SessionLaunch::Shell(cmd.to_string()))
 }
 
 fn try_literal_args(words: &[Word]) -> Option<Vec<String>> {
@@ -706,7 +696,7 @@ fn try_literal_args(words: &[Word]) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// Runs a ~1-second latency profiler + Windows 11 Dev Drive & tool check.
+/// Profiles local command latency and checks tools on PATH.
 pub async fn run_doctor() -> String {
     let total_start = Instant::now();
     let cpus = std::thread::available_parallelism()
@@ -721,11 +711,13 @@ pub async fn run_doctor() -> String {
     report.push_str("fastsh doctor\n");
     report.push_str("=============\n");
     report.push_str(&format!("Binary:   {exe_path}\n"));
-    report.push_str(&format!("OS / CPU: Windows · {cpus} logical threads\n"));
+    let platform = if cfg!(windows) { "Windows" } else { "macOS" };
+    report.push_str(&format!("OS / CPU: {platform} · {cpus} logical threads\n"));
     report.push_str(&format!("CWD:      {}\n", cwd.display()));
     report.push_str(&format!("Web search: {}\n", crate::web::search_provider_status()));
 
-    if let Some((root, fs_name, is_refs)) = runner_win::inspect_volume(&cwd) {
+    #[cfg(windows)]
+    if let Some((root, fs_name, is_refs)) = runner::inspect_volume(&cwd) {
         if is_refs {
             report.push_str(&format!(
                 "Storage:  {root} ({fs_name} Dev Drive — optimal for fast builds & Defender async scan)\n"
@@ -781,29 +773,35 @@ pub async fn run_doctor() -> String {
     let rg_cold = shell::run_batch(rg_jobs.clone(), None).await;
     let rg_warm = shell::run_batch(rg_jobs, None).await;
 
+    let (external_cmd, external_label) = if cfg!(windows) {
+        ("cmd /c exit 0", "cmd /c exit")
+    } else {
+        ("/usr/bin/true", "/usr/bin/true")
+    };
     // 3. External native spawn latency (5 runs)
     let mut ext_samples = Vec::with_capacity(5);
     for _ in 0..5 {
         let t = Instant::now();
-        let _ = shell::run_command("cmd /c exit 0", None, None).await;
-        ext_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+        if shell::run_command(external_cmd, None, None).await.is_ok_and(|o| o.exit_code == 0) {
+            ext_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
     }
     ext_samples.sort_by(|a, b| a.total_cmp(b));
-    let ext_med = ext_samples[2];
+    let external_note = ext_samples.get(ext_samples.len() / 2)
+        .map_or_else(|| "unavailable".to_string(), |ms| format!("{ms:.2} ms"));
 
-    // 4. PowerShell 5.1 baseline (1 run)
-    let ps_t = Instant::now();
-    let ps_res = shell::run_command(
-        "powershell -NoProfile -NonInteractive -Command exit 0",
-        None,
-        Some(5000),
-    )
-    .await;
-    let ps_ms = ps_t.elapsed().as_secs_f64() * 1000.0;
-    let ps_note = match ps_res {
+    let (shell_cmd, shell_label) = if cfg!(windows) {
+        ("powershell -NoProfile -NonInteractive -Command exit 0", "powershell 5.1 (-NoProfile)")
+    } else {
+        ("/bin/zsh -f -c 'exit 0'", "zsh (-f)")
+    };
+    let shell_start = Instant::now();
+    let shell_result = shell::run_command(shell_cmd, None, Some(5000)).await;
+    let shell_ms = shell_start.elapsed().as_secs_f64() * 1000.0;
+    let shell_note = match shell_result {
         Ok(o) if o.exit_code == 0 => {
-            let ratio = ps_ms / builtin_med.max(0.05);
-            format!("{ps_ms:.1} ms ({ratio:.0}x slower than fastsh built-in)")
+            let ratio = shell_ms / builtin_med.max(0.05);
+            format!("{shell_ms:.1} ms ({ratio:.0}x slower than fastsh built-in)")
         }
         _ => "unavailable".to_string(),
     };
@@ -823,8 +821,8 @@ pub async fn run_doctor() -> String {
         "  piped `| rg` self-test:            {}\n",
         if pipe_ok { "PASS" } else { "FAIL" }
     ));
-    report.push_str(&format!("  external (cmd /c exit, median 5):  {ext_med:.2} ms\n"));
-    report.push_str(&format!("  powershell 5.1 (-NoProfile):       {ps_note}\n"));
+    report.push_str(&format!("  {:<34} {external_note}\n", format!("external ({external_label}, median of 5):")));
+    report.push_str(&format!("  {:<34} {shell_note}\n", format!("{shell_label}:")));
     report.push_str(&format!(
         "  workspace cache:                   enabled={} (trees={}, entries={}, lru={}KB, hits={}, misses={})\n",
         workspace_cache::global().is_enabled(),
@@ -855,9 +853,14 @@ mod tests {
     #[test]
     fn session_start_wait_for_banner_and_kill_work() {
         let mgr = SessionManager::new();
+        let cmd = if cfg!(windows) {
+            "cmd /c echo BEFORE_TOKEN & ping -n 2 127.0.0.1 >nul"
+        } else {
+            "echo BEFORE_TOKEN; sleep 2"
+        };
         let out = mgr
             .start_with_root_opts(
-                "cmd /c echo BEFORE_TOKEN & ping -n 2 127.0.0.1 >nul",
+                cmd,
                 None,
                 None,
                 Some("BEFORE_TOKEN"),
@@ -878,9 +881,14 @@ mod tests {
     #[test]
     fn kill_unblocks_full_stdin_pipe_writer_without_deadlock() {
         let mgr = Arc::new(SessionManager::new());
+        let cmd = if cfg!(windows) {
+            "cmd /c ping -n 4 127.0.0.1 >nul"
+        } else {
+            "/bin/sleep 4"
+        };
         let out = mgr
             .start_with_root_opts(
-                "cmd /c ping -n 4 127.0.0.1 >nul",
+                cmd,
                 None,
                 None,
                 None,

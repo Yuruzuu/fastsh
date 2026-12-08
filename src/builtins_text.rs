@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,9 +15,10 @@ use grep_regex::RegexMatcherBuilder;
 use ignore::WalkBuilder;
 
 use crate::output;
-use crate::runner_win;
+use crate::runner;
 use crate::shell::{
-    arg_strings, dispatch_subcommand, read_text_inputs, ExecCtx, ExecStats, PathAccess,
+    arg_strings, dispatch_subcommand, display_path, env_names_equal, read_text_inputs, ExecCtx,
+    ExecStats, PathAccess,
 };
 use crate::workspace_cache;
 
@@ -1123,7 +1125,7 @@ pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                     } else {
                         format!("{}", sz.div_ceil(1024))
                     };
-                    let rel = dir.strip_prefix(cwd).unwrap_or(&dir).to_string_lossy().replace('\\', "/");
+                    let rel = display_path(dir.strip_prefix(cwd).unwrap_or(&dir));
                     let label = if rel.is_empty() { "." } else { &rel };
                     out.push_str(&format!("{disp}\t{label}\n"));
                 }
@@ -1176,13 +1178,13 @@ pub(crate) fn run_path_util_sync(
     let Some(raw) = positional.first() else {
         return (1, String::new(), "missing path operand\n".to_string());
     };
-    let norm = raw.replace('\\', "/");
+    let norm = display_path(Path::new(raw));
     match kind {
         PathUtilKind::Basename => {
-            let mut b = Path::new(&norm)
+            let mut b = Path::new(norm.as_ref())
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or(norm);
+                .unwrap_or_else(|| norm.into_owned());
             if let Some(suffix) = positional.get(1) {
                 if b.len() > suffix.len() && b.ends_with(suffix.as_str()) {
                     b.truncate(b.len() - suffix.len());
@@ -1191,7 +1193,7 @@ pub(crate) fn run_path_util_sync(
             (0, format!("{b}\n"), String::new())
         }
         PathUtilKind::Dirname => {
-            let d = Path::new(&norm)
+            let d = Path::new(norm.as_ref())
                 .parent()
                 .map(|p| {
                     let s = p.to_string_lossy().into_owned();
@@ -1210,7 +1212,7 @@ pub(crate) fn run_path_util_sync(
                 }
                 (
                     0,
-                    format!("{}\n", canonical.to_string_lossy().replace('\\', "/")),
+                    format!("{}\n", display_path(&canonical)),
                     String::new(),
                 )
             }
@@ -1537,8 +1539,8 @@ pub(crate) fn run_which_sync(
         }
         if crate::shell::is_builtin_name(name) {
             out.push_str(&format!("{name}: fastsh built-in\n"));
-        } else if let Ok(p) = runner_win::resolve_executable(std::ffi::OsStr::new(name), cwd, env) {
-            out.push_str(&format!("{}\n", p.to_string_lossy().replace('\\', "/")));
+        } else if let Ok(p) = runner::resolve_executable(std::ffi::OsStr::new(name), cwd, env) {
+            out.push_str(&format!("{}\n", display_path(&p)));
         } else {
             err.push_str(&format!("{name} not found\n"));
             code = 1;
@@ -1625,24 +1627,10 @@ pub(crate) fn run_env_sync(
         env_orig.clone()
     };
     for u in unsets {
-        let stale: Vec<_> = env_map
-            .keys()
-            .filter(|k| k.to_string_lossy().eq_ignore_ascii_case(&u))
-            .cloned()
-            .collect();
-        for k in stale {
-            env_map.remove(&k);
-        }
+        env_map.retain(|key, _| !env_names_equal(key, OsStr::new(&u)));
     }
     for (k, v) in assigns {
-        let stale: Vec<_> = env_map
-            .keys()
-            .filter(|ek| ek.to_string_lossy().eq_ignore_ascii_case(&k))
-            .cloned()
-            .collect();
-        for sk in stale {
-            env_map.remove(&sk);
-        }
+        env_map.retain(|key, _| !env_names_equal(key, OsStr::new(&k)));
         env_map.insert(std::ffi::OsString::from(k), std::ffi::OsString::from(v));
     }
 

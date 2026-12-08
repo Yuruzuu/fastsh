@@ -1,26 +1,39 @@
 use std::collections::{HashMap, VecDeque};
+#[cfg(windows)]
 use std::ffi::OsString;
 use std::fs;
+#[cfg(windows)]
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+#[cfg(windows)]
+use std::sync::mpsc;
+use std::sync::{Arc, OnceLock};
+#[cfg(windows)]
 use std::thread;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+#[cfg(windows)]
+use std::time::Duration;
+use std::time::{Instant, UNIX_EPOCH};
 
-use crate::runner_win::OwnedHandle;
+#[cfg(windows)]
+use crate::runner::OwnedHandle;
 use parking_lot::{Mutex, RwLock};
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_IO_PENDING, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadDirectoryChangesW, FILE_ACTION_MODIFIED, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME,
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
     CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
 };
@@ -181,12 +194,14 @@ pub struct DirWatcher {
     stop: Arc<AtomicBool>,
     pub(crate) tree_epoch: Arc<AtomicU64>,
     pub(crate) content_epoch: Arc<AtomicU64>,
+    #[cfg(windows)]
     stop_event: Option<Arc<OwnedHandle>>,
 }
 
 impl DirWatcher {
     fn stop(&self) {
         self.stop.store(true, Ordering::Release);
+        #[cfg(windows)]
         if let Some(evt) = &self.stop_event {
             if evt.is_valid() {
                 unsafe {
@@ -221,7 +236,7 @@ pub fn global() -> &'static WorkspaceCache {
             .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
             .unwrap_or(false);
         WorkspaceCache {
-            enabled: AtomicBool::new(!disabled),
+            enabled: AtomicBool::new(cfg!(windows) && !disabled),
             trees: Mutex::new(HashMap::new()),
             watchers: Mutex::new(VecDeque::new()),
             contents: RwLock::new(ContentLru::new(MAX_CACHE_CONTENT_BYTES)),
@@ -280,8 +295,9 @@ impl WorkspaceCache {
 
     #[allow(dead_code)]
     pub fn set_enabled(&self, val: bool) {
-        self.enabled.store(val, Ordering::Relaxed);
-        if !val {
+        let enabled = cfg!(windows) && val;
+        self.enabled.store(enabled, Ordering::Relaxed);
+        if !enabled {
             self.clear_all();
         }
     }
@@ -640,6 +656,7 @@ impl WorkspaceCache {
     }
 }
 
+#[cfg(windows)]
 fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
     let active = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
@@ -844,7 +861,17 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
     })
 }
 
-#[cfg(test)]
+#[cfg(target_os = "macos")]
+fn spawn_dir_watcher(_root: PathBuf) -> Arc<DirWatcher> {
+    Arc::new(DirWatcher {
+        active: Arc::new(AtomicBool::new(false)),
+        stop: Arc::new(AtomicBool::new(false)),
+        tree_epoch: Arc::new(AtomicU64::new(0)),
+        content_epoch: Arc::new(AtomicU64::new(0)),
+    })
+}
+
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 

@@ -113,6 +113,7 @@ pub fn start_ui_server_background(
     })
 }
 
+#[cfg(windows)]
 fn find_chromium_app_browser() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
@@ -132,6 +133,7 @@ fn find_chromium_app_browser() -> Option<PathBuf> {
     which::which("msedge").ok().or_else(|| which::which("chrome").ok())
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn app_profile_dir() -> PathBuf {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         if !local.trim().is_empty() {
@@ -141,6 +143,7 @@ pub(crate) fn app_profile_dir() -> PathBuf {
     std::env::temp_dir().join("fastsh-ui-profile")
 }
 
+#[cfg(windows)]
 fn launch_ui_window(url: &str, force_browser: bool) -> Option<Child> {
     if !force_browser {
         if let Some(browser_exe) = find_chromium_app_browser() {
@@ -175,6 +178,17 @@ fn launch_ui_window(url: &str, force_browser: bool) -> Option<Child> {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let _ = cmd.spawn();
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn launch_ui_window(url: &str, _force_browser: bool) -> Option<Child> {
+    let _ = Command::new("/usr/bin/open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
     None
 }
 

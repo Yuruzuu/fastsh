@@ -6,7 +6,12 @@ mod encoding;
 mod install;
 mod metrics;
 mod output;
-mod runner_win;
+#[cfg(target_os = "macos")]
+#[path = "runner_macos.rs"]
+mod runner;
+#[cfg(windows)]
+#[path = "runner_win.rs"]
+mod runner;
 mod session;
 mod shell;
 mod ui;
@@ -29,7 +34,7 @@ use session::SessionManager;
 use shell::BatchJob;
 
 #[derive(Parser)]
-#[command(name = "fastsh", version, about = "Fast native Windows 11 command runner & MCP server")]
+#[command(name = "fastsh", version, about = "Fast native command runner & MCP server")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -41,7 +46,7 @@ enum Commands {
     Run {
         /// Command string to execute
         cmd: String,
-        /// Working directory (accepts /f/..., F:/..., F:\...)
+        /// Working directory
         #[arg(long)]
         cwd: Option<String>,
         /// Timeout in milliseconds
@@ -65,9 +70,9 @@ enum Commands {
         #[arg(long)]
         stdin: bool,
     },
-    /// Run 1-second latency profiler and Windows 11 Dev Drive check
+    /// Profile command latency and check tools on PATH
     Doctor,
-    /// Auto-configure fastsh for installed AI coding agents
+    /// Auto-configure fastsh for installed AI coding agents (Windows)
     Install {
         /// Preview detected agents and target config paths without modifying files
         #[arg(long)]
@@ -82,7 +87,7 @@ enum Commands {
         #[arg(long)]
         no_hooks: bool,
     },
-    /// Remove fastsh from detected AI coding agent configs
+    /// Remove fastsh from detected AI coding agent configs (Windows)
     Uninstall {
         /// Preview changes without modifying files
         #[arg(long)]
@@ -235,7 +240,7 @@ impl FastshMcp {
 
 #[tool_router]
 impl FastshMcp {
-    #[tool(description = "Run a single POSIX/bash command in-process (rg, grep, fd, find, ls, cat, head, tail, wc, sort, uniq, sed, diff, cut, tr, awk, jq, xargs, tee, nl, stat, du, outline, slice, fetch, websearch, mkdir, rm, cp, mv, fold, compact) or isolated Windows external .exe with zero orphan-pipe hangs.")]
+    #[tool(description = "Run a single POSIX/bash command in-process (rg, grep, fd, find, ls, cat, head, tail, wc, sort, uniq, sed, diff, cut, tr, awk, jq, xargs, tee, nl, stat, du, outline, slice, fetch, websearch, mkdir, rm, cp, mv, fold, compact) or run an external program with timeout and pipe cleanup.")]
     async fn run(&self, Parameters(args): Parameters<RunArgs>) -> Result<CallToolResult, McpError> {
         let cap = args.max_output_bytes.unwrap_or(self.run_max_output_bytes);
         let compact = args.compact.unwrap_or(false);
@@ -441,7 +446,7 @@ impl FastshMcp {
 impl ServerHandler for FastshMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Fast cached Windows shell MCP. Prefer `run_batch` with top-level `cwd` + `cmds: [...]` (or `jobs` with `id`/`after` DAG). In-process built-ins: `rg --counts`, `fd | xargs wc -l`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`, `fetch --find/--section/--lines`, and `session(wait_for=...)`.",
+            "Fast native shell MCP. Prefer `run_batch` with top-level `cwd` + `cmds: [...]` (or `jobs` with `id`/`after` DAG). In-process built-ins: `rg --counts`, `fd | xargs wc -l`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`, `fetch --find/--section/--lines`, and `session(wait_for=...)`.",
         )
     }
 
@@ -505,6 +510,10 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         println!();
         return Ok(());
     };
+
+    if cfg!(target_os = "macos") && matches!(cmd, Commands::Install { .. } | Commands::Uninstall { .. }) {
+        anyhow::bail!("automatic setup is available on Windows; on macOS register `fastsh mcp` in your client settings");
+    }
 
     match cmd {
         Commands::Run {

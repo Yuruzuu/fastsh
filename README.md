@@ -70,7 +70,25 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for reproducible commands, recorded video r
 
 ---
 
-## 5-Second Install (Previewable & Reversible)
+## macOS source build
+
+Build on Apple Silicon with Rust and the macOS Command Line Tools.
+
+```sh
+cargo build --release --locked
+./target/release/fastsh doctor
+./target/release/fastsh run 'echo hello | rg hello'
+```
+
+For an MCP client, register the absolute path to `target/release/fastsh` as the stdio command and pass `mcp` as its argument. The server exposes `run`, `run_batch`, and `session`. On macOS, FastSH reads workspace files directly. Automatic configuration and enforcement hooks are Windows installer features.
+
+To benchmark with Node.js and `rg` on `PATH`, run the following. The harness compares local stdio MCP round trips with fresh `zsh` commands and native `rg` processes, checks each result, and reports medians, p95s, and raw samples.
+
+```sh
+node benchmarks/macos.mjs > target/macos-benchmark.json
+```
+
+## 5-Second Windows Install (Previewable & Reversible)
 
 Download `fastsh-windows-x86_64.exe` from [GitHub Releases](../../releases), verify `SHA256SUMS.txt`, and run:
 

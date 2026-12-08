@@ -39,7 +39,7 @@ use crate::encoding::{
     EncodingMode, IconvCommand, PipeReaderAdapter, FALLBACK_PROBE_BYTES,
 };
 use crate::output;
-use crate::runner_win::{self, OwnedHandle};
+use crate::runner::{self, AbortEvent};
 use crate::web;
 use crate::workspace_cache::{self, CachedFileEntry, DirWatcher};
 
@@ -246,7 +246,7 @@ pub(crate) enum PathAccess {
 pub(crate) struct ExecCtx {
     pub stats: Arc<ExecStats>,
     pub root: Option<PathBuf>,
-    pub abort_event: Option<Arc<OwnedHandle>>,
+    pub abort_event: Option<Arc<AbortEvent>>,
     pub allowed_read_files: Arc<Vec<PathBuf>>,
 }
 
@@ -265,8 +265,8 @@ impl ExecCtx {
                     if access == PathAccess::Read && !self.allowed_read_files.is_empty() {
                         if let Ok(canon) = canonicalize_clean(&candidate) {
                             if self.allowed_read_files.iter().any(|allowed| {
-                                path_starts_with_ci(allowed, &canon)
-                                    && path_starts_with_ci(&canon, allowed)
+                                path_starts_with(allowed, &canon)
+                                    && path_starts_with(&canon, allowed)
                             }) {
                                 return Ok(canon);
                             }
@@ -281,7 +281,8 @@ impl ExecCtx {
 }
 
 /// Normalizes `/f/...`, `F:/...`, and `F:\...` into a native Windows `PathBuf`.
-pub fn normalize_windows_path(raw: &str) -> PathBuf {
+#[cfg(windows)]
+pub fn normalize_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
     let bytes = trimmed.as_bytes();
     if bytes.len() >= 2 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() {
@@ -307,7 +308,13 @@ pub fn normalize_windows_path(raw: &str) -> PathBuf {
     PathBuf::from(trimmed.replace('/', "\\"))
 }
 
+#[cfg(target_os = "macos")]
+pub fn normalize_path(raw: &str) -> PathBuf {
+    PathBuf::from(raw)
+}
+
 /// Canonicalizes an existing path and strips the Windows `\\?\` verbatim prefix.
+#[cfg(windows)]
 pub fn canonicalize_clean(path: &Path) -> io::Result<PathBuf> {
     let canon = fs::canonicalize(path)?;
     let s = canon.to_string_lossy();
@@ -318,6 +325,11 @@ pub fn canonicalize_clean(path: &Path) -> io::Result<PathBuf> {
     } else {
         Ok(canon)
     }
+}
+
+#[cfg(target_os = "macos")]
+pub fn canonicalize_clean(path: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(path)
 }
 
 /// Resolves and canonicalizes a `--root` fence directory.
@@ -350,7 +362,8 @@ fn normalize_lexical_components(path: &Path) -> PathBuf {
     out
 }
 
-fn path_starts_with_ci(candidate: &Path, root: &Path) -> bool {
+#[cfg(windows)]
+fn path_starts_with(candidate: &Path, root: &Path) -> bool {
     let c_comps: Vec<String> = candidate
         .components()
         .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
@@ -362,8 +375,21 @@ fn path_starts_with_ci(candidate: &Path, root: &Path) -> bool {
     c_comps.len() >= r_comps.len() && c_comps[..r_comps.len()] == r_comps[..]
 }
 
+#[cfg(target_os = "macos")]
+fn path_starts_with(candidate: &Path, root: &Path) -> bool {
+    candidate.starts_with(root)
+}
+
 fn blocked_root_err() -> String {
     "[blocked by --root: path escapes allowed root]".to_string()
+}
+
+pub(crate) fn env_names_equal(left: &OsStr, right: &OsStr) -> bool {
+    if cfg!(windows) {
+        left.eq_ignore_ascii_case(right)
+    } else {
+        left == right
+    }
 }
 
 /// Fail-closed root containment check for Read, Write, and Unlink operations.
@@ -409,7 +435,7 @@ pub(crate) fn check_path_within_root_access(
                             let parent = cur.parent().ok_or_else(blocked_root_err)?;
                             let clean_parent =
                                 canonicalize_clean(parent).map_err(|_| blocked_root_err())?;
-                            if !path_starts_with_ci(&clean_parent, &clean_root) {
+                            if !path_starts_with(&clean_parent, &clean_root) {
                                 return Err(blocked_root_err());
                             }
                             return Ok(clean_parent.join(seg));
@@ -431,7 +457,7 @@ pub(crate) fn check_path_within_root_access(
     }
 
     let final_clean = normalize_lexical_components(&cur);
-    if path_starts_with_ci(&final_clean, &clean_root) {
+    if path_starts_with(&final_clean, &clean_root) {
         Ok(final_clean)
     } else {
         Err(blocked_root_err())
@@ -448,7 +474,7 @@ pub fn resolve_cwd(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
     let base = std::env::current_dir()?;
     let target = match cwd {
         Some(raw) if !raw.trim().is_empty() => {
-            let p = normalize_windows_path(raw);
+            let p = normalize_path(raw);
             if p.is_absolute() {
                 p
             } else {
@@ -463,7 +489,7 @@ pub fn resolve_cwd(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
 
 pub(crate) fn resolve_arg_path(cwd: &Path, raw: &str) -> PathBuf {
     use std::path::Component;
-    let p = normalize_windows_path(raw);
+    let p = normalize_path(raw);
     if p.is_absolute() || matches!(p.components().next(), Some(Component::Prefix(_))) {
         p
     } else {
@@ -473,6 +499,7 @@ pub(crate) fn resolve_arg_path(cwd: &Path, raw: &str) -> PathBuf {
 
 /// Normalizes `/f/...`, `/dev/null`, and `F:\...` tokens inside a POSIX command string
 /// before passing it to `deno_task_shell::parser::parse`.
+#[cfg(windows)]
 pub fn preprocess_command(cmd: &str) -> String {
     let bytes = cmd.as_bytes();
     let mut out = String::with_capacity(cmd.len() + 8);
@@ -595,6 +622,11 @@ pub fn preprocess_command(cmd: &str) -> String {
     out
 }
 
+#[cfg(target_os = "macos")]
+pub fn preprocess_command(cmd: &str) -> String {
+    cmd.to_owned()
+}
+
 pub fn is_builtin_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(
@@ -702,6 +734,7 @@ struct AstWalkInfo {
     is_single_fetch: bool,
     sim_cwd: Option<PathBuf>,
     subst_depth: usize,
+    #[cfg(windows)]
     extra_env_upper: HashSet<String>,
 }
 
@@ -722,10 +755,12 @@ fn check_redirect_within_root(
                         .to_string(),
                 );
             };
-            if raw.eq_ignore_ascii_case("NUL") {
+            if (cfg!(windows) && raw.eq_ignore_ascii_case("NUL"))
+                || (cfg!(target_os = "macos") && raw == "/dev/null")
+            {
                 return Ok(());
             }
-            let p = normalize_windows_path(&raw);
+            let p = normalize_path(&raw);
             let cand = if p.is_absolute() || matches!(p.components().next(), Some(std::path::Component::Prefix(_))) {
                 p
             } else if let Some(cur) = sim_cwd {
@@ -783,12 +818,13 @@ fn collect_sequence(
 ) -> Result<(), String> {
     match seq {
         Sequence::ShellVar(ev) => {
-            if root.is_some() && ev.name.eq_ignore_ascii_case("PWD") {
+            if root.is_some() && env_names_equal(OsStr::new(&ev.name), OsStr::new("PWD")) {
                 return Err(
                     "[blocked by --root: direct PWD assignment is not allowed under --root]"
                         .to_string(),
                 );
             }
+            #[cfg(windows)]
             if ev.name.bytes().any(|b| b.is_ascii_lowercase()) {
                 if info.subst_depth > 0 {
                     return Err(format!(
@@ -882,7 +918,7 @@ fn collect_command(
     match inner {
         CommandInner::Simple(simple) => {
             for ev in &simple.env_vars {
-                if root.is_some() && ev.name.eq_ignore_ascii_case("PWD") {
+                if root.is_some() && env_names_equal(OsStr::new(&ev.name), OsStr::new("PWD")) {
                     return Err(
                         "[blocked by --root: direct PWD assignment is not allowed under --root]"
                             .to_string(),
@@ -906,7 +942,7 @@ fn collect_command(
                                 for arg_w in simple.args.iter().skip(1) {
                                     if let Some(raw) = literal_word_text(arg_w) {
                                         let var_name = raw.split('=').next().unwrap_or("");
-                                        if var_name.eq_ignore_ascii_case("PWD") {
+                                        if env_names_equal(OsStr::new(var_name), OsStr::new("PWD")) {
                                             return Err(
                                                 "[blocked by --root: cannot export PWD under --root]"
                                                     .to_string(),
@@ -992,12 +1028,14 @@ fn collect_word_subcommands(
 /// `deno_task_shell` uppercases variable names on read (`get_var`) and `export`,
 /// whereas `Sequence::ShellVar` stores them verbatim. Uppercasing assignment names
 /// keeps `$name` expansion consistent on Windows.
+#[cfg(windows)]
 fn uppercase_var_names(list: &mut SequentialList) {
     for item in &mut list.items {
         uppercase_sequence(&mut item.sequence);
     }
 }
 
+#[cfg(windows)]
 fn uppercase_sequence(seq: &mut Sequence) {
     match seq {
         Sequence::ShellVar(ev) => ev.name.make_ascii_uppercase(),
@@ -1009,6 +1047,7 @@ fn uppercase_sequence(seq: &mut Sequence) {
     }
 }
 
+#[cfg(windows)]
 fn uppercase_pipeline(inner: &mut PipelineInner) {
     match inner {
         PipelineInner::Command(c) => {
@@ -1156,11 +1195,14 @@ impl ShellCommand for WindowsUnsetCommand {
         }
         let mut changes = Vec::new();
         for name in names {
-            let upper = name.to_ascii_uppercase();
-            changes.push(EnvChange::UnsetVar(OsString::from(&upper)));
-            if upper != name {
-                changes.push(EnvChange::UnsetVar(OsString::from(&name)));
+            #[cfg(windows)]
+            {
+                let upper = name.to_ascii_uppercase();
+                if upper != name {
+                    changes.push(EnvChange::UnsetVar(OsString::from(upper)));
+                }
             }
+            changes.push(EnvChange::UnsetVar(OsString::from(name)));
         }
         Box::pin(futures::future::ready(ExecuteResult::Continue(
             0,
@@ -1539,14 +1581,14 @@ impl ShellCommand for ExternalWinCommand {
             let stats_for_ext = ctx.stats.clone();
             let abort_ev = ctx.abort_event.clone();
             let code = tokio::task::spawn_blocking(move || {
-                let exe = match runner_win::resolve_executable(OsStr::new(&command_name), &cwd, &env) {
+                let exe = match runner::resolve_executable(OsStr::new(&command_name), &cwd, &env) {
                     Ok(p) => p,
                     Err(msg) => {
                         let _ = stderr.write_line(&msg);
                         return if msg.contains("command not found") { 127 } else { 1 };
                     }
                 };
-                match runner_win::run_external(
+                match runner::run_external(
                     &exe,
                     &args,
                     &cwd,
@@ -1779,10 +1821,11 @@ async fn run_command_with_root_env_and_files(
     }
 
     let normalized_cmd = preprocess_command(cmd);
-    let mut list = parser::parse(&normalized_cmd)
+    let list = parser::parse(&normalized_cmd)
         .map_err(|e| anyhow::anyhow!("shell parse error: {e}"))?;
 
     let mut ast_info = AstWalkInfo::default();
+    #[cfg(windows)]
     if let Some(extra) = extra_env {
         ast_info.extra_env_upper = extra
             .keys()
@@ -1798,7 +1841,12 @@ async fn run_command_with_root_env_and_files(
             return Ok(out);
         }
     }
-    uppercase_var_names(&mut list);
+    #[cfg(windows)]
+    let list = {
+        let mut list = list;
+        uppercase_var_names(&mut list);
+        list
+    };
 
     let stats = Arc::new(ExecStats::default());
     if ast_info.has_builtin {
@@ -1808,21 +1856,27 @@ async fn run_command_with_root_env_and_files(
         stats.used_external.store(true, Ordering::Relaxed);
     }
 
+    #[cfg(windows)]
     let abort_event = if timeout_ms.is_some() {
-        runner_win::create_manual_reset_event().ok().map(Arc::new)
+        runner::create_manual_reset_event().ok().map(Arc::new)
     } else {
         None
     };
+    #[cfg(target_os = "macos")]
+    let abort_event = None;
 
-    let mut env_vars = runner_win::cached_process_env();
+    let mut env_vars = runner::cached_process_env();
     if let Some(extra) = extra_env {
         for (k, v) in extra {
-            let stale_key = env_vars
-                .keys()
-                .find(|existing| existing.to_string_lossy().eq_ignore_ascii_case(&k.to_string_lossy()))
-                .cloned();
-            if let Some(sk) = stale_key {
-                env_vars.remove(&sk);
+            #[cfg(windows)]
+            {
+                let stale_key = env_vars
+                    .keys()
+                    .find(|existing| existing.to_string_lossy().eq_ignore_ascii_case(&k.to_string_lossy()))
+                    .cloned();
+                if let Some(sk) = stale_key {
+                    env_vars.remove(&sk);
+                }
             }
             env_vars.insert(k.clone(), v.clone());
         }
@@ -1844,7 +1898,7 @@ async fn run_command_with_root_env_and_files(
             let kill_signal = KillSignal::default();
             let state = ShellState::new(env_vars, resolved_cwd, custom_commands, kill_signal.clone());
 
-            let stdin = match File::open("NUL") {
+            let stdin = match File::open(if cfg!(windows) { "NUL" } else { "/dev/null" }) {
                 Ok(f) => ShellPipeReader::from_std(f),
                 Err(_) => {
                     let (r, w) = pipe();
@@ -1862,13 +1916,15 @@ async fn run_command_with_root_env_and_files(
             let exit_code = if let Some(ms) = timeout_ms {
                 let stats_timer = stats_for_thread.clone();
                 let kill_timer = kill_signal.clone();
+                #[cfg(windows)]
                 let ev_timer = abort_event.clone();
                 let timer_handle = tokio::task::spawn_local(async move {
                     tokio::time::sleep(Duration::from_millis(ms)).await;
                     stats_timer.timed_out.store(true, Ordering::Relaxed);
                     stats_timer.abort_flag.store(true, Ordering::Relaxed);
+                    #[cfg(windows)]
                     if let Some(ref ev) = ev_timer {
-                        runner_win::signal_event(ev);
+                        runner::signal_event(ev);
                     }
                     kill_timer.send(SignalKind::SIGKILL);
                 });
@@ -1883,8 +1939,9 @@ async fn run_command_with_root_env_and_files(
                     Err(_) => {
                         stats_for_thread.timed_out.store(true, Ordering::Relaxed);
                         stats_for_thread.abort_flag.store(true, Ordering::Relaxed);
+                        #[cfg(windows)]
                         if let Some(ref ev) = abort_event {
-                            runner_win::signal_event(ev);
+                            runner::signal_event(ev);
                         }
                         kill_signal.send(SignalKind::SIGKILL);
                         124
@@ -2254,9 +2311,19 @@ pub(crate) fn arg_strings(args: &[OsString]) -> Vec<String> {
         .collect()
 }
 
+pub(crate) fn display_path(path: &Path) -> std::borrow::Cow<'_, str> {
+    let text = path.to_string_lossy();
+    if cfg!(windows) {
+        std::borrow::Cow::Owned(text.replace('\\', "/"))
+    } else {
+        text
+    }
+}
+
+#[cfg(windows)]
 pub(crate) fn format_path_display(base: &Path, path: &Path) -> String {
     if let Ok(rel) = path.strip_prefix(base) {
-        let s = rel.to_string_lossy().replace('\\', "/");
+        let s = display_path(rel).into_owned();
         return if s.is_empty() { ".".to_string() } else { s };
     }
     let b_s = base.to_string_lossy().replace('/', "\\");
@@ -2271,8 +2338,18 @@ pub(crate) fn format_path_display(base: &Path, path: &Path) -> String {
         let s = p_s[b_trim.len() + 1..].replace('\\', "/");
         return if s.is_empty() { ".".to_string() } else { s };
     }
-    let s = path.to_string_lossy().replace('\\', "/");
+    let s = display_path(path).into_owned();
     if s.is_empty() { ".".to_string() } else { s }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn format_path_display(base: &Path, path: &Path) -> String {
+    let relative = path.strip_prefix(base).unwrap_or(path);
+    if relative.as_os_str().is_empty() {
+        ".".to_string()
+    } else {
+        relative.to_string_lossy().into_owned()
+    }
 }
 
 fn type_extensions(ty: &str) -> &'static [&'static str] {
@@ -4337,7 +4414,7 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
             }
         }
         Some(if absolute_path {
-            abs.to_string_lossy().replace('\\', "/")
+            display_path(abs).into_owned()
         } else {
             rel.to_string()
         })
@@ -4494,7 +4571,7 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
             }
 
             let final_str = if absolute_path {
-                path.to_string_lossy().replace('\\', "/")
+                display_path(path).into_owned()
             } else {
                 rel
             };
@@ -6027,7 +6104,7 @@ fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, Stri
             }
         };
         if let Some(ref root_dir) = ctx.root {
-            if path_starts_with_ci(root_dir, &clean) && path_starts_with_ci(&clean, root_dir) {
+            if path_starts_with(root_dir, &clean) && path_starts_with(&clean, root_dir) {
                 err.push_str("[blocked by --root: cannot delete root directory]\n");
                 code = 1;
                 continue;
@@ -6156,7 +6233,7 @@ fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, Stri
             None => target_cand,
         };
         if let (Ok(sc), Ok(tc)) = (canonicalize_clean(&src), canonicalize_clean(&target)) {
-            if path_starts_with_ci(&sc, &tc) && path_starts_with_ci(&tc, &sc) {
+            if path_starts_with(&sc, &tc) && path_starts_with(&tc, &sc) {
                 err.push_str(&format!("cp: '{src_raw}' and '{}' are the same file\n", target.display()));
                 code = 1;
                 continue;
@@ -6165,7 +6242,7 @@ fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, Stri
         if src.is_dir() {
             if let Ok(sc) = canonicalize_clean(&src) {
                 let tn = canonicalize_clean(&target).unwrap_or_else(|_| normalize_lexical_components(&target));
-                if path_starts_with_ci(&tn, &sc) {
+                if path_starts_with(&tn, &sc) {
                     err.push_str(&format!("cp: cannot copy directory '{src_raw}' into itself\n"));
                     code = 1;
                     continue;
@@ -6286,7 +6363,7 @@ fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, Stri
         if src.is_dir() {
             if let Ok(sc) = canonicalize_clean(&src) {
                 let tn = canonicalize_clean(&target).unwrap_or_else(|_| normalize_lexical_components(&target));
-                if path_starts_with_ci(&tn, &sc) {
+                if path_starts_with(&tn, &sc) {
                     err.push_str(&format!("mv: cannot move '{src_raw}' into a subdirectory of itself\n"));
                     code = 1;
                     continue;
@@ -7766,7 +7843,7 @@ pub(crate) fn dispatch_subcommand(
         _ => {}
     }
 
-    let exe = match runner_win::resolve_executable(OsStr::new(cmd_name), cwd, env) {
+    let exe = match runner::resolve_executable(OsStr::new(cmd_name), cwd, env) {
         Ok(p) => p,
         Err(msg) => {
             return (
@@ -7778,7 +7855,7 @@ pub(crate) fn dispatch_subcommand(
         }
     };
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
-    match runner_win::run_external::<std::io::Empty>(
+    match runner::run_external::<std::io::Empty>(
         &exe,
         &os_args,
         cwd,
@@ -7802,6 +7879,7 @@ pub(crate) fn dispatch_subcommand(
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn preprocess_double_quoted_spaces_and_special_dirs() {
         assert_eq!(
@@ -7814,6 +7892,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn preprocess_preserves_flags_and_quotes() {
         assert_eq!(preprocess_command("cmd /c echo ok"), "cmd /c echo ok");
@@ -7841,9 +7920,9 @@ mod tests {
         fs::create_dir_all(&sibling).unwrap();
 
         let clean_root = canonicalize_clean(&root).unwrap();
-        assert!(check_path_within_root(&clean_root, &clean_root.join("sub\\new.txt")).is_ok());
-        assert!(check_path_within_root(&clean_root, &clean_root.join("sub\\..\\ok.txt")).is_ok());
-        assert!(check_path_within_root(&clean_root, &clean_root.join("..\\repo2\\secret.txt")).is_err());
+        assert!(check_path_within_root(&clean_root, &clean_root.join("sub/new.txt")).is_ok());
+        assert!(check_path_within_root(&clean_root, &clean_root.join("sub/../ok.txt")).is_ok());
+        assert!(check_path_within_root(&clean_root, &clean_root.join("../repo2/secret.txt")).is_err());
         assert!(check_path_within_root(&clean_root, &sibling).is_err());
 
         let _ = fs::remove_dir_all(&base);
@@ -8258,6 +8337,7 @@ mod tests {
         fs::remove_dir(&base).unwrap();
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn rg_reports_unreadable_files_by_name() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -8368,36 +8448,39 @@ mod tests {
         assert!(secret.is_file());
         assert!(!outside.join("pwn.txt").exists());
 
-        // Symlink test (best-effort if Windows user has symlink privilege)
+        let link_path = inside.join("escape_link.txt");
         #[cfg(windows)]
-        {
-            let link_path = inside.join("escape_link.txt");
-            if std::os::windows::fs::symlink_file(&secret, &link_path).is_ok() {
-                let r_read = run_command_with_root("cat escape_link.txt", Some(&cwd_str), None, Some(&inside))
-                    .await
-                    .unwrap();
-                assert_ne!(r_read.exit_code, 0);
-                assert!(r_read.stderr.contains("[blocked by --root"));
-
-                let r_tail = run_command_with_root(
-                    "cat nonexistent/../escape_link.txt",
-                    Some(&cwd_str),
-                    None,
-                    Some(&inside),
-                )
+        let link_created = std::os::windows::fs::symlink_file(&secret, &link_path).is_ok();
+        #[cfg(target_os = "macos")]
+        let link_created = {
+            std::os::unix::fs::symlink(&secret, &link_path).unwrap();
+            true
+        };
+        if link_created {
+            let r_read = run_command_with_root("cat escape_link.txt", Some(&cwd_str), None, Some(&inside))
                 .await
                 .unwrap();
-                assert_ne!(r_tail.exit_code, 0);
-                assert!(r_tail.stderr.contains("[blocked by --root"));
+            assert_ne!(r_read.exit_code, 0);
+            assert!(r_read.stderr.contains("[blocked by --root"));
 
-                // rm unlinks symlink inside root without deleting outside target
-                let r_rm = run_command_with_root("rm escape_link.txt", Some(&cwd_str), None, Some(&inside))
-                    .await
-                    .unwrap();
-                assert_eq!(r_rm.exit_code, 0, "stderr: {}", r_rm.stderr);
-                assert!(!link_path.exists());
-                assert!(secret.is_file());
-            }
+            let r_tail = run_command_with_root(
+                "cat nonexistent/../escape_link.txt",
+                Some(&cwd_str),
+                None,
+                Some(&inside),
+            )
+            .await
+            .unwrap();
+            assert_ne!(r_tail.exit_code, 0);
+            assert!(r_tail.stderr.contains("[blocked by --root"));
+
+            // rm unlinks symlink inside root without deleting outside target
+            let r_rm = run_command_with_root("rm escape_link.txt", Some(&cwd_str), None, Some(&inside))
+                .await
+                .unwrap();
+            assert_eq!(r_rm.exit_code, 0, "stderr: {}", r_rm.stderr);
+            assert!(!link_path.exists());
+            assert!(secret.is_file());
         }
 
         workspace_cache::global().unwatch_root(&base);
@@ -8710,8 +8793,11 @@ mod tests {
         // 2. preprocess_command preserves double-quoted regexes and trailing \\"
         assert_eq!(preprocess_command(r#"sed "/a/d" file.txt"#), r#"sed "/a/d" file.txt"#);
         assert_eq!(preprocess_command(r#"awk "/a/ {print}" file.txt"#), r#"awk "/a/ {print}" file.txt"#);
-        assert_eq!(preprocess_command(r#"echo "foo\\" > /dev/null"#), r#"echo "foo\\" > NUL"#);
-        assert_eq!(preprocess_command(r#"echo "foo\\"; ls /f/bar"#), r#"echo "foo\\"; ls F:/bar"#);
+        #[cfg(windows)]
+        {
+            assert_eq!(preprocess_command(r#"echo "foo\\" > /dev/null"#), r#"echo "foo\\" > NUL"#);
+            assert_eq!(preprocess_command(r#"echo "foo\\"; ls /f/bar"#), r#"echo "foo\\"; ls F:/bar"#);
+        }
         let sed_out = run_command(r#"sed "/a/d" data.txt"#, Some(&cwd), None)
             .await
             .unwrap();
@@ -8733,11 +8819,14 @@ mod tests {
             fd_res.hint
         );
         let rg_files = run_command("rg --files", Some(&cwd), None).await.unwrap();
-        assert!(
-            rg_files.hint.as_deref().unwrap_or("").contains("--hidden --no-ignore"),
-            "hint: {:?}",
-            rg_files.hint
-        );
+        assert!(rg_files.stdout.lines().any(|path| path == "src_text.txt"));
+        if workspace_cache::global().is_enabled() {
+            assert!(
+                rg_files.hint.as_deref().unwrap_or("").contains("--hidden --no-ignore"),
+                "hint: {:?}",
+                rg_files.hint
+            );
+        }
         let rg_cnt_lc = run_command("rg --counts -F -S -e foo src_text.txt", Some(&cwd), None)
             .await
             .unwrap();
@@ -8812,7 +8901,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lowercase_shell_vars_and_unset_work_on_windows() {
+    async fn lowercase_shell_vars_and_unset_work() {
         for (cmd, want) in [
             ("d=build; echo rm -rf $d/x", "rm -rf build/x"),
             ("x=$(echo hi); echo $x", "hi"),
@@ -8829,6 +8918,17 @@ mod tests {
             assert_eq!(out.stdout.trim_end(), want, "{cmd}: {}", out.stderr);
         }
 
+        #[cfg(target_os = "macos")]
+        {
+            let out = run_command("name=lower; NAME=upper; unset name; echo [$name][$NAME]", None, None).await.unwrap();
+            assert_eq!(out.stdout, "[][upper]\n");
+        }
+
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn lowercase_windows_environment_collisions_are_rejected() {
         for cmd in ["path=src; echo $path", "pwd=C:/Windows; pwd"] {
             let out = run_command(cmd, None, None).await.unwrap();
             assert_eq!(out.exit_code, 1, "{cmd}: {}", out.stdout);
@@ -8865,6 +8965,32 @@ mod tests {
         let b_res = batch.results[1].as_ref().unwrap();
         assert_eq!(b_res.exit_code, 1);
         assert!(b_res.stderr.contains("collides with"), "{}", b_res.stderr);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_external_streams_drain_after_exit_and_timeout() {
+        let start = Instant::now();
+        let run = run_command(
+            r#"/bin/sh -c '/bin/sleep 5 & printf "done\n"; printf "diagnostic\n" >&2'"#,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(run.exit_code, 0);
+        assert_eq!(run.stdout, "done\n");
+        assert_eq!(run.stderr, "diagnostic\n");
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        let start = Instant::now();
+        let timed = run_command("/bin/sh -c 'echo before; /bin/sleep 5'", None, Some(100))
+            .await
+            .unwrap();
+        assert!(timed.timed_out);
+        assert_eq!(timed.exit_code, 124);
+        assert_eq!(timed.stdout, "before\n");
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[tokio::test]

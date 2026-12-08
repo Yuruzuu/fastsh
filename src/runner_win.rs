@@ -44,6 +44,11 @@ const ORPHAN_DRAIN_MS: u64 = 150;
 /// Safe RAII wrapper around a Win32 `HANDLE`.
 pub struct OwnedHandle(pub HANDLE);
 
+pub type AbortEvent = OwnedHandle;
+pub type JobHandle = OwnedHandle;
+pub type PipeReader = OwnedHandle;
+pub type PipeWriter = OwnedHandle;
+
 unsafe impl Send for OwnedHandle {}
 unsafe impl Sync for OwnedHandle {}
 
@@ -520,7 +525,7 @@ pub fn spawn_isolated(
 }
 
 /// Spawns `cmd.exe /d /s /c "<raw_command>"` inside an isolated Job Object (for interactive sessions).
-pub fn spawn_cmd_raw(
+pub fn spawn_shell_command(
     command: &str,
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
@@ -691,26 +696,27 @@ fn spawn_win32_process(
 }
 
 /// Reads all bytes from a Win32 pipe handle until EOF or error.
-pub fn read_pipe_to_end(handle: OwnedHandle) -> Vec<u8> {
+pub fn read_pipe_to_end(mut handle: OwnedHandle) -> Vec<u8> {
     let mut out = Vec::new();
     let mut buf = [0u8; 16 * 1024];
-    loop {
-        let mut read_bytes: u32 = 0;
-        let ok = unsafe {
-            ReadFile(
-                handle.raw(),
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-                &mut read_bytes,
-                null_mut(),
-            )
-        };
-        if ok == 0 || read_bytes == 0 {
-            break;
-        }
-        out.extend_from_slice(&buf[..read_bytes as usize]);
+    while let Some(count) = read_pipe(&mut handle, &mut buf) {
+        out.extend_from_slice(&buf[..count]);
     }
     out
+}
+
+pub fn read_pipe(handle: &mut OwnedHandle, buf: &mut [u8]) -> Option<usize> {
+    let mut read_bytes = 0;
+    let ok = unsafe {
+        ReadFile(
+            handle.raw(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut read_bytes,
+            null_mut(),
+        )
+    };
+    (ok != 0 && read_bytes != 0).then_some(read_bytes as usize)
 }
 
 /// Writes bytes to a Win32 pipe handle.
@@ -1025,7 +1031,7 @@ pub fn terminate_job(job: &OwnedHandle, exit_code: u32) {
 }
 
 /// Waits indefinitely on a process handle and returns its exit code (used by `session.rs`).
-pub fn wait_process_exit(process: &OwnedHandle) -> i32 {
+pub fn wait_process_exit(process: OwnedHandle) -> i32 {
     if !process.is_valid() {
         return 1;
     }
