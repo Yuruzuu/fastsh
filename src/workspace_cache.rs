@@ -40,6 +40,9 @@ use windows_sys::Win32::System::Threading::{
 
 const MAX_CACHE_CONTENT_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_SINGLE_CACHED_FILE_BYTES: usize = 512 * 1024;
+/// After a walk under a root fails (e.g. unreadable folders in `/tmp`), skip cache capture there
+/// for this long: the snapshot would be discarded again, so capturing only costs time.
+const FAILED_WALK_BACKOFF: std::time::Duration = std::time::Duration::from_secs(120);
 const MAX_CACHED_TREE_ENTRIES: usize = 50_000;
 const MAX_WATCHED_ROOTS: usize = 8;
 
@@ -237,6 +240,7 @@ pub struct WorkspaceCache {
     trees: Mutex<HashMap<TreeKey, Arc<TreeRecord>>>,
     watchers: Mutex<VecDeque<(PathBuf, Arc<DirWatcher>)>>,
     contents: RwLock<ContentLru>,
+    failed_walks: Mutex<HashMap<PathBuf, Instant>>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -254,6 +258,7 @@ pub fn global() -> &'static WorkspaceCache {
             trees: Mutex::new(HashMap::new()),
             watchers: Mutex::new(VecDeque::new()),
             contents: RwLock::new(ContentLru::new(MAX_CACHE_CONTENT_BYTES)),
+            failed_walks: Mutex::new(HashMap::new()),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
@@ -465,12 +470,30 @@ impl WorkspaceCache {
         if !canon_root.is_dir() {
             return None;
         }
+        if self
+            .failed_walks
+            .lock()
+            .get(&canon_root)
+            .is_some_and(|at| at.elapsed() < FAILED_WALK_BACKOFF)
+        {
+            return None;
+        }
         let dw = self.ensure_watcher(&canon_root);
         if !dw.active.load(Ordering::Acquire) {
             return None;
         }
         let epoch = dw.tree_epoch.load(Ordering::Acquire);
         Some((dw, epoch))
+    }
+
+    /// Records that a watched walk under `root` hit errors, so later walks skip cache capture
+    /// for [`FAILED_WALK_BACKOFF`] instead of buffering files that would be discarded again.
+    pub fn note_failed_walk(&self, root: &Path) {
+        let mut failed = self.failed_walks.lock();
+        if failed.len() >= 64 {
+            failed.retain(|_, at| at.elapsed() < FAILED_WALK_BACKOFF);
+        }
+        failed.insert(canonical_key(root), Instant::now());
     }
 
     /// Returns cached tree entries if the directory has an active non-dirty watcher at matching epoch.

@@ -3590,6 +3590,8 @@ fn run_search_sync(
             None
         };
     let record_tree = walk_ticket.is_some();
+    // Set on the first walk/read error: the snapshot will be discarded, so stop buffering files.
+    let capture_aborted = Arc::new(AtomicBool::new(false));
     let wb = build_walk(&roots, is_rg, hidden, no_ignore, max_depth, apply_default_noise, permit.threads());
 
     let results: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -3652,6 +3654,7 @@ fn run_search_sync(
         let explicit_files = explicit_files.clone();
         let cwd_owned = cwd_owned.clone();
         let base_root = base_root.clone();
+        let capture_aborted = capture_aborted.clone();
         let mut flush = FlushSearch {
             local: Vec::new(),
             local_tree: Vec::new(),
@@ -3716,6 +3719,7 @@ fn run_search_sync(
             let entry = match entry {
                 Ok(e) => e,
                 Err(err) => {
+                    capture_aborted.store(true, Ordering::Relaxed);
                     flush.local_errs.push(format!("{cmd_name}: {err}\n"));
                     return WalkState::Continue;
                 }
@@ -3725,7 +3729,12 @@ fn run_search_sync(
             let is_f = ft.map(|t| t.is_file()).unwrap_or(false);
             let is_d = ft.map(|t| t.is_dir()).unwrap_or(false);
             let is_l = ft.map(|t| t.is_symlink()).unwrap_or(false);
-            if record_tree && (is_f || (is_d && entry.depth() > 0)) {
+            let capturing = record_tree && !capture_aborted.load(Ordering::Relaxed);
+            if record_tree && !capturing && !flush.local_tree.is_empty() {
+                flush.local_tree = Vec::new();
+                flush.local_bytes = Vec::new();
+            }
+            if capturing && (is_f || (is_d && entry.depth() > 0)) {
                 flush.local_tree.push(CachedFileEntry {
                     abs_path: path.to_path_buf(),
                     rel_path: format_path_display(&base_root, path),
@@ -3769,7 +3778,7 @@ fn run_search_sync(
                 binary_offset: None,
             };
 
-            let small_meta = if record_tree && !quiet {
+            let small_meta = if capturing && !quiet {
                 fs::File::open(path)
                     .ok()
                     .and_then(|mut f| {
@@ -3830,6 +3839,7 @@ fn run_search_sync(
             let binary_offset = sink.binary_offset;
 
             if let Err(err) = search_res {
+                capture_aborted.store(true, Ordering::Relaxed);
                 flush.local_errs.push(format!("{cmd_name}: {display}: {err}\n"));
                 return WalkState::Continue;
             }
@@ -3873,6 +3883,9 @@ fn run_search_sync(
     );
 
     // A failed walk may have omitted a directory from the snapshot.
+    if walk_ticket.is_some() && !err_out.is_empty() {
+        cache.note_failed_walk(&roots[0]);
+    }
     if let Some(ticket) = walk_ticket.filter(|_| err_out.is_empty()) {
         let tree_vec = std::mem::take(&mut *collected_tree.lock().unwrap_or_else(|e| e.into_inner()));
         cache.put_tree(
@@ -4656,6 +4669,7 @@ fn run_rg_counts(
         let ac = Arc::new(ac);
         let matchers = Arc::new(matchers);
         let base_root = roots[0].clone();
+        let capture_aborted = AtomicBool::new(false);
 
         struct FlushCounts {
             local: Vec<usize>,
@@ -4697,6 +4711,7 @@ fn run_rg_counts(
             let matchers = matchers.clone();
             let base_root = base_root.clone();
             let errors = &errors;
+            let capture_aborted = &capture_aborted;
             let mut flush = FlushCounts {
                 local: vec![0usize; n_pats],
                 local_tree: Vec::new(),
@@ -4711,6 +4726,7 @@ fn run_rg_counts(
                 let e = match entry {
                     Ok(e) => e,
                     Err(err) => {
+                        capture_aborted.store(true, Ordering::Relaxed);
                         if let Ok(mut errors) = errors.lock() {
                             errors.push(format!("rg: {err}\n"));
                         }
@@ -4723,7 +4739,12 @@ fn run_rg_counts(
                 let is_l = ft.map(|t| t.is_symlink()).unwrap_or(false);
                 let p = e.path();
                 let rel = format_path_display(&base_root, p);
-                if record_tree && (is_f || (is_d && e.depth() > 0)) {
+                let capturing = record_tree && !capture_aborted.load(Ordering::Relaxed);
+                if record_tree && !capturing && !flush.local_tree.is_empty() {
+                    flush.local_tree = Vec::new();
+                    flush.local_bytes = Vec::new();
+                }
+                if capturing && (is_f || (is_d && e.depth() > 0)) {
                     flush.local_tree.push(CachedFileEntry {
                         abs_path: p.to_path_buf(),
                         rel_path: rel.clone(),
@@ -4784,7 +4805,7 @@ fn run_rg_counts(
                             |line| count_slice_fn(line, &mut flush.local, &mut seen),
                         );
                         let is_bin = memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_some();
-                        if record_tree && !is_bin && flush.local_bytes_total < 8 * 1024 * 1024 {
+                        if capturing && !is_bin && flush.local_bytes_total < 8 * 1024 * 1024 {
                             flush.local_bytes_total += bytes.len();
                             flush.local_bytes.push((p.to_path_buf(), sz, mt, Arc::new(bytes)));
                         }
@@ -4800,6 +4821,7 @@ fn run_rg_counts(
                     Ok(())
                 })();
                 if let Err(err) = result {
+                    capture_aborted.store(true, Ordering::Relaxed);
                     if let Ok(mut errors) = errors.lock() {
                         let display = format_path_display(cwd, p);
                         errors.push(format!("rg: {display}: {err}\n"));
@@ -4810,6 +4832,9 @@ fn run_rg_counts(
         });
 
         let had_errors = !errors.lock().map_err(|_| (2, "lock poisoned".to_string()))?.is_empty();
+        if walk_ticket.is_some() && had_errors {
+            cache.note_failed_walk(&roots[0]);
+        }
         if let Some(ticket) = walk_ticket.filter(|_| !had_errors) {
             let t = std::mem::take(&mut *tree_entries.lock().unwrap_or_else(|e| e.into_inner()));
             cache.put_tree(&roots[0], hidden, no_ignore, max_depth, t, 0, Some(ticket));
@@ -4965,6 +4990,9 @@ fn run_rg_files(
     });
 
     let err_out = errors.lock().map_err(|_| (2, "lock poisoned".to_string()))?.concat();
+    if walk_ticket.is_some() && !err_out.is_empty() {
+        cache.note_failed_walk(&roots[0]);
+    }
     if let Some(ticket) = walk_ticket.filter(|_| err_out.is_empty()) {
         let t = std::mem::take(&mut *tree_entries.lock().unwrap_or_else(|e| e.into_inner()));
         cache.put_tree(&roots[0], hidden, no_ignore, max_depth, t, 0, Some(ticket));
@@ -5468,6 +5496,9 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
         0
     };
 
+    if walk_ticket.is_some() && walk_failed.load(Ordering::Relaxed) {
+        cache.note_failed_walk(&roots[0]);
+    }
     if let Some(ticket) = walk_ticket.filter(|_| !walk_failed.load(Ordering::Relaxed)) {
         let t = std::mem::take(&mut *tree_entries.lock().unwrap_or_else(|e| e.into_inner()));
         cache.put_tree(&roots[0], hidden, no_ignore, max_depth, t, skipped_note, Some(ticket));
@@ -9310,6 +9341,39 @@ mod tests {
 
         fs::remove_file(base.join("match.txt")).unwrap();
         fs::remove_dir(&base).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn failed_walk_backs_off_cache_capture_but_still_reports_matches() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("fastsh_rg_backoff_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let locked = base.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(base.join("open.txt"), "needle\n").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let ok_root = base.join("ok");
+        fs::create_dir_all(&ok_root).unwrap();
+        fs::write(ok_root.join("a.txt"), "needle\n").unwrap();
+
+        let cache = workspace_cache::global();
+        let cwd = base.to_string_lossy().into_owned();
+        for _ in 0..2 {
+            let out = run_command("rg -c needle .", Some(&cwd), None).await.unwrap();
+            assert_eq!(out.exit_code, 2, "{}", out.stderr);
+            assert!(out.stdout.contains("open.txt:1"), "{}", out.stdout);
+            assert!(out.stderr.contains("locked"), "{}", out.stderr);
+            // The failed root is backed off; a healthy sibling root still gets a watched walk.
+            assert!(cache.begin_watched_walk(&base).is_none());
+        }
+        assert!(cache.begin_watched_walk(&ok_root).is_some());
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        cache.unwatch_root(&ok_root);
+        cache.unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[cfg(windows)]
