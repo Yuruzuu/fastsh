@@ -1793,6 +1793,24 @@ fn build_run_output_from_stats(
     }
 }
 
+/// `date`, `hostname`, `whoami` and `printenv` answered in-process when their flags and the
+/// locale allow; `None` means run the real tool.
+#[cfg(target_os = "macos")]
+fn run_system_info_builtin(name: &str, args: &[String]) -> Option<(i32, String, String)> {
+    match name {
+        "date" => crate::builtins_text::run_date_sync(args),
+        "hostname" => crate::builtins_text::run_hostname_sync(args),
+        "whoami" => crate::builtins_text::run_whoami_sync(args),
+        "printenv" => crate::builtins_text::run_printenv_sync(args, &HashMap::new()),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn run_system_info_builtin(_name: &str, _args: &[String]) -> Option<(i32, String, String)> {
+    None
+}
+
 fn can_direct_builtin(name: &str, lower: &str, args: &[String]) -> bool {
     is_fast_builtin(lower)
         && !(matches!(lower, "echo" | "true" | "false" | ":" | "pwd") && name != lower)
@@ -1976,6 +1994,12 @@ pub fn try_run_direct_sync(
             start, stdout, stderr, exit_code, true, &stats,
         )));
     }
+    if let Some((exit_code, stdout, stderr)) = run_system_info_builtin(&name, &args) {
+        let stats = ExecStats::default();
+        return Ok(Some(build_run_output_from_stats(
+            start, stdout, stderr, exit_code, true, &stats,
+        )));
+    }
     if !is_builtin_name(&name) {
         let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
         return Ok(Some(run_direct_external_sync(
@@ -2043,6 +2067,15 @@ async fn try_direct_simple(
         return Ok(Some(build_run_output_from_stats(
             start, stdout, stderr, exit_code, true, &stats,
         )));
+    }
+
+    if !has_extra_env {
+        if let Some((exit_code, stdout, stderr)) = run_system_info_builtin(&name, &args) {
+            let stats = ExecStats::default();
+            return Ok(Some(build_run_output_from_stats(
+                start, stdout, stderr, exit_code, true, &stats,
+            )));
+        }
     }
 
     if !is_builtin_name(&name) {
@@ -9505,6 +9538,26 @@ mod tests {
 
         cache.unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn system_info_tools_run_in_process_and_fall_back_for_other_flags() {
+        for cmd in ["whoami", "hostname", "hostname -s", "printenv HOME"] {
+            let out = run_command(cmd, None, None).await.unwrap();
+            assert_eq!(out.exit_code, 0, "{cmd}: {}", out.stderr);
+            assert!(out.used_builtin && !out.used_external, "{cmd} spawned a process");
+            assert!(out.stdout.ends_with('\n') && out.stdout.len() > 1, "{cmd}: {:?}", out.stdout);
+        }
+        let missing = run_command("printenv FASTSH_SURELY_UNSET_VAR", None, None).await.unwrap();
+        assert_eq!(missing.exit_code, 1);
+        assert!(missing.stdout.is_empty());
+        // Flags fastsh does not reproduce run the real tool.
+        let real = run_command("date -r 0 +%Y", None, None).await.unwrap();
+        assert!(real.used_external, "date -r must run /bin/date");
+        assert_eq!(real.stdout.trim().len(), 4, "{:?}", real.stdout);
+        let upper = run_command("WHOAMI", None, None).await.unwrap();
+        assert!(upper.used_external || upper.exit_code != 0);
     }
 
     #[cfg(target_os = "macos")]

@@ -3579,9 +3579,192 @@ pub(crate) fn run_awk_sync(
     vm.exit_code.or(pending_exit).unwrap_or(0)
 }
 
+// In-process `date`, `hostname`, `whoami` and `printenv`, each ~1 ms cheaper than spawning the
+// real tool. Each returns `None` for anything it does not reproduce exactly, so the caller runs
+// the real binary instead.
+
+/// Whether the C library's own `strftime` (C locale here, since Rust never calls `setlocale`)
+/// prints what `/bin/date` would under the caller's locale: C, POSIX or US English.
+#[cfg(target_os = "macos")]
+fn time_locale_matches_c() -> bool {
+    let effective = ["LC_ALL", "LC_TIME", "LANG"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()));
+    match effective {
+        None => true,
+        Some(v) => v == "C" || v == "POSIX" || v.starts_with("C.") || v.starts_with("en_US"),
+    }
+}
+
+/// `date`, `date -u` and `date [-u] +FORMAT`.
+#[cfg(target_os = "macos")]
+pub(crate) fn run_date_sync(args: &[String]) -> Option<(i32, String, String)> {
+    if !time_locale_matches_c() {
+        return None;
+    }
+    let mut utc = false;
+    let mut format: Option<&str> = None;
+    for a in args {
+        match a.as_str() {
+            "-u" | "--utc" | "--universal" if format.is_none() => utc = true,
+            f if format.is_none() && f.starts_with('+') => format = Some(&f[1..]),
+            _ => return None,
+        }
+    }
+    let fmt = format.unwrap_or("%a %b %e %H:%M:%S %Z %Y");
+    // `/bin/date -u` switches TZ to UTC; on a `gmtime` struct `strftime` still takes `%z` from
+    // the local zone and `%s`/`%+` through `mktime`, so those need the real `date`.
+    if utc && ["%z", "%s", "%+"].iter().any(|seq| fmt.contains(seq)) {
+        return None;
+    }
+    if fmt.is_empty() {
+        return Some((0, "\n".to_string(), String::new()));
+    }
+    let c_fmt = std::ffi::CString::new(fmt).ok()?;
+    // SAFETY: `time`, `gmtime_r`, `localtime_r` and `strftime` only write the buffers passed in.
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        let converted = if utc {
+            libc::gmtime_r(&now, &mut tm)
+        } else {
+            libc::localtime_r(&now, &mut tm)
+        };
+        if converted.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u8; 256 + fmt.len() * 16];
+        let n = libc::strftime(buf.as_mut_ptr().cast(), buf.len(), c_fmt.as_ptr(), &tm);
+        if n == 0 {
+            // Either an empty expansion or one that did not fit: let `/bin/date` decide.
+            return None;
+        }
+        buf.truncate(n);
+        let mut out = String::from_utf8(buf).ok()?;
+        out.push('\n');
+        Some((0, out, String::new()))
+    }
+}
+
+/// `hostname`, `hostname -s` and `hostname -f`.
+#[cfg(target_os = "macos")]
+pub(crate) fn run_hostname_sync(args: &[String]) -> Option<(i32, String, String)> {
+    let short = match args {
+        [] => false,
+        [flag] if flag == "-s" => true,
+        [flag] if flag == "-f" => false,
+        _ => return None,
+    };
+    let mut buf = [0u8; 256];
+    // SAFETY: `gethostname` writes at most `buf.len()` bytes into `buf`.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0)?;
+    let mut name = String::from_utf8(buf[..end].to_vec()).ok()?;
+    if short {
+        if let Some(dot) = name.find('.') {
+            name.truncate(dot);
+        }
+    }
+    name.push('\n');
+    Some((0, name, String::new()))
+}
+
+/// `whoami`: the effective user's login name.
+#[cfg(target_os = "macos")]
+pub(crate) fn run_whoami_sync(args: &[String]) -> Option<(i32, String, String)> {
+    if !args.is_empty() {
+        return None;
+    }
+    // SAFETY: `getpwuid_r` fills `pwd` from `buf`; `result` is null unless the entry was found.
+    unsafe {
+        let mut pwd: libc::passwd = std::mem::zeroed();
+        let mut buf = vec![0 as libc::c_char; 4096];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = libc::getpwuid_r(libc::geteuid(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result);
+        if rc != 0 || result.is_null() || pwd.pw_name.is_null() {
+            return None;
+        }
+        let name = std::ffi::CStr::from_ptr(pwd.pw_name).to_str().ok()?;
+        Some((0, format!("{name}\n"), String::new()))
+    }
+}
+
+/// `printenv` and `printenv NAME...` over the environment an external `printenv` would get.
+#[cfg(target_os = "macos")]
+pub(crate) fn run_printenv_sync(
+    args: &[String],
+    env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
+) -> Option<(i32, String, String)> {
+    if args.iter().any(|a| a.starts_with('-')) {
+        return None;
+    }
+    let env = if env.is_empty() {
+        runner::cached_process_env_ref()
+    } else {
+        env
+    };
+    let mut out = String::new();
+    if args.is_empty() {
+        for (k, v) in env {
+            out.push_str(k.to_str()?);
+            out.push('=');
+            out.push_str(v.to_str()?);
+            out.push('\n');
+        }
+        return Some((0, out, String::new()));
+    }
+    let mut code = 0;
+    for name in args {
+        match env.get(OsStr::new(name)) {
+            Some(v) => {
+                out.push_str(v.to_str()?);
+                out.push('\n');
+            }
+            None => code = 1,
+        }
+    }
+    Some((code, out, String::new()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn in_process_system_tools_match_the_real_binaries() {
+        fn real(cmd: &str, args: &[&str]) -> String {
+            let out = std::process::Command::new(cmd).args(args).output().unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        }
+        let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        if time_locale_matches_c() {
+            for args in [&["+%Y %Z %z"][..], &["-u", "+%Y %Z %j"], &["+%j|%e|%a %b"]] {
+                let (code, out, _) = run_date_sync(&s(args)).unwrap();
+                assert_eq!(code, 0);
+                assert_eq!(out, real("/bin/date", args), "date {args:?}");
+            }
+            assert!(run_date_sync(&s(&[])).unwrap().1.ends_with('\n'));
+            // Local epoch seconds are right; UTC offsets and epochs go to /bin/date.
+            let epoch: u64 = run_date_sync(&s(&["+%s"])).unwrap().1.trim().parse().unwrap();
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            assert!(now.abs_diff(epoch) <= 2);
+            assert!(run_date_sync(&s(&["-u", "+%z"])).is_none());
+            assert!(run_date_sync(&s(&["-u", "+%s"])).is_none());
+        }
+        assert!(run_date_sync(&s(&["-d", "yesterday"])).is_none());
+        assert!(run_date_sync(&s(&["-r", "0"])).is_none());
+        for args in [&[][..], &["-s"]] {
+            assert_eq!(run_hostname_sync(&s(args)).unwrap().1, real("/bin/hostname", args));
+        }
+        assert!(run_hostname_sync(&s(&["-x"])).is_none());
+        assert_eq!(run_whoami_sync(&[]).unwrap().1, real("/usr/bin/whoami", &[]));
+        let (code, out, _) = run_printenv_sync(&s(&["HOME", "FASTSH_SURELY_UNSET_VAR"]), &HashMap::new()).unwrap();
+        assert_eq!(code, 1);
+        assert_eq!(out, real("/usr/bin/printenv", &["HOME"]));
+    }
 
     #[test]
     fn printf_formatting_reuse_and_no_arg_unescaping() {
