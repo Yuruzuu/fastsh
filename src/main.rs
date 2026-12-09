@@ -271,7 +271,7 @@ impl FastshMcp {
                         &out,
                         &measured,
                     );
-                    metrics::record_event(&ev);
+                    metrics::record_event_async(ev);
                 }
                 if out.exit_code != 0 {
                     Ok(CallToolResult::error(vec![ContentBlock::text(measured.text)]))
@@ -333,7 +333,7 @@ impl FastshMcp {
         let measured = output::format_budgeted_batch_measured(&batch_out, &jobs, budget, compact);
         if metrics::metrics_enabled() {
             let ev = metrics::build_batch_event(&self.client(), "batch", &jobs, &batch_out, &measured);
-            metrics::record_event(&ev);
+            metrics::record_event_async(ev);
         }
         let all_failed = !batch_out.results.is_empty()
             && batch_out.results.iter().all(|r| match r {
@@ -423,7 +423,7 @@ impl FastshMcp {
                         text.len() as u64,
                         false,
                     );
-                    metrics::record_event(&ev);
+                    metrics::record_event_async(ev);
                 }
                 Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
             }
@@ -438,7 +438,7 @@ impl FastshMcp {
                         msg.len() as u64,
                         true,
                     );
-                    metrics::record_event(&ev);
+                    metrics::record_event_async(ev);
                 }
                 Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
             }
@@ -453,7 +453,7 @@ impl FastshMcp {
                         msg.len() as u64,
                         true,
                     );
-                    metrics::record_event(&ev);
+                    metrics::record_event_async(ev);
                 }
                 Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
             }
@@ -734,7 +734,13 @@ async fn async_main(cmd: Commands) -> anyhow::Result<()> {
             let service = FastshMcp::new(resolved_root)
                 .serve(rmcp::transport::stdio())
                 .await?;
-            service.waiting().await?;
+            let served = service.waiting().await;
+            // Tool metrics are written in the background; land the last ones before exiting.
+            let _ = tokio::task::spawn_blocking(|| {
+                metrics::flush_queued_events(std::time::Duration::from_millis(500))
+            })
+            .await;
+            served?;
         }
         Commands::Run { .. }
         | Commands::Hook { .. }

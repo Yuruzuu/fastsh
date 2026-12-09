@@ -3,7 +3,9 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{mpsc, OnceLock};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -224,15 +226,130 @@ pub fn record_event_to_path(path: &Path, event: &MetricEvent) {
         return;
     };
     line.push('\n');
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(parent);
+    append_lines(path, line.as_bytes(), 1);
+}
+
+/// Most events the background writer queues before newer ones are dropped.
+const METRICS_QUEUE_CAPACITY: usize = 256;
+/// Most events the writer coalesces into one append.
+const METRICS_FLUSH_BATCH_LIMIT: usize = 64;
+
+enum WriterMsg {
+    Record(PathBuf, Box<MetricEvent>),
+    Flush(mpsc::SyncSender<()>),
+}
+
+static WRITER: OnceLock<Option<mpsc::SyncSender<WriterMsg>>> = OnceLock::new();
+
+fn writer() -> Option<&'static mpsc::SyncSender<WriterMsg>> {
+    WRITER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel(METRICS_QUEUE_CAPACITY);
+            thread::Builder::new()
+                .name("fastsh-metrics".to_string())
+                .spawn(move || run_writer_loop(rx))
+                .ok()?;
+            Some(tx)
+        })
+        .as_ref()
+}
+
+/// Queues an event for the background writer, so a tool reply never waits on the ledger's
+/// open, append or rotation. Drops the event when the queue is full rather than block.
+pub fn record_event_async(event: MetricEvent) {
+    if !metrics_enabled() {
+        return;
+    }
+    record_event_async_to_path(metrics_path(), event);
+}
+
+fn record_event_async_to_path(path: PathBuf, event: MetricEvent) {
+    match writer() {
+        Some(tx) => {
+            let _ = tx.try_send(WriterMsg::Record(path, Box::new(event)));
+        }
+        None => record_event_to_path(&path, &event),
+    }
+}
+
+/// Waits up to `timeout` for queued events to reach the ledger, e.g. before the server exits.
+pub fn flush_queued_events(timeout: Duration) -> bool {
+    let Some(tx) = WRITER.get().and_then(|w| w.as_ref()) else {
+        return true;
+    };
+    let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+    if tx.send(WriterMsg::Flush(ack_tx)).is_err() {
+        return false;
+    }
+    ack_rx.recv_timeout(timeout).is_ok()
+}
+
+fn run_writer_loop(rx: mpsc::Receiver<WriterMsg>) {
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    while let Ok(first) = rx.recv() {
+        let mut pending: Option<PathBuf> = None;
+        let mut count = 0u64;
+        let mut acks = Vec::new();
+        let mut next = Some(first);
+        let mut drained = 0usize;
+        while let Some(msg) = next.take() {
+            match msg {
+                WriterMsg::Record(path, event) => {
+                    if pending.as_ref().is_some_and(|p| *p != path) {
+                        if let Some(p) = pending.take() {
+                            append_lines(&p, &buf, count);
+                        }
+                        buf.clear();
+                        count = 0;
+                    }
+                    if let Ok(line) = serde_json::to_string(&event) {
+                        buf.extend_from_slice(line.as_bytes());
+                        buf.push(b'\n');
+                        count += 1;
+                        pending.get_or_insert(path);
+                    }
+                }
+                WriterMsg::Flush(ack) => acks.push(ack),
+            }
+            drained += 1;
+            if drained >= METRICS_FLUSH_BATCH_LIMIT {
+                break;
+            }
+            next = rx.try_recv().ok();
+        }
+        if let Some(p) = pending {
+            append_lines(&p, &buf, count);
+        }
+        buf.clear();
+        for ack in acks {
+            let _ = ack.send(());
         }
     }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = f.write_all(line.as_bytes());
+}
+
+/// Whether adding `count` events after `prev` reaches a 64-event rotation checkpoint.
+fn crosses_rotate_boundary(prev: u64, count: u64) -> bool {
+    count > 0 && (prev.is_multiple_of(64) || prev / 64 != (prev + count - 1) / 64)
+}
+
+/// Appends JSONL bytes holding `count` events, creating the folder only when it is missing.
+fn append_lines(path: &Path, bytes: &[u8], count: u64) {
+    if bytes.is_empty() {
+        return;
     }
-    if ROTATE_TICK.fetch_add(1, Ordering::Relaxed).is_multiple_of(64) {
+    let opened = match OpenOptions::new().create(true).append(true).open(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let _ = fs::create_dir_all(parent);
+            }
+            OpenOptions::new().create(true).append(true).open(path)
+        }
+        other => other,
+    };
+    if let Ok(mut f) = opened {
+        let _ = f.write_all(bytes);
+    }
+    if crosses_rotate_boundary(ROTATE_TICK.fetch_add(count, Ordering::Relaxed), count) {
         maybe_rotate_ledger(path);
     }
 }
@@ -1552,6 +1669,40 @@ mod tests {
         assert!(!line.contains("secret.txt"));
         assert_eq!(ev.project, "secret-proj");
         assert_eq!(ev.ops, vec!["rg"]);
+    }
+
+    #[test]
+    fn background_writer_lands_queued_events_in_order_on_flush() {
+        let dir = std::env::temp_dir().join(format!("fastsh-metrics-async-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // The folder does not exist yet: the writer creates it on the first append.
+        let path = dir.join("metrics.jsonl");
+        let fmt = FormattedOutput {
+            text: "ok\n".into(),
+            raw_bytes: 3,
+            sent_bytes: 3,
+            spilled: false,
+        };
+        for i in 0..150u64 {
+            let mut ev = build_run_event("cli", "run", "echo ok", None, &mk_run_out("ok\n", false, 0, 0, 0), &fmt);
+            ev.ts = i;
+            record_event_async_to_path(path.clone(), ev);
+        }
+        assert!(flush_queued_events(Duration::from_secs(5)));
+        let events = read_events_from_path(&path);
+        assert_eq!(events.len(), 150);
+        assert!(events.iter().enumerate().all(|(i, ev)| ev.ts == i as u64));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_checkpoints_fire_once_per_64_events_even_in_batches() {
+        assert!(crosses_rotate_boundary(0, 1));
+        assert!(!crosses_rotate_boundary(1, 1));
+        assert!(!crosses_rotate_boundary(1, 63));
+        assert!(crosses_rotate_boundary(1, 64));
+        assert!(crosses_rotate_boundary(60, 10));
+        assert!(!crosses_rotate_boundary(5, 0));
     }
 
     #[test]
