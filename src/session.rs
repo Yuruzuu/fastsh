@@ -43,6 +43,8 @@ enum SessionLaunch {
 
 struct SessionOutputState {
     buf: VecDeque<u8>,
+    /// Bytes ever removed from the front of `buf`, so offsets stay absolute across drains.
+    dropped: u64,
     exited: bool,
     exit_code: Option<i32>,
     stdout_eof: bool,
@@ -56,35 +58,53 @@ impl SessionOutputState {
     }
 
     fn push_bytes(&mut self, data: &[u8]) {
-        if !data.is_empty() {
-            self.generation = self.generation.wrapping_add(1);
+        if data.is_empty() {
+            return;
         }
-        for &b in data {
-            if self.buf.len() >= MAX_SESSION_BUF_BYTES {
-                self.buf.pop_front();
-            }
-            self.buf.push_back(b);
-        }
+        self.generation = self.generation.wrapping_add(1);
+        let skipped = data.len().saturating_sub(MAX_SESSION_BUF_BYTES);
+        let data = &data[skipped..];
+        let overflow = (self.buf.len() + data.len()).saturating_sub(MAX_SESSION_BUF_BYTES);
+        self.buf.drain(..overflow);
+        self.dropped += (skipped + overflow) as u64;
+        self.buf.extend(data);
     }
 
-    fn snapshot_string(&self) -> String {
-        if self.buf.is_empty() {
-            return String::new();
-        }
-        let mut bytes = Vec::with_capacity(self.buf.len());
+    /// Absolute offset of the first buffered byte.
+    fn start_offset(&self) -> u64 {
+        self.dropped
+    }
+
+    /// The buffered bytes from absolute offset `from` (clamped to what is still buffered).
+    fn window_bytes(&self, from: u64) -> Vec<u8> {
+        let skip = (from.saturating_sub(self.dropped) as usize).min(self.buf.len());
         let (a, b) = self.buf.as_slices();
-        bytes.extend_from_slice(a);
-        bytes.extend_from_slice(b);
-        String::from_utf8_lossy(&bytes).into_owned()
+        let mut bytes = Vec::with_capacity(self.buf.len() - skip);
+        if skip < a.len() {
+            bytes.extend_from_slice(&a[skip..]);
+            bytes.extend_from_slice(b);
+        } else {
+            bytes.extend_from_slice(&b[skip - a.len()..]);
+        }
+        bytes
     }
 
     fn drain_string(&mut self) -> String {
         if self.buf.is_empty() {
             return String::new();
         }
+        self.dropped += self.buf.len() as u64;
         let bytes: Vec<u8> = self.buf.drain(..).collect();
         String::from_utf8_lossy(&bytes).into_owned()
     }
+}
+
+/// Where the next `wait_for` scan of a window starting at `window_start` should begin: at the
+/// start of the window's last, still incomplete line. A `wait_for` match never spans a line
+/// break (the matcher treats `\n` as a line terminator), so complete lines need no rescan.
+fn next_scan_start(window_start: u64, window: &[u8]) -> u64 {
+    let last_line = window.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    window_start + last_line as u64
 }
 
 struct Session {
@@ -178,6 +198,7 @@ impl SessionManager {
         let shared = Arc::new((
             Mutex::new(SessionOutputState {
                 buf: VecDeque::with_capacity(4096),
+                dropped: 0,
                 exited: false,
                 exit_code: None,
                 stdout_eof: false,
@@ -549,30 +570,34 @@ fn wait_for_session_condition(
             (guard.drain_string(), guard.exited, guard.exit_code, connected)
         }
         WaitForSpec::Regex(matcher) => {
+            let is_hit = |raw: &[u8]| {
+                let cleaned = output::strip_ansi(&String::from_utf8_lossy(raw));
+                matcher.is_match(cleaned.as_bytes()).unwrap_or(false)
+            };
             let matched;
+            // Each pass scans only what arrived since the last one, plus the incomplete last
+            // line, instead of the whole buffer on every chunk.
+            let mut scan_from = 0u64;
             let mut guard = lock_unpoisoned(lock);
             loop {
-                let snap = guard.snapshot_string();
+                let window_start = scan_from.max(guard.start_offset());
+                let window = guard.window_bytes(window_start);
                 let snap_gen = guard.generation;
                 drop(guard);
 
-                let cleaned = output::strip_ansi(&snap);
-                if matcher.is_match(cleaned.as_bytes()).unwrap_or(false) {
+                if is_hit(&window) {
                     matched = true;
                     guard = lock_unpoisoned(lock);
                     break;
                 }
+                scan_from = next_scan_start(window_start, &window);
 
                 guard = lock_unpoisoned(lock);
                 if guard.generation != snap_gen {
                     continue;
                 }
-                if guard.is_fully_finished() {
-                    matched = false;
-                    break;
-                }
                 let now = Instant::now();
-                if now >= deadline {
+                if guard.is_fully_finished() || now >= deadline {
                     matched = false;
                     break;
                 }
@@ -849,6 +874,98 @@ pub async fn run_doctor() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn empty_state() -> SessionOutputState {
+        SessionOutputState {
+            buf: VecDeque::new(),
+            dropped: 0,
+            exited: false,
+            exit_code: None,
+            stdout_eof: false,
+            stderr_eof: false,
+            generation: 0,
+        }
+    }
+
+    #[test]
+    fn output_ring_keeps_the_newest_bytes_and_absolute_offsets() {
+        let mut st = empty_state();
+        st.push_bytes(&vec![b'a'; MAX_SESSION_BUF_BYTES - 2]);
+        st.push_bytes(b"0123");
+        assert_eq!(st.buf.len(), MAX_SESSION_BUF_BYTES);
+        assert_eq!(st.start_offset(), 2);
+        assert!(st.window_bytes(MAX_SESSION_BUF_BYTES as u64).ends_with(b"23"));
+        assert_eq!(st.window_bytes(MAX_SESSION_BUF_BYTES as u64 + 1), b"3");
+        st.push_bytes(&vec![b'z'; MAX_SESSION_BUF_BYTES + 5]);
+        assert_eq!(st.buf.len(), MAX_SESSION_BUF_BYTES);
+        assert!(st.buf.iter().all(|&b| b == b'z'));
+        let drained = st.drain_string();
+        assert_eq!(drained.len(), MAX_SESSION_BUF_BYTES);
+        assert_eq!(st.start_offset(), 2 * MAX_SESSION_BUF_BYTES as u64 + 7);
+    }
+
+    #[test]
+    fn next_scan_start_resumes_at_the_incomplete_last_line() {
+        assert_eq!(next_scan_start(100, b"no newline yet"), 100);
+        assert_eq!(next_scan_start(100, b"one\ntwo\nthr"), 108);
+        assert_eq!(next_scan_start(100, b"one\ntwo\n"), 108);
+        // The wait_for matcher cannot span lines, which is what makes skipping them exact.
+        let WaitForSpec::Regex(m) = parse_wait_for("(?s)one.*two").unwrap() else {
+            panic!("regex spec expected");
+        };
+        assert!(!m.is_match(b"one\ntwo\n").unwrap());
+        assert!(m.is_match(b"one and two\n").unwrap());
+    }
+
+    #[test]
+    fn wait_for_matches_lines_split_across_chunks_and_long_spans_at_exit() {
+        let shared = Arc::new((Mutex::new(empty_state()), Condvar::new()));
+        let feeder = {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                let (lock, cvar) = &*shared;
+                for i in 0..2000 {
+                    lock_unpoisoned(lock).push_bytes(format!("noise {i}\n").as_bytes());
+                    cvar.notify_all();
+                }
+                for part in [&b"server rea"[..], b"dy on :80", b"80\n"] {
+                    std::thread::sleep(Duration::from_millis(5));
+                    lock_unpoisoned(lock).push_bytes(part);
+                    cvar.notify_all();
+                }
+            })
+        };
+        let spec = parse_wait_for("^server ready on :8080$").unwrap();
+        let (text, _, _, matched) = wait_for_session_condition(&shared, &spec, 5000);
+        feeder.join().unwrap();
+        assert!(matched, "split line was not matched");
+        assert!(text.contains("server ready on :8080"));
+
+        // One long line arriving in many chunks is matched once it is complete.
+        let shared = Arc::new((Mutex::new(empty_state()), Condvar::new()));
+        lock_unpoisoned(&shared.0).push_bytes(b"header\nBEGIN");
+        let feeder = {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                let (lock, cvar) = &*shared;
+                for _ in 0..50 {
+                    std::thread::sleep(Duration::from_millis(1));
+                    lock_unpoisoned(lock).push_bytes(&[b'.'; 200]);
+                    cvar.notify_all();
+                }
+                let mut st = lock_unpoisoned(lock);
+                st.push_bytes(b"END\n");
+                st.exited = true;
+                st.stdout_eof = true;
+                st.stderr_eof = true;
+                cvar.notify_all();
+            })
+        };
+        let spec = parse_wait_for("^BEGIN\\.+END$").unwrap();
+        let (_, _, _, matched) = wait_for_session_condition(&shared, &spec, 5000);
+        feeder.join().unwrap();
+        assert!(matched, "a long line split into many chunks must match");
+    }
 
     #[test]
     fn session_start_wait_for_banner_and_kill_work() {
