@@ -718,7 +718,7 @@ fn parse_head_limit_from_pipeline(inner: &PipelineInner) -> Option<usize> {
 }
 
 type FetchPipeSpec = (Vec<String>, bool, Option<usize>);
-type CachedByteRecord = (PathBuf, u64, u128, Arc<Vec<u8>>);
+type CachedByteRecord = workspace_cache::FileRecord;
 type SharedCachedByteRecords = Arc<Mutex<Vec<CachedByteRecord>>>;
 
 #[derive(Default)]
@@ -3551,44 +3551,62 @@ fn run_search_sync(
     )?;
 
     // Hot cache fast path when searching a single watched directory
-    if roots.len() == 1 && roots[0].is_dir() {
-        if let Some(tree) = workspace_cache::global().get_tree(&roots[0], hidden, no_ignore, max_depth) {
-            let display_prefix = cached_tree_display_prefix(cwd, &roots[0], &tree.root);
-            return search_cached_tree(
-                is_rg,
-                &tree.entries,
-                &display_prefix,
-                &matcher,
-                literal_count_needle,
-                &types,
-                &globs,
-                invert_match,
-                only_matching,
-                quiet,
-                count_only,
-                files_with_matches,
-                show_prefix,
-                line_nums,
-                need_line_nums,
-                text_mode,
-                encoding_mode,
-                fallback_enc,
-                before_ctx,
-                after_ctx,
-                max_count,
-            );
+    let single_dir = roots.len() == 1 && roots[0].is_dir();
+    let cache = workspace_cache::global();
+    let search_tree = |tree: Arc<workspace_cache::TreeRecord>| {
+        let display_prefix = cached_tree_display_prefix(cwd, &roots[0], &tree.root);
+        search_cached_tree(
+            is_rg,
+            &tree.entries,
+            &display_prefix,
+            &matcher,
+            literal_count_needle,
+            &types,
+            &globs,
+            invert_match,
+            only_matching,
+            quiet,
+            count_only,
+            files_with_matches,
+            show_prefix,
+            line_nums,
+            need_line_nums,
+            text_mode,
+            encoding_mode,
+            fallback_enc,
+            before_ctx,
+            after_ctx,
+            max_count,
+        )
+    };
+    if single_dir {
+        if let Some(tree) = cache.get_tree(&roots[0], hidden, no_ignore, max_depth) {
+            return search_tree(tree);
         }
     }
 
-    let permit = WalkPermit::acquire();
-    let apply_default_noise = !no_ignore && !root_has_gitignore(&roots);
-    let cache = workspace_cache::global();
     let walk_ticket: Option<(Arc<DirWatcher>, u64)> =
-        if roots.len() == 1 && roots[0].is_dir() && !quiet && cache.is_enabled() {
+        if single_dir && !quiet && cache.is_enabled() {
             cache.begin_watched_walk(&roots[0])
         } else {
             None
         };
+    // Lead the cold walk of this tree, or wait for the search already walking it and reuse its
+    // tree; the guard lives until the tree is committed below.
+    let _walk_leader = if walk_ticket.is_some() {
+        let leader = cache.lead_or_wait_walk(&roots[0], hidden, no_ignore, max_depth);
+        if leader.is_none() {
+            if let Some(tree) = cache.get_tree(&roots[0], hidden, no_ignore, max_depth) {
+                return search_tree(tree);
+            }
+        }
+        leader
+    } else {
+        None
+    };
+
+    let permit = WalkPermit::acquire();
+    let apply_default_noise = !no_ignore && !root_has_gitignore(&roots);
     let record_tree = walk_ticket.is_some();
     // Set on the first walk/read error: the snapshot will be discarded, so stop buffering files.
     let capture_aborted = Arc::new(AtomicBool::new(false));
@@ -3817,12 +3835,20 @@ fn run_search_sync(
                 } else {
                     active_searcher
                 };
-                let res = s.search_slice(matcher.as_ref(), &arc_bytes, &mut sink);
-                if flush.local_bytes_total < 8 * 1024 * 1024
-                    && memchr::memchr(0, &arc_bytes[..arc_bytes.len().min(8192)]).is_none()
+                let res = if can_fast_reject(&arc_bytes, invert_match, use_fb, encoding_mode, is_explicit)
+                    && !matcher.is_match(&arc_bytes).unwrap_or(true)
                 {
-                    flush.local_bytes_total += arc_bytes.len();
-                    flush.local_bytes.push((path.to_path_buf(), sz, mt, arc_bytes));
+                    Ok(())
+                } else {
+                    s.search_slice(matcher.as_ref(), &arc_bytes, &mut sink)
+                };
+                if memchr::memchr(0, &arc_bytes[..arc_bytes.len().min(workspace_cache::BINARY_SNIFF_BYTES)]).is_none() {
+                    if flush.local_bytes_total < 8 * 1024 * 1024 {
+                        flush.local_bytes_total += arc_bytes.len();
+                        flush.local_bytes.push((path.to_path_buf(), sz, mt, Some(arc_bytes)));
+                    }
+                } else if workspace_cache::sniff_binary(&arc_bytes) {
+                    flush.local_bytes.push((path.to_path_buf(), sz, mt, None));
                 }
                 res
             } else {
@@ -3953,16 +3979,77 @@ pub(crate) fn build_walk(
     wb
 }
 
-fn cached_search_bytes(path: &Path, text_mode: bool) -> io::Result<Option<Arc<Vec<u8>>>> {
-    let cache = workspace_cache::global();
-    if let Some(bytes) = cache.get_cached_bytes(path) {
-        return Ok(Some(bytes));
+/// Whether a buffer the matcher finds nothing in can be skipped without a line-by-line search.
+///
+/// A whole-buffer `is_match` is a superset of the per-line search (`(?m)` anchors), except
+/// when the searcher rewrites the bytes first: inverted matches, transcoding (fallback or
+/// explicit encodings, byte-order marks), or explicit files whose NULs become line breaks.
+fn can_fast_reject(
+    bytes: &[u8],
+    invert_match: bool,
+    use_fallback: bool,
+    encoding_mode: EncodingMode,
+    is_explicit: bool,
+) -> bool {
+    !is_explicit
+        && !invert_match
+        && !use_fallback
+        && !matches!(encoding_mode, EncodingMode::Explicit(_))
+        && !bytes.starts_with(b"\xEF\xBB\xBF")
+        && !(encoding_mode.bom_sniffing()
+            && (bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF")))
+}
+
+/// Whether a search would skip a binary file outright, so a cached binary marker can stand in
+/// for reading it: not in `-a` mode, and no fallback or explicit encoding that could decode it.
+fn skips_binary_files(
+    text_mode: bool,
+    encoding_mode: EncodingMode,
+    fallback_enc: Option<&'static encoding_rs::Encoding>,
+) -> bool {
+    !text_mode
+        && !matches!(encoding_mode, EncodingMode::Explicit(_))
+        && (encoding_mode == EncodingMode::None || fallback_enc.is_none())
+}
+
+/// Hands out small batches of a shared slice to whichever worker asks next.
+struct StealCursor<'a, T> {
+    entries: &'a [T],
+    next: AtomicUsize,
+}
+
+impl<'a, T> StealCursor<'a, T> {
+    const BATCH: usize = 16;
+
+    fn claim(&self) -> Option<&'a [T]> {
+        let start = self.next.fetch_add(Self::BATCH, Ordering::Relaxed);
+        (start < self.entries.len())
+            .then(|| &self.entries[start..(start + Self::BATCH).min(self.entries.len())])
     }
-    let meta = fs::metadata(path)?;
-    if !text_mode && meta.len() <= workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES as u64 {
-        return cache.read_file_for_watched_walk(path).map(Some);
+}
+
+/// Runs `work` on up to `workers` threads that claim batches of `entries` as they go, so one
+/// slow stretch of big files does not leave the other threads idle.
+fn for_each_entry_stealing<T, W>(entries: &[T], workers: usize, work: W)
+where
+    T: Sync,
+    W: Fn(&StealCursor<'_, T>) + Sync,
+{
+    let cursor = StealCursor {
+        entries,
+        next: AtomicUsize::new(0),
+    };
+    if workers <= 1 {
+        work(&cursor);
+        return;
     }
-    Ok(None)
+    std::thread::scope(|s| {
+        for _ in 1..workers {
+            let (work, cursor) = (&work, &cursor);
+            s.spawn(move || work(cursor));
+        }
+        work(&cursor);
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4263,7 +4350,6 @@ fn search_cached_tree(
     } else {
         _permit.threads().min(entries.len()).max(1)
     };
-    let chunk_sz = entries.len().div_ceil(workers);
     let found_any = AtomicBool::new(false);
     let shard_results = std::sync::Mutex::new(Vec::<(String, String)>::new());
     let explicit_grep_enc = match encoding_mode {
@@ -4271,9 +4357,11 @@ fn search_cached_tree(
         EncodingMode::Auto | EncodingMode::None => None,
     };
     let bom_sniffing = encoding_mode.bom_sniffing();
+    let skip_binary = skips_binary_files(text_mode, encoding_mode, fallback_enc);
+    let cache = workspace_cache::global();
     let errors = Mutex::new(Vec::<String>::new());
 
-    let process_chunk = |chunk: &[CachedFileEntry]| {
+    let process_entries = |cursor: &StealCursor<CachedFileEntry>| {
         let mut local = Vec::new();
         let finder = literal_count_needle.map(memchr::memmem::Finder::new);
         let bin_det = if text_mode {
@@ -4283,89 +4371,33 @@ fn search_cached_tree(
         };
         let mut searcher_opt: Option<grep_searcher::Searcher> = None;
         let mut fallback_searcher_opt: Option<grep_searcher::Searcher> = None;
-        for e in chunk {
-            if quiet && found_any.load(Ordering::Relaxed) {
-                break;
-            }
-            if !e.is_file {
-                continue;
-            }
-            let display = cached_entry_display(display_prefix, &e.rel_path);
-            if !matches_type_and_glob(&e.abs_path, &display, types, globs) {
-                continue;
-            }
-            let cached_res = cached_search_bytes(&e.abs_path, text_mode);
-            let bytes_opt = match cached_res {
-                Ok(b) => b,
-                Err(err) => {
-                    if is_rg {
-                        if let Ok(mut errs) = errors.lock() {
-                            errs.push(format!("rg: {display}: {err}\n"));
+        'claims: while let Some(batch) = cursor.claim() {
+            for e in batch {
+                if quiet && found_any.load(Ordering::Relaxed) {
+                    break 'claims;
+                }
+                if !e.is_file {
+                    continue;
+                }
+                let display = cached_entry_display(display_prefix, &e.rel_path);
+                if !matches_type_and_glob(&e.abs_path, &display, types, globs) {
+                    continue;
+                }
+                let bytes_opt = match cache.read_for_search(&e.abs_path, skip_binary) {
+                    Ok(workspace_cache::SearchRead::Bytes(b)) => Some(b),
+                    Ok(workspace_cache::SearchRead::SkipBinary) => continue,
+                    Ok(workspace_cache::SearchRead::Stream) => None,
+                    Err(err) => {
+                        if is_rg {
+                            if let Ok(mut errs) = errors.lock() {
+                                errs.push(format!("rg: {display}: {err}\n"));
+                            }
                         }
+                        continue;
                     }
-                    continue;
-                }
-            };
+                };
 
-            if let (Some(ref fnd), Some(ref bytes)) = (&finder, &bytes_opt) {
-                let use_fb = encoding_mode == EncodingMode::Auto
-                    && fallback_enc.is_some_and(|fb| {
-                        probe_needs_fallback(
-                            &bytes[..bytes.len().min(FALLBACK_PROBE_BYTES)],
-                            bytes.len() <= FALLBACK_PROBE_BYTES,
-                            fb,
-                            text_mode,
-                        )
-                    });
-                let can_fast = !use_fb
-                    && !has_utf16_bom(bytes)
-                    && (text_mode || memchr::memchr(0, bytes).is_none());
-                if can_fast {
-                    let count = count_literal_lines(bytes, fnd);
-                    if count > 0 {
-                        found_any.store(true, Ordering::Relaxed);
-                        let file_out = if show_prefix {
-                            format!("{display}:{count}\n")
-                        } else {
-                            format!("{count}\n")
-                        };
-                        local.push((display.into_owned(), file_out));
-                    }
-                    continue;
-                }
-            }
-
-            let searcher = searcher_opt.get_or_insert_with(|| {
-                build_searcher(
-                    bin_det.clone(),
-                    need_line_nums,
-                    invert_match,
-                    before_ctx,
-                    after_ctx,
-                    max_count,
-                    explicit_grep_enc.clone(),
-                    bom_sniffing,
-                )
-            });
-
-            let mut file_out = String::new();
-            let prefix_opt = if show_prefix { Some(display.as_ref()) } else { None };
-            let mut sink = SearchSink {
-                matcher,
-                prefix_name: prefix_opt,
-                invert_match,
-                only_matching,
-                quiet,
-                count_only,
-                files_with_matches,
-                line_nums,
-                out: &mut file_out,
-                count: 0,
-                found_any: Some(&found_any),
-                binary_offset: None,
-            };
-            let result = match bytes_opt {
-                Some(bytes) => {
+                if let (Some(ref fnd), Some(ref bytes)) = (&finder, &bytes_opt) {
                     let use_fb = encoding_mode == EncodingMode::Auto
                         && fallback_enc.is_some_and(|fb| {
                             probe_needs_fallback(
@@ -4375,72 +4407,136 @@ fn search_cached_tree(
                                 text_mode,
                             )
                         });
-                    let active = if use_fb {
-                        fallback_searcher_opt.get_or_insert_with(|| {
-                            build_searcher(
-                                bin_det.clone(),
-                                need_line_nums,
-                                invert_match,
-                                before_ctx,
-                                after_ctx,
-                                max_count,
-                                fallback_enc.and_then(to_grep_encoding),
-                                false,
-                            )
-                        })
-                    } else {
-                        searcher
-                    };
-                    active.search_slice(matcher, &bytes, &mut sink)
-                }
-                None => {
-                    let use_fb = encoding_mode == EncodingMode::Auto
-                        && fallback_enc
-                            .is_some_and(|fb| file_needs_fallback(&e.abs_path, fb, text_mode));
-                    let active = if use_fb {
-                        fallback_searcher_opt.get_or_insert_with(|| {
-                            build_searcher(
-                                bin_det.clone(),
-                                need_line_nums,
-                                invert_match,
-                                before_ctx,
-                                after_ctx,
-                                max_count,
-                                fallback_enc.and_then(to_grep_encoding),
-                                false,
-                            )
-                        })
-                    } else {
-                        searcher
-                    };
-                    active.search_path(matcher, &e.abs_path, &mut sink)
-                }
-            };
-            if let Err(err) = result {
-                if is_rg {
-                    if let Ok(mut errs) = errors.lock() {
-                        errs.push(format!("rg: {display}: {err}\n"));
+                    let can_fast = !use_fb
+                        && !has_utf16_bom(bytes)
+                        && (text_mode || memchr::memchr(0, bytes).is_none());
+                    if can_fast {
+                        let count = count_literal_lines(bytes, fnd);
+                        if count > 0 {
+                            found_any.store(true, Ordering::Relaxed);
+                            let file_out = if show_prefix {
+                                format!("{display}:{count}\n")
+                            } else {
+                                format!("{count}\n")
+                            };
+                            local.push((display.into_owned(), file_out));
+                        }
+                        continue;
                     }
                 }
-                continue;
-            }
 
-            let count = sink.count;
-            if count > 0 {
-                if quiet {
-                    break;
+                let searcher = searcher_opt.get_or_insert_with(|| {
+                    build_searcher(
+                        bin_det.clone(),
+                        need_line_nums,
+                        invert_match,
+                        before_ctx,
+                        after_ctx,
+                        max_count,
+                        explicit_grep_enc.clone(),
+                        bom_sniffing,
+                    )
+                });
+
+                let mut file_out = String::new();
+                let prefix_opt = if show_prefix { Some(display.as_ref()) } else { None };
+                let mut sink = SearchSink {
+                    matcher,
+                    prefix_name: prefix_opt,
+                    invert_match,
+                    only_matching,
+                    quiet,
+                    count_only,
+                    files_with_matches,
+                    line_nums,
+                    out: &mut file_out,
+                    count: 0,
+                    found_any: Some(&found_any),
+                    binary_offset: None,
+                };
+                let result = match bytes_opt {
+                    Some(bytes) => {
+                        let use_fb = encoding_mode == EncodingMode::Auto
+                            && fallback_enc.is_some_and(|fb| {
+                                probe_needs_fallback(
+                                    &bytes[..bytes.len().min(FALLBACK_PROBE_BYTES)],
+                                    bytes.len() <= FALLBACK_PROBE_BYTES,
+                                    fb,
+                                    text_mode,
+                                )
+                            });
+                        let active = if use_fb {
+                            fallback_searcher_opt.get_or_insert_with(|| {
+                                build_searcher(
+                                    bin_det.clone(),
+                                    need_line_nums,
+                                    invert_match,
+                                    before_ctx,
+                                    after_ctx,
+                                    max_count,
+                                    fallback_enc.and_then(to_grep_encoding),
+                                    false,
+                                )
+                            })
+                        } else {
+                            searcher
+                        };
+                        if can_fast_reject(&bytes, invert_match, use_fb, encoding_mode, false)
+                            && !matcher.is_match(&bytes).unwrap_or(true)
+                        {
+                            continue;
+                        }
+                        active.search_slice(matcher, &bytes, &mut sink)
+                    }
+                    None => {
+                        let use_fb = encoding_mode == EncodingMode::Auto
+                            && fallback_enc
+                                .is_some_and(|fb| file_needs_fallback(&e.abs_path, fb, text_mode));
+                        let active = if use_fb {
+                            fallback_searcher_opt.get_or_insert_with(|| {
+                                build_searcher(
+                                    bin_det.clone(),
+                                    need_line_nums,
+                                    invert_match,
+                                    before_ctx,
+                                    after_ctx,
+                                    max_count,
+                                    fallback_enc.and_then(to_grep_encoding),
+                                    false,
+                                )
+                            })
+                        } else {
+                            searcher
+                        };
+                        active.search_path(matcher, &e.abs_path, &mut sink)
+                    }
+                };
+                if let Err(err) = result {
+                    if is_rg {
+                        if let Ok(mut errs) = errors.lock() {
+                            errs.push(format!("rg: {display}: {err}\n"));
+                        }
+                    }
+                    continue;
                 }
-                if files_with_matches {
-                    file_out = format!("{display}\n");
-                } else if count_only {
-                    file_out = if show_prefix {
-                        format!("{display}:{count}\n")
-                    } else {
-                        format!("{count}\n")
-                    };
-                }
-                if !file_out.is_empty() {
-                    local.push((display.into_owned(), file_out));
+
+                let count = sink.count;
+                if count > 0 {
+                    if quiet {
+                        break 'claims;
+                    }
+                    if files_with_matches {
+                        file_out = format!("{display}\n");
+                    } else if count_only {
+                        file_out = if show_prefix {
+                            format!("{display}:{count}\n")
+                        } else {
+                            format!("{count}\n")
+                        };
+                    }
+                    if !file_out.is_empty() {
+                        local.push((display.into_owned(), file_out));
+                    }
                 }
             }
         }
@@ -4451,19 +4547,7 @@ fn search_cached_tree(
         }
     };
 
-    if workers == 1 {
-        process_chunk(entries);
-    } else {
-        let mut chunks = entries.chunks(chunk_sz);
-        let first = chunks.next().unwrap_or(&[]);
-        std::thread::scope(|s| {
-            for chunk in chunks {
-                let proc_ref = &process_chunk;
-                s.spawn(move || proc_ref(chunk));
-            }
-            process_chunk(first);
-        });
-    }
+    for_each_entry_stealing(entries, workers, process_entries);
 
     let err_out = errors.into_inner().map_err(|_| (2, "lock poisoned".to_string()))?.concat();
     let code = search_exit_code(found_any.load(Ordering::Relaxed), quiet, !err_out.is_empty());
@@ -4574,12 +4658,38 @@ fn run_rg_counts(
         }
     };
 
+    // One pass over a whole file rejects it when no pattern can match any of its lines. Smart
+    // case widens to case-insensitive so the combined matcher stays a superset of every pattern.
+    let reject_matcher =
+        get_or_build_matcher("rg", patterns, fixed_strings, ignore_case || smart_case, false, word_regexp).ok();
+    let fallback_in_play = encoding_mode == EncodingMode::Auto && fallback_enc.is_some();
+    let counts_reject = |bytes: &[u8]| -> bool {
+        reject_matcher.as_ref().is_some_and(|m| {
+            can_fast_reject(bytes, false, fallback_in_play, encoding_mode, false)
+                && !m.is_match(bytes).unwrap_or(true)
+        })
+    };
+
     let cache = workspace_cache::global();
-    let tree = if roots.len() == 1 && roots[0].is_dir() {
+    let single_dir = roots.len() == 1 && roots[0].is_dir();
+    let mut tree = if single_dir {
         cache.get_tree(&roots[0], hidden, no_ignore, max_depth)
     } else {
         None
     };
+    let mut cold_ticket = None;
+    // Lead the cold walk of this tree, or wait for the search already walking it and reuse its
+    // tree; the guard lives until the tree is committed below.
+    let mut _walk_leader = None;
+    if tree.is_none() && single_dir && cache.is_enabled() {
+        cold_ticket = cache.begin_watched_walk(&roots[0]);
+        if cold_ticket.is_some() {
+            _walk_leader = cache.lead_or_wait_walk(&roots[0], hidden, no_ignore, max_depth);
+            if _walk_leader.is_none() {
+                tree = cache.get_tree(&roots[0], hidden, no_ignore, max_depth);
+            }
+        }
+    }
     let errors = Mutex::new(Vec::new());
     if roots.is_empty() {
         if let Some(stdin_pipe) = stdin {
@@ -4598,72 +4708,66 @@ fn run_rg_counts(
         if !entries.is_empty() {
             let permit = WalkPermit::acquire();
             let workers = permit.threads().min(entries.len()).max(1);
-            let chunk_sz = entries.len().div_ceil(workers);
             let total_acc = Mutex::new(vec![0usize; patterns.len()]);
             let n_pats = patterns.len();
-            std::thread::scope(|s| {
-                for chunk in entries.chunks(chunk_sz) {
-                    let count_line_ref = &count_line;
-                    let total_acc_ref = &total_acc;
-                    let errors = &errors;
-                    s.spawn(move || {
-                        let mut local = vec![0usize; n_pats];
-                        let mut seen = vec![false; n_pats];
-                        for e in chunk {
-                            if !e.is_file || !matches_type_and_glob(&e.abs_path, &e.rel_path, types, globs) {
-                                continue;
-                            }
-                            let result = match cached_search_bytes(&e.abs_path, text_mode) {
-                                Ok(Some(bytes)) => {
+            let skip_binary = skips_binary_files(text_mode, encoding_mode, fallback_enc);
+            for_each_entry_stealing(entries, workers, |cursor| {
+                let mut local = vec![0usize; n_pats];
+                let mut seen = vec![false; n_pats];
+                while let Some(batch) = cursor.claim() {
+                    for e in batch {
+                        if !e.is_file || !matches_type_and_glob(&e.abs_path, &e.rel_path, types, globs) {
+                            continue;
+                        }
+                        let result = match cache.read_for_search(&e.abs_path, skip_binary) {
+                            Ok(workspace_cache::SearchRead::Bytes(bytes)) => {
+                                if !counts_reject(&bytes) {
                                     for_each_decoded_slice_line(
                                         &bytes,
                                         encoding_mode,
                                         fallback_enc,
                                         text_mode,
-                                        |line| count_line_ref(line, &mut local, &mut seen),
+                                        |line| count_line(line, &mut local, &mut seen),
                                     );
-                                    Ok(())
                                 }
-                                Ok(None) => File::open(&e.abs_path).and_then(|file| {
-                                    for_each_decoded_line(
-                                        file,
-                                        encoding_mode,
-                                        fallback_enc,
-                                        text_mode,
-                                        |line| count_line_ref(line, &mut local, &mut seen),
-                                    )
-                                }),
-                                Err(err) => Err(err),
-                            };
-                            if let Err(err) = result {
-                                if let Ok(mut errors) = errors.lock() {
-                                    let display = format_path_display(cwd, &e.abs_path);
-                                    errors.push(format!("rg: {display}: {err}\n"));
-                                }
+                                Ok(())
+                            }
+                            Ok(workspace_cache::SearchRead::SkipBinary) => Ok(()),
+                            Ok(workspace_cache::SearchRead::Stream) => File::open(&e.abs_path).and_then(|file| {
+                                for_each_decoded_line(
+                                    file,
+                                    encoding_mode,
+                                    fallback_enc,
+                                    text_mode,
+                                    |line| count_line(line, &mut local, &mut seen),
+                                )
+                            }),
+                            Err(err) => Err(err),
+                        };
+                        if let Err(err) = result {
+                            if let Ok(mut errors) = errors.lock() {
+                                let display = format_path_display(cwd, &e.abs_path);
+                                errors.push(format!("rg: {display}: {err}\n"));
                             }
                         }
-                        if let Ok(mut g) = total_acc_ref.lock() {
-                            for (d, src) in g.iter_mut().zip(local.iter()) {
-                                *d += *src;
-                            }
-                        }
-                    });
+                    }
+                }
+                if let Ok(mut g) = total_acc.lock() {
+                    for (d, src) in g.iter_mut().zip(local.iter()) {
+                        *d += *src;
+                    }
                 }
             });
             counts = total_acc.into_inner().unwrap_or(counts);
         }
     } else if !roots.is_empty() {
         let permit = WalkPermit::acquire();
-        let walk_ticket = if roots.len() == 1 && roots[0].is_dir() && cache.is_enabled() {
-            cache.begin_watched_walk(&roots[0])
-        } else {
-            None
-        };
+        let walk_ticket = cold_ticket.take();
         let record_tree = walk_ticket.is_some();
         let wb = build_walk(roots, true, hidden, no_ignore, max_depth, !no_ignore && !root_has_gitignore(roots), permit.threads());
         let counts_shared = Arc::new(Mutex::new(vec![0usize; patterns.len()]));
         let tree_entries = Arc::new(Mutex::new(Vec::<CachedFileEntry>::new()));
-        let bytes_shared = Arc::new(Mutex::new(Vec::<(PathBuf, u64, u128, Arc<Vec<u8>>)>::new()));
+        let bytes_shared: SharedCachedByteRecords = Arc::new(Mutex::new(Vec::new()));
         let types = Arc::new(types.to_vec());
         let globs = Arc::new(globs.to_vec());
         let ac = Arc::new(ac);
@@ -4797,17 +4901,21 @@ fn run_rg_counts(
                     if sz <= workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES as u64 {
                         let mut bytes = Vec::with_capacity((sz as usize).saturating_add(1));
                         file.read_to_end(&mut bytes)?;
-                        for_each_decoded_slice_line(
-                            &bytes,
-                            encoding_mode,
-                            fallback_enc,
-                            text_mode,
-                            |line| count_slice_fn(line, &mut flush.local, &mut seen),
-                        );
-                        let is_bin = memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_some();
+                        if !counts_reject(&bytes) {
+                            for_each_decoded_slice_line(
+                                &bytes,
+                                encoding_mode,
+                                fallback_enc,
+                                text_mode,
+                                |line| count_slice_fn(line, &mut flush.local, &mut seen),
+                            );
+                        }
+                        let is_bin = memchr::memchr(0, &bytes[..bytes.len().min(workspace_cache::BINARY_SNIFF_BYTES)]).is_some();
                         if capturing && !is_bin && flush.local_bytes_total < 8 * 1024 * 1024 {
                             flush.local_bytes_total += bytes.len();
-                            flush.local_bytes.push((p.to_path_buf(), sz, mt, Arc::new(bytes)));
+                            flush.local_bytes.push((p.to_path_buf(), sz, mt, Some(Arc::new(bytes))));
+                        } else if capturing && is_bin && workspace_cache::sniff_binary(&bytes) {
+                            flush.local_bytes.push((p.to_path_buf(), sz, mt, None));
                         }
                     } else {
                         for_each_decoded_line(
@@ -9341,6 +9449,93 @@ mod tests {
 
         fs::remove_file(base.join("match.txt")).unwrap();
         fs::remove_dir(&base).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn warm_tree_search_matches_cold_walk_for_anchors_words_case_and_binaries() {
+        let base = std::env::temp_dir().join(format!("fastsh_rg_warm_parity_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("sub")).unwrap();
+        fs::write(base.join("a.txt"), "alpha\n  beta gamma\nBeta\nend line\n").unwrap();
+        fs::write(base.join("sub/b.rs"), "fn main() {}\n// beta\r\nwordbeta\n").unwrap();
+        fs::write(base.join("bom.txt"), b"\xEF\xBB\xBFbeta first\n").unwrap();
+        fs::write(base.join("blob.bin"), b"beta\x00\x00binary beta\n").unwrap();
+        fs::write(base.join("nomatch.md"), "nothing here\n").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+        let cache = workspace_cache::global();
+
+        let commands = [
+            "rg -n '^beta' .",
+            "rg -n 'gamma$' .",
+            "rg -n 'beta$' .",
+            "rg -w -c beta .",
+            "rg -i -l BETA .",
+            "rg -v -c beta .",
+            "rg -S -n Beta .",
+            "rg -c -e alpha -e missing .",
+            "rg -c zzz_not_here .",
+            "rg --counts -S -e beta -e Beta -e '^end' .",
+            "rg --counts -F -e zzz -e alpha .",
+        ];
+        for cmd in commands {
+            cache.unwatch_root(&base);
+            let cold = run_command(cmd, Some(&cwd), None).await.unwrap();
+            let warm = run_command(cmd, Some(&cwd), None).await.unwrap();
+            let again = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(cold.stdout, warm.stdout, "{cmd}: cold walk and warm tree disagree");
+            assert_eq!(cold.exit_code, warm.exit_code, "{cmd}");
+            assert_eq!(warm.stdout, again.stdout, "{cmd}: binary markers changed the output");
+            assert!(!warm.stdout.contains("blob.bin"), "{cmd}: binary file searched: {}", warm.stdout);
+        }
+
+        // Exact answers pin the semantics the fast paths must keep.
+        let anchored = run_command("rg -n '^beta' .", Some(&cwd), None).await.unwrap();
+        assert!(anchored.stdout.contains("bom.txt:1:beta first"), "{}", anchored.stdout);
+        assert!(!anchored.stdout.contains("a.txt"), "{}", anchored.stdout);
+        let line_end = run_command("rg -c 'beta$' .", Some(&cwd), None).await.unwrap();
+        assert!(line_end.stdout.contains("b.rs:2"), "{}", line_end.stdout);
+        let counts = run_command("rg --counts -S -e beta -e Beta -e '^end' .", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(counts.stdout, "beta\t5\nBeta\t1\n^end\t1\n");
+        let none = run_command("rg -c zzz_not_here .", Some(&cwd), None).await.unwrap();
+        assert_eq!(none.exit_code, 1);
+        assert!(none.stdout.is_empty());
+
+        cache.unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn parallel_cold_searches_of_one_tree_share_a_single_walk() {
+        let base = std::env::temp_dir().join(format!("fastsh_rg_flight_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        for i in 0..200 {
+            fs::write(base.join(format!("f{i}.txt")), format!("line {i}\nneedle_{}\n", i % 7)).unwrap();
+        }
+        let cwd = base.to_string_lossy().into_owned();
+        workspace_cache::global().unwatch_root(&base);
+        let jobs: Vec<BatchJob> = (0..7)
+            .map(|k| BatchJob {
+                id: None,
+                cmd: format!("rg -l needle_{k} ."),
+                cwd: Some(cwd.clone()),
+                timeout_ms: None,
+                after: Vec::new(),
+                after_any: Vec::new(),
+            })
+            .collect();
+        let out = run_batch_with_opts(jobs, Some(7), None, false).await;
+        for (k, res) in out.results.iter().enumerate() {
+            let res = res.as_ref().unwrap();
+            let expected = (0..200).filter(|i| i % 7 == k).count();
+            assert_eq!(res.stdout.lines().count(), expected, "needle_{k}: {}", res.stderr);
+        }
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[cfg(target_os = "macos")]

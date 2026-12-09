@@ -7,7 +7,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 #[cfg(windows)]
 use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
@@ -19,7 +19,7 @@ use std::time::{Instant, UNIX_EPOCH};
 
 #[cfg(windows)]
 use crate::runner::OwnedHandle;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_IO_PENDING, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
@@ -78,11 +78,62 @@ pub struct TreeKey {
     pub max_depth: Option<usize>,
 }
 
+/// Number of independently locked content-cache shards, so parallel searches stop contending
+/// on one lock and one hit counter.
+const CONTENT_SHARDS: usize = 16;
+/// CLOCK usage counter ceiling: a hot file survives this many eviction sweeps after its last hit,
+/// so a one-off scan of a big tree cannot flush the files that are read over and over.
+const MAX_CLOCK_REF: u8 = 3;
+/// Budget charged for a binary marker, which keeps no bytes.
+const BINARY_MARKER_COST: usize = 128;
+/// Binary sniffing window, matching the NUL probe every reader uses.
+pub(crate) const BINARY_SNIFF_BYTES: usize = 8192;
+
+/// Whether `bytes` would be skipped as binary by a search: a NUL in the first 8 KiB, unless a
+/// UTF-16 byte-order mark says the NULs are text that a transcoding searcher will decode.
+pub(crate) fn sniff_binary(bytes: &[u8]) -> bool {
+    !bytes.starts_with(b"\xFF\xFE")
+        && !bytes.starts_with(b"\xFE\xFF")
+        && memchr::memchr(0, &bytes[..bytes.len().min(BINARY_SNIFF_BYTES)]).is_some()
+}
+
+/// A file a watched walk read: path, size, mtime signature, and its bytes, or `None` when it
+/// is binary and kept only as a marker.
+pub type FileRecord = (PathBuf, u64, u128, Option<Arc<Vec<u8>>>);
+type KeyedFileRecord = (String, u64, u128, Option<Arc<Vec<u8>>>);
+
 struct FileContentEntry {
     size: u64,
     mtime_ns: u128,
     gen_num: u64,
+    /// A marker for a file found to be binary; `bytes` is empty and must never be served.
+    is_binary: bool,
+    ref_count: AtomicU8,
     bytes: Arc<Vec<u8>>,
+}
+
+impl FileContentEntry {
+    fn cost(&self) -> usize {
+        if self.is_binary {
+            BINARY_MARKER_COST
+        } else {
+            self.bytes.len()
+        }
+    }
+
+    fn touch(&self) {
+        let r = self.ref_count.load(Ordering::Relaxed);
+        if r < MAX_CLOCK_REF {
+            self.ref_count.store(r + 1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// What a watched search finds in the content cache for one file.
+pub enum ContentProbe {
+    Miss,
+    Bytes(Arc<Vec<u8>>),
+    Binary,
 }
 
 struct ContentLru {
@@ -106,39 +157,58 @@ impl ContentLru {
     }
 
     fn compact_if_needed(&mut self) {
-        if self.order.len() > self.map.len().saturating_mul(2).saturating_add(1024) {
+        if self.order.len() > self.map.len().saturating_mul(2).saturating_add(128) {
             let map = &self.map;
             self.order
-                .retain(|(k, g)| map.get(k).map(|e| e.gen_num == *g).unwrap_or(false));
+                .retain(|(k, g)| map.get(k).is_some_and(|e| e.gen_num == *g));
         }
     }
 
     fn insert(&mut self, key: String, size: u64, mtime_ns: u128, bytes: Arc<Vec<u8>>) {
         let blen = bytes.len();
         if blen > MAX_SINGLE_CACHED_FILE_BYTES || blen > self.max_bytes {
+            self.remove(&key);
             return;
         }
+        self.insert_entry(key, size, mtime_ns, false, bytes);
+    }
+
+    fn insert_binary(&mut self, key: String, size: u64, mtime_ns: u128) {
+        self.insert_entry(key, size, mtime_ns, true, Arc::new(Vec::new()));
+    }
+
+    fn insert_entry(&mut self, key: String, size: u64, mtime_ns: u128, is_binary: bool, bytes: Arc<Vec<u8>>) {
+        let cost = if is_binary { BINARY_MARKER_COST } else { bytes.len() };
         if let Some(old) = self.map.remove(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.bytes.len());
+            self.total_bytes = self.total_bytes.saturating_sub(old.cost());
         }
-        while self.total_bytes + blen > self.max_bytes {
+        // CLOCK eviction: a referenced entry loses one use and goes to the back instead of out.
+        let mut spins = 0usize;
+        let spin_limit = self.order.len().saturating_mul(MAX_CLOCK_REF as usize + 1);
+        while self.total_bytes + cost > self.max_bytes {
             let Some((evict_key, evict_gen)) = self.order.pop_front() else {
                 break;
             };
-            if self
-                .map
-                .get(&evict_key)
-                .map(|e| e.gen_num == evict_gen)
-                .unwrap_or(false)
-            {
-                if let Some(removed) = self.map.remove(&evict_key) {
-                    self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
-                }
+            let Some(entry) = self.map.get(&evict_key) else {
+                continue;
+            };
+            if entry.gen_num != evict_gen {
+                continue;
+            }
+            let r = entry.ref_count.load(Ordering::Relaxed);
+            if r > 0 && spins < spin_limit {
+                entry.ref_count.store(r - 1, Ordering::Relaxed);
+                spins += 1;
+                self.order.push_back((evict_key, evict_gen));
+                continue;
+            }
+            if let Some(removed) = self.map.remove(&evict_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.cost());
             }
         }
         self.next_gen = self.next_gen.wrapping_add(1);
         let gen_num = self.next_gen;
-        self.total_bytes += blen;
+        self.total_bytes += cost;
         self.order.push_back((key.clone(), gen_num));
         self.map.insert(
             key,
@@ -146,6 +216,8 @@ impl ContentLru {
                 size,
                 mtime_ns,
                 gen_num,
+                is_binary,
+                ref_count: AtomicU8::new(0),
                 bytes,
             },
         );
@@ -154,7 +226,8 @@ impl ContentLru {
 
     fn get_if_matching(&self, key: &str, size: u64, mtime_ns: u128) -> Option<Arc<Vec<u8>>> {
         let hit = self.map.get(key)?;
-        if hit.size == size && hit.mtime_ns == mtime_ns {
+        if !hit.is_binary && hit.size == size && hit.mtime_ns == mtime_ns {
+            hit.touch();
             Some(hit.bytes.clone())
         } else {
             None
@@ -162,12 +235,31 @@ impl ContentLru {
     }
 
     fn get_unchecked(&self, key: &str) -> Option<Arc<Vec<u8>>> {
-        self.map.get(key).map(|e| e.bytes.clone())
+        let hit = self.map.get(key)?;
+        if hit.is_binary {
+            return None;
+        }
+        hit.touch();
+        Some(hit.bytes.clone())
+    }
+
+    fn probe(&self, key: &str) -> ContentProbe {
+        match self.map.get(key) {
+            None => ContentProbe::Miss,
+            Some(hit) => {
+                hit.touch();
+                if hit.is_binary {
+                    ContentProbe::Binary
+                } else {
+                    ContentProbe::Bytes(hit.bytes.clone())
+                }
+            }
+        }
     }
 
     fn remove(&mut self, key: &str) {
         if let Some(removed) = self.map.remove(key) {
-            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+            self.total_bytes = self.total_bytes.saturating_sub(removed.cost());
         }
         self.compact_if_needed();
     }
@@ -196,6 +288,126 @@ impl ContentLru {
         self.map.clear();
         self.order.clear();
         self.total_bytes = 0;
+    }
+}
+
+/// One cache-line-aligned shard (Apple Silicon lines are 128 bytes) with its own lock and counters.
+#[repr(align(128))]
+struct ContentShard {
+    lru: RwLock<ContentLru>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+/// File contents keyed by path, split into [`CONTENT_SHARDS`] independently locked CLOCK caches.
+struct ShardedContents {
+    shards: Box<[ContentShard]>,
+}
+
+fn shard_index(key: &str) -> usize {
+    // FNV-1a over the tail of the path: sibling files differ at the end, and the tail is cheap.
+    let b = key.as_bytes();
+    let mut h: u32 = 0x811c_9dc5;
+    for &c in &b[b.len().saturating_sub(64)..] {
+        h ^= c as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    (h as usize) % CONTENT_SHARDS
+}
+
+#[allow(dead_code)]
+impl ShardedContents {
+    fn new(max_bytes: usize) -> Self {
+        let per_shard = (max_bytes / CONTENT_SHARDS).max(MAX_SINGLE_CACHED_FILE_BYTES);
+        Self {
+            shards: (0..CONTENT_SHARDS)
+                .map(|_| ContentShard {
+                    lru: RwLock::new(ContentLru::new(per_shard)),
+                    hits: AtomicU64::new(0),
+                    misses: AtomicU64::new(0),
+                })
+                .collect(),
+        }
+    }
+
+    fn shard(&self, key: &str) -> &ContentShard {
+        &self.shards[shard_index(key)]
+    }
+
+    fn get_unchecked(&self, key: &str) -> Option<Arc<Vec<u8>>> {
+        self.shard(key).lru.read().get_unchecked(key)
+    }
+
+    fn get_if_matching(&self, key: &str, size: u64, mtime_ns: u128) -> Option<Arc<Vec<u8>>> {
+        self.shard(key).lru.read().get_if_matching(key, size, mtime_ns)
+    }
+
+    fn probe(&self, key: &str) -> ContentProbe {
+        self.shard(key).lru.read().probe(key)
+    }
+
+    fn insert(&self, key: String, size: u64, mtime_ns: u128, bytes: Arc<Vec<u8>>) {
+        self.shard(&key).lru.write().insert(key, size, mtime_ns, bytes);
+    }
+
+    fn insert_binary(&self, key: String, size: u64, mtime_ns: u128) {
+        self.shard(&key).lru.write().insert_binary(key, size, mtime_ns);
+    }
+
+    fn remove(&self, key: &str) {
+        self.shard(key).lru.write().remove(key);
+    }
+
+    fn remove_under(&self, prefix: &str) {
+        for s in self.shards.iter() {
+            s.lru.write().remove_under(prefix);
+        }
+    }
+
+    fn clear(&self) {
+        for s in self.shards.iter() {
+            s.lru.write().clear();
+        }
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.shards.iter().map(|s| s.lru.read().total_bytes).sum()
+    }
+
+    fn record_hit(&self, key: &str) {
+        self.shard(key).hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_miss(&self, key: &str) {
+        self.shard(key).misses.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn hits_and_misses(&self) -> (u64, u64) {
+        self.shards.iter().fold((0, 0), |(h, m), s| {
+            (h + s.hits.load(Ordering::Relaxed), m + s.misses.load(Ordering::Relaxed))
+        })
+    }
+
+    /// Commits a walk's captured files, taking each shard's write lock once.
+    fn insert_batch(&self, items: Vec<KeyedFileRecord>) {
+        let mut buckets: Vec<Vec<KeyedFileRecord>> =
+            (0..CONTENT_SHARDS).map(|_| Vec::new()).collect();
+        for item in items {
+            let idx = shard_index(&item.0);
+            buckets[idx].push(item);
+        }
+        for (idx, bucket) in buckets.into_iter().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            let mut lru = self.shards[idx].lru.write();
+            for (key, size, mtime_ns, bytes) in bucket {
+                match bytes {
+                    Some(b) => lru.insert(key, size, mtime_ns, b),
+                    None => lru.insert_binary(key, size, mtime_ns),
+                }
+            }
+        }
     }
 }
 
@@ -235,12 +447,38 @@ impl Drop for DirWatcher {
     }
 }
 
+/// A cold walk of one tree that other searches of the same tree wait for instead of repeating.
+struct WalkFlight {
+    done: Mutex<bool>,
+    cv: Condvar,
+}
+
+/// Held by the search leading a cold walk; dropping it (after `put_tree`, or on unwind) wakes
+/// the searches waiting for that tree.
+pub struct WalkLeader {
+    cache: &'static WorkspaceCache,
+    key: TreeKey,
+    flight: Arc<WalkFlight>,
+}
+
+impl Drop for WalkLeader {
+    fn drop(&mut self) {
+        self.cache.inflight_walks.lock().remove(&self.key);
+        *self.flight.done.lock() = true;
+        self.flight.cv.notify_all();
+    }
+}
+
+/// How long a search waits on another search's cold walk before walking itself.
+const WALK_FLIGHT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub struct WorkspaceCache {
     enabled: AtomicBool,
     trees: Mutex<HashMap<TreeKey, Arc<TreeRecord>>>,
     watchers: Mutex<VecDeque<(PathBuf, Arc<DirWatcher>)>>,
-    contents: RwLock<ContentLru>,
+    contents: ShardedContents,
     failed_walks: Mutex<HashMap<PathBuf, Instant>>,
+    inflight_walks: Mutex<HashMap<TreeKey, Arc<WalkFlight>>>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -257,8 +495,9 @@ pub fn global() -> &'static WorkspaceCache {
             enabled: AtomicBool::new((cfg!(windows) || cfg!(target_os = "macos")) && !disabled),
             trees: Mutex::new(HashMap::new()),
             watchers: Mutex::new(VecDeque::new()),
-            contents: RwLock::new(ContentLru::new(MAX_CACHE_CONTENT_BYTES)),
+            contents: ShardedContents::new(MAX_CACHE_CONTENT_BYTES),
             failed_walks: Mutex::new(HashMap::new()),
+            inflight_walks: Mutex::new(HashMap::new()),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
@@ -379,7 +618,7 @@ impl WorkspaceCache {
         for dw in stopped {
             dw.stop();
         }
-        self.contents.write().clear();
+        self.contents.clear();
     }
 
     #[allow(dead_code)]
@@ -405,7 +644,7 @@ impl WorkspaceCache {
         for dw in stopped {
             dw.stop();
         }
-        self.contents.write().remove_under(&lru_key(&key_root));
+        self.contents.remove_under(&lru_key(&key_root));
     }
 
     pub fn invalidate_file_mutation(&self, path: &Path, created_or_deleted: bool) {
@@ -413,11 +652,8 @@ impl WorkspaceCache {
             return;
         }
         let canon = canonical_key(path);
-        {
-            let mut lru = self.contents.write();
-            lru.remove(&lru_key(path));
-            lru.remove(&lru_key(&canon));
-        }
+        self.contents.remove(&lru_key(path));
+        self.contents.remove(&lru_key(&canon));
         let name = canon
             .file_name()
             .and_then(|n| n.to_str())
@@ -456,9 +692,12 @@ impl WorkspaceCache {
             }
         }
         drop(trees);
-        let mut lru = self.contents.write();
-        lru.remove_under(&lru_key(path));
-        lru.remove_under(&lru_key(&canon));
+        let raw_key = lru_key(path);
+        let canon_key = lru_key(&canon);
+        self.contents.remove_under(&raw_key);
+        if canon_key != raw_key {
+            self.contents.remove_under(&canon_key);
+        }
     }
 
     /// Starts or attaches an active watcher before beginning a tree walk, capturing its epoch.
@@ -661,9 +900,58 @@ impl WorkspaceCache {
         }
         for old_root in evicted_roots {
             self.trees.lock().retain(|k, _| k.root != old_root);
-            self.contents.write().remove_under(&lru_key(&old_root));
+            self.contents.remove_under(&lru_key(&old_root));
         }
         result
+    }
+
+    /// Becomes the leader of a cold walk of `root`, or waits for the walk already in flight.
+    ///
+    /// Returns the leader guard (hold it until the tree is committed with `put_tree`), or
+    /// `None` after another search's walk finished, when the caller should retry `get_tree`
+    /// and walk on its own only if that still misses.
+    pub fn lead_or_wait_walk(
+        &'static self,
+        root: &Path,
+        hidden: bool,
+        no_ignore: bool,
+        max_depth: Option<usize>,
+    ) -> Option<WalkLeader> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let key = TreeKey {
+            root: canonical_key(root),
+            hidden,
+            no_ignore,
+            max_depth,
+        };
+        let existing = {
+            let mut inflight = self.inflight_walks.lock();
+            match inflight.get(&key) {
+                Some(flight) => flight.clone(),
+                None => {
+                    let flight = Arc::new(WalkFlight {
+                        done: Mutex::new(false),
+                        cv: Condvar::new(),
+                    });
+                    inflight.insert(key.clone(), flight.clone());
+                    return Some(WalkLeader {
+                        cache: self,
+                        key,
+                        flight,
+                    });
+                }
+            }
+        };
+        let deadline = Instant::now() + WALK_FLIGHT_TIMEOUT;
+        let mut done = existing.done.lock();
+        while !*done {
+            if existing.cv.wait_until(&mut done, deadline).timed_out() {
+                break;
+            }
+        }
+        None
     }
 
     /// Fast O(1) read-lock cache lookup returning `None` on miss (used for cache-only fast path).
@@ -671,9 +959,80 @@ impl WorkspaceCache {
         if !self.is_enabled() {
             return None;
         }
-        let hit = with_lru_key(path, |k| self.contents.read().get_unchecked(k))?;
-        self.hits.fetch_add(1, Ordering::Relaxed);
-        Some(hit)
+        with_lru_key(path, |k| {
+            let hit = self.contents.get_unchecked(k)?;
+            self.contents.record_hit(k);
+            Some(hit)
+        })
+    }
+
+    /// Reads a file for a search of a watched tree, trusting the watcher to evict changed files.
+    ///
+    /// Files found binary (see [`sniff_binary`]) are remembered as markers, so later searches
+    /// skip them with no syscalls. `skip_binary` says whether the caller would skip a binary
+    /// file anyway; when it would not, a marked file is streamed from disk.
+    pub fn read_for_search(&self, path: &Path, skip_binary: bool) -> std::io::Result<SearchRead> {
+        if !self.is_enabled() {
+            return Ok(SearchRead::Stream);
+        }
+        let probed = with_lru_key(path, |k| {
+            let p = self.contents.probe(k);
+            match p {
+                ContentProbe::Miss => self.contents.record_miss(k),
+                _ => self.contents.record_hit(k),
+            }
+            p
+        });
+        match probed {
+            ContentProbe::Bytes(b) => return Ok(SearchRead::Bytes(b)),
+            ContentProbe::Binary => {
+                return Ok(if skip_binary {
+                    SearchRead::SkipBinary
+                } else {
+                    SearchRead::Stream
+                });
+            }
+            ContentProbe::Miss => {}
+        }
+        let mut file = fs::File::open(path)?;
+        let meta = file.metadata()?;
+        let (size, mtime_ns) = metadata_sig(&meta);
+        if size > MAX_SINGLE_CACHED_FILE_BYTES as u64 {
+            // Too big to keep, but a binary file is cheap to remember from its first 8 KiB.
+            let mut head = vec![0u8; BINARY_SNIFF_BYTES];
+            let mut filled = 0;
+            while filled < head.len() {
+                match std::io::Read::read(&mut file, &mut head[filled..])? {
+                    0 => break,
+                    n => filled += n,
+                }
+            }
+            if sniff_binary(&head[..filled]) {
+                self.contents.insert_binary(lru_key(path), size, mtime_ns);
+                if skip_binary {
+                    return Ok(SearchRead::SkipBinary);
+                }
+            }
+            return Ok(SearchRead::Stream);
+        }
+        let mut raw = Vec::with_capacity((size as usize).saturating_add(1));
+        std::io::Read::read_to_end(&mut file, &mut raw)?;
+        if raw.len() > MAX_SINGLE_CACHED_FILE_BYTES {
+            return Ok(SearchRead::Bytes(Arc::new(raw)));
+        }
+        if sniff_binary(&raw) {
+            self.contents.insert_binary(lru_key(path), size, mtime_ns);
+            return Ok(if skip_binary {
+                SearchRead::SkipBinary
+            } else {
+                SearchRead::Bytes(Arc::new(raw))
+            });
+        }
+        let bytes = Arc::new(raw);
+        if memchr::memchr(0, &bytes[..bytes.len().min(BINARY_SNIFF_BYTES)]).is_none() {
+            self.contents.insert(lru_key(path), size, mtime_ns, bytes.clone());
+        }
+        Ok(SearchRead::Bytes(bytes))
     }
 
     /// Reads file bytes with metadata validation against the hot LRU cache.
@@ -685,45 +1044,48 @@ impl WorkspaceCache {
         let (size, mtime_ns) = metadata_sig(&meta);
         if size as usize <= MAX_SINGLE_CACHED_FILE_BYTES {
             if let Some(hit) = with_lru_key(path, |k| {
-                self.contents.read().get_if_matching(k, size, mtime_ns)
+                let hit = self.contents.get_if_matching(k, size, mtime_ns);
+                if hit.is_some() {
+                    self.contents.record_hit(k);
+                }
+                hit
             }) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(hit);
             }
         }
         let canon = canonical_key(path);
         if canon != path && size as usize <= MAX_SINGLE_CACHED_FILE_BYTES {
             if let Some(hit) = with_lru_key(&canon, |k| {
-                self.contents.read().get_if_matching(k, size, mtime_ns)
+                let hit = self.contents.get_if_matching(k, size, mtime_ns);
+                if hit.is_some() {
+                    self.contents.record_hit(k);
+                }
+                hit
             }) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(hit);
             }
         }
-        self.misses.fetch_add(1, Ordering::Relaxed);
+        let canon_key = lru_key(&canon);
+        self.contents.record_miss(&canon_key);
         let bytes = Arc::new(fs::read(&canon)?);
         if bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES
-            && memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_none()
+            && memchr::memchr(0, &bytes[..bytes.len().min(BINARY_SNIFF_BYTES)]).is_none()
         {
-            self.contents
-                .write()
-                .insert(lru_key(&canon), size, mtime_ns, bytes.clone());
+            self.contents.insert(canon_key, size, mtime_ns, bytes.clone());
         }
         Ok(bytes)
     }
 
-    /// Fast hot-walk file read when `ReadDirectoryChangesW` guarantees eviction on writes.
+    /// Fast hot-walk file read when the directory watcher guarantees eviction on writes.
     pub fn read_file_for_watched_walk(&self, path: &Path) -> std::io::Result<Arc<Vec<u8>>> {
         if !self.is_enabled() {
             return fs::read(path).map(Arc::new);
         }
-        {
-            if let Some(hit) = with_lru_key(path, |k| self.contents.read().get_unchecked(k)) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(hit);
-            }
+        if let Some(hit) = self.get_cached_bytes(path) {
+            return Ok(hit);
         }
-        self.misses.fetch_add(1, Ordering::Relaxed);
+        let key = lru_key(path);
+        self.contents.record_miss(&key);
         let mut file = fs::File::open(path)?;
         let meta = file.metadata()?;
         let (size, mtime_ns) = metadata_sig(&meta);
@@ -733,39 +1095,50 @@ impl WorkspaceCache {
         std::io::Read::read_to_end(&mut file, &mut raw)?;
         let bytes = Arc::new(raw);
         if bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES
-            && memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_none()
+            && memchr::memchr(0, &bytes[..bytes.len().min(BINARY_SNIFF_BYTES)]).is_none()
         {
-            self.contents
-                .write()
-                .insert(lru_key(path), size, mtime_ns, bytes.clone());
+            self.contents.insert(key, size, mtime_ns, bytes.clone());
         }
         Ok(bytes)
     }
 
-    pub fn put_file_bytes_batch(&self, items: Vec<(PathBuf, u64, u128, Arc<Vec<u8>>)>) {
+    /// Commits the files a watched walk read: text as bytes, binary files (`None`) as markers.
+    pub fn put_file_bytes_batch(&self, items: Vec<FileRecord>) {
         if !self.is_enabled() || items.is_empty() {
             return;
         }
-        let mut lru = self.contents.write();
-        for (p, size, mtime_ns, bytes) in items {
-            if bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES {
-                lru.insert(lru_key(&p), size, mtime_ns, bytes);
-            }
-        }
+        self.contents.insert_batch(
+            items
+                .into_iter()
+                .filter(|(_, _, _, b)| b.as_ref().is_none_or(|b| b.len() <= MAX_SINGLE_CACHED_FILE_BYTES))
+                .map(|(p, size, mtime_ns, bytes)| (lru_key(&p), size, mtime_ns, bytes))
+                .collect(),
+        );
     }
 
     pub fn stats_summary(&self) -> (usize, usize, usize, u64, u64) {
         let tree_count = self.trees.lock().len();
         let entry_count: usize = self.trees.lock().values().map(|r| r.entries.len()).sum();
-        let lru_bytes = self.contents.read().total_bytes;
+        let lru_bytes = self.contents.total_bytes();
+        let (content_hits, content_misses) = self.contents.hits_and_misses();
         (
             tree_count,
             entry_count,
             lru_bytes,
-            self.hits.load(Ordering::Relaxed),
-            self.misses.load(Ordering::Relaxed),
+            self.hits.load(Ordering::Relaxed) + content_hits,
+            self.misses.load(Ordering::Relaxed) + content_misses,
         )
     }
+}
+
+/// How a watched search should read one file.
+pub enum SearchRead {
+    /// The whole file, from the cache or just read.
+    Bytes(Arc<Vec<u8>>),
+    /// The file is binary and the caller asked to skip binary files.
+    SkipBinary,
+    /// Search the file by streaming it from disk.
+    Stream,
 }
 
 #[cfg(windows)]
@@ -894,7 +1267,7 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
             if returned == 0 {
                 tree_ep_t.fetch_add(1, Ordering::AcqRel);
                 content_ep_t.fetch_add(1, Ordering::AcqRel);
-                global().contents.write().remove_under(&lru_key(&root_t));
+                global().contents.remove_under(&lru_key(&root_t));
                 continue;
             }
 
@@ -928,9 +1301,9 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
                 let full_changed = root_t.join(&rel);
                 let changed_key = lru_key(&full_changed);
                 if action == FILE_ACTION_MODIFIED {
-                    global().contents.write().remove(&changed_key);
+                    global().contents.remove(&changed_key);
                 } else {
-                    global().contents.write().remove_under(&changed_key);
+                    global().contents.remove_under(&changed_key);
                 }
                 content_ep_t.fetch_add(1, Ordering::AcqRel);
 
@@ -956,7 +1329,7 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
             }
         }
 
-        global().contents.write().remove_under(&lru_key(&root_t));
+        global().contents.remove_under(&lru_key(&root_t));
         content_ep_t.fetch_add(1, Ordering::AcqRel);
         tree_ep_t.fetch_add(1, Ordering::AcqRel);
         active_t.store(false, Ordering::Release);
@@ -1220,17 +1593,15 @@ unsafe extern "C" fn mac_fsevents_callback(
         }
     }
 
-    {
-        let mut lru = global().contents.write();
-        if full_rescan {
-            lru.remove_under(&ctx.root_key);
-        } else {
-            for k in &single_removals {
-                lru.remove(k);
-            }
-            for k in &tree_removals {
-                lru.remove_under(k);
-            }
+    let contents = &global().contents;
+    if full_rescan {
+        contents.remove_under(&ctx.root_key);
+    } else {
+        for k in &single_removals {
+            contents.remove(k);
+        }
+        for k in &tree_removals {
+            contents.remove_under(k);
         }
     }
     ctx.content_epoch.fetch_add(1, Ordering::AcqRel);
@@ -1402,6 +1773,122 @@ mod tests {
     }
 
     #[test]
+    fn clock_eviction_keeps_hot_entries_through_a_cold_scan() {
+        let mut lru = ContentLru::new(30);
+        lru.insert("hot".into(), 1, 0, Arc::new(vec![0; 10]));
+        lru.insert("cold1".into(), 1, 0, Arc::new(vec![0; 10]));
+        lru.insert("cold2".into(), 1, 0, Arc::new(vec![0; 10]));
+        assert!(lru.get_unchecked("hot").is_some());
+        // A scan of new files evicts the unreferenced ones first.
+        lru.insert("scan1".into(), 1, 0, Arc::new(vec![0; 10]));
+        lru.insert("scan2".into(), 1, 0, Arc::new(vec![0; 10]));
+        assert!(lru.get_unchecked("hot").is_some());
+        assert!(lru.get_unchecked("cold1").is_none());
+        assert!(lru.get_unchecked("cold2").is_none());
+        assert!(lru.total_bytes <= 30);
+    }
+
+    #[test]
+    fn binary_markers_are_never_served_as_bytes_and_cost_little() {
+        let mut lru = ContentLru::new(1024);
+        lru.insert_binary("bin".into(), 10_000_000, 7);
+        assert!(lru.get_unchecked("bin").is_none());
+        assert!(lru.get_if_matching("bin", 10_000_000, 7).is_none());
+        assert!(matches!(lru.probe("bin"), ContentProbe::Binary));
+        assert_eq!(lru.total_bytes, BINARY_MARKER_COST);
+        lru.insert("bin".into(), 3, 8, Arc::new(b"txt".to_vec()));
+        assert_eq!(lru.get_unchecked("bin").as_deref().map(|v| v.as_slice()), Some(&b"txt"[..]));
+        assert_eq!(lru.total_bytes, 3);
+        assert!(sniff_binary(b"PK\x03\x04\x00\x00"));
+        assert!(!sniff_binary(b"\xFF\xFEa\x00b\x00"));
+        assert!(!sniff_binary(b"plain text\n"));
+    }
+
+    #[test]
+    fn sharded_contents_route_removals_and_batches_to_every_shard() {
+        let contents = ShardedContents::new(CONTENT_SHARDS * MAX_SINGLE_CACHED_FILE_BYTES);
+        let items: Vec<_> = (0..64)
+            .map(|i| (format!("/w/dir/file{i}.txt"), 1, 0, Some(Arc::new(vec![b'x'; 4]))))
+            .chain(std::iter::once(("/w/dir/blob.bin".to_string(), 1, 0, None)))
+            .collect();
+        contents.insert_batch(items);
+        assert!(contents.get_unchecked("/w/dir/file5.txt").is_some());
+        assert!(matches!(contents.probe("/w/dir/blob.bin"), ContentProbe::Binary));
+        assert_eq!(contents.total_bytes(), 64 * 4 + BINARY_MARKER_COST);
+        contents.remove_under("/w/dir");
+        assert_eq!(contents.total_bytes(), 0);
+        assert!(contents.get_unchecked("/w/dir/file5.txt").is_none());
+    }
+
+    #[test]
+    fn read_for_search_marks_binary_files_and_streams_them_when_asked() {
+        let base = std::env::temp_dir().join(format!("fastsh_wcache_bin_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let base = canonical_key(&base);
+        let bin = base.join("blob.bin");
+        let big_bin = base.join("big.bin");
+        let text = base.join("notes.txt");
+        let utf16 = base.join("wide.txt");
+        fs::write(&bin, b"\x89PNG\x00\x00data").unwrap();
+        let mut big = vec![b'a'; MAX_SINGLE_CACHED_FILE_BYTES + 10];
+        big[100] = 0;
+        fs::write(&big_bin, &big).unwrap();
+        fs::write(&text, b"hello\n").unwrap();
+        fs::write(&utf16, b"\xFF\xFEh\x00i\x00").unwrap();
+
+        let cache = global();
+        let _ = cache.begin_watched_walk(&base);
+        assert!(matches!(cache.read_for_search(&bin, true).unwrap(), SearchRead::SkipBinary));
+        assert!(matches!(cache.read_for_search(&bin, true).unwrap(), SearchRead::SkipBinary));
+        assert!(matches!(cache.read_for_search(&bin, false).unwrap(), SearchRead::Stream));
+        assert!(cache.get_cached_bytes(&bin).is_none());
+        assert!(matches!(cache.read_for_search(&big_bin, true).unwrap(), SearchRead::SkipBinary));
+        assert!(matches!(cache.read_for_search(&big_bin, false).unwrap(), SearchRead::Stream));
+        match cache.read_for_search(&text, true).unwrap() {
+            SearchRead::Bytes(b) => assert_eq!(&*b, b"hello\n"),
+            _ => panic!("text file must be read"),
+        }
+        assert!(cache.get_cached_bytes(&text).is_some());
+        match cache.read_for_search(&utf16, true).unwrap() {
+            SearchRead::Bytes(b) => assert_eq!(&*b, b"\xFF\xFEh\x00i\x00"),
+            _ => panic!("a UTF-16 file is text, not binary"),
+        }
+
+        // A synchronous mutation drops the marker so the new contents are read.
+        fs::write(&bin, b"now text\n").unwrap();
+        cache.invalidate_file_mutation(&bin, false);
+        assert!(matches!(cache.read_for_search(&bin, true).unwrap(), SearchRead::Bytes(_)));
+
+        cache.unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn concurrent_cold_walks_of_one_tree_elect_a_single_leader() {
+        let base = std::env::temp_dir().join(format!("fastsh_wcache_flight_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cache = global();
+        let leader = cache.lead_or_wait_walk(&base, false, false, None).expect("first caller leads");
+        // A different tree key leads its own walk.
+        let other = cache.lead_or_wait_walk(&base, true, false, None).expect("other key leads");
+        drop(other);
+
+        let started = std::time::Instant::now();
+        let base_t = base.clone();
+        let follower =
+            std::thread::spawn(move || global().lead_or_wait_walk(&base_t, false, false, None).is_none());
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        drop(leader);
+        assert!(follower.join().unwrap(), "a concurrent caller waits instead of leading");
+        assert!(started.elapsed() >= std::time::Duration::from_millis(80));
+        // Once the flight lands, the next caller leads a fresh walk.
+        assert!(cache.lead_or_wait_walk(&base, false, false, None).is_some());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn stale_walk_epoch_rejects_outdated_tree_snapshot() {
         let base = std::env::temp_dir().join(format!("fastsh_wcache_epoch_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -1455,13 +1942,13 @@ mod tests {
         fs::remove_dir_all(&sub).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while std::time::Instant::now() < deadline {
-            if cache.contents.read().get_unchecked(&child_key).is_none() {
+            if cache.contents.get_unchecked(&child_key).is_none() {
                 break;
             }
             thread::sleep(Duration::from_millis(25));
         }
         assert!(
-            cache.contents.read().get_unchecked(&child_key).is_none(),
+            cache.contents.get_unchecked(&child_key).is_none(),
             "stale child remained in content LRU after directory deletion"
         );
 
