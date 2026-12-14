@@ -9664,8 +9664,8 @@ mod tests {
         let matcher = RegexMatcherBuilder::new().build("needle").unwrap();
         for quiet in [false, true] {
             let (code, stdout, stderr) = search_cached_tree(
-                true, &entries, &base, &matcher, &[], &[], false, false, quiet, false, false,
-                true, true, false, EncodingMode::Auto, None, 0, 0, None,
+                true, &entries, "", &matcher, None, &[], &[], false, false, quiet, false, false,
+                true, true, true, false, EncodingMode::Auto, None, 0, 0, None,
             )
             .unwrap();
             assert_eq!(code, 2, "quiet={quiet}: {stderr}");
