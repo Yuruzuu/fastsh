@@ -6,6 +6,7 @@ mod encoding;
 mod install;
 mod metrics;
 mod output;
+mod verbatim;
 mod runner_win;
 mod session;
 mod shell;
@@ -143,6 +144,8 @@ struct RunArgs {
     timeout_ms: Option<u64>,
     /// Fold repetitive build/test chatter and duplicate lines (default false)
     compact: Option<bool>,
+    /// Literal output, overrides compact
+    verbatim: Option<bool>,
     /// Max response bytes before head+tail spill to %TEMP% (default 16384; 0 disables)
     max_output_bytes: Option<usize>,
 }
@@ -179,6 +182,8 @@ struct RunBatchArgs {
     max_output_bytes: Option<usize>,
     /// Fold repetitive build/test chatter and duplicate lines (default false)
     compact: Option<bool>,
+    /// Literal output, overrides compact
+    verbatim: Option<bool>,
     /// Cancel unstarted jobs on first failure (default false)
     fail_fast: Option<bool>,
 }
@@ -248,7 +253,11 @@ impl FastshMcp {
         .await
         {
             Ok(out) => {
-                let measured = output::format_capped_run_measured(&out, cap, compact);
+                let measured = if args.verbatim == Some(true) {
+                    verbatim::run(&out, cap)
+                } else {
+                    output::format_capped_run_measured(&out, cap, compact)
+                };
                 let ev = metrics::build_run_event(
                     &self.client(),
                     "run",
@@ -315,7 +324,11 @@ impl FastshMcp {
             fail_fast,
         )
         .await;
-        let measured = output::format_budgeted_batch_measured(&batch_out, &jobs, budget, compact);
+        let measured = if args.verbatim == Some(true) {
+            verbatim::batch(&batch_out, &jobs, budget)
+        } else {
+            output::format_budgeted_batch_measured(&batch_out, &jobs, budget, compact)
+        };
         let ev = metrics::build_batch_event(&self.client(), "batch", &jobs, &batch_out, &measured);
         metrics::record_event(&ev);
         let all_failed = !batch_out.results.is_empty()
