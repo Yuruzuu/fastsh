@@ -6,6 +6,7 @@ mod encoding;
 mod install;
 mod metrics;
 mod output;
+mod verbatim;
 #[cfg(target_os = "macos")]
 #[path = "runner_macos.rs"]
 mod runner;
@@ -159,6 +160,8 @@ struct RunArgs {
     timeout_ms: Option<u64>,
     /// Fold repetitive build/test output
     compact: Option<bool>,
+    /// Literal output, overrides compact
+    verbatim: Option<bool>,
     /// Output cap in bytes (default 16384, 0 = none)
     max_output_bytes: Option<usize>,
 }
@@ -195,6 +198,8 @@ struct RunBatchArgs {
     max_output_bytes: Option<usize>,
     /// Fold repetitive build/test output
     compact: Option<bool>,
+    /// Literal output, overrides compact
+    verbatim: Option<bool>,
     #[schemars(skip)]
     fail_fast: Option<bool>,
 }
@@ -312,7 +317,11 @@ impl FastshMcp {
         .await
         {
             Ok(out) => {
-                let measured = output::format_capped_run_measured(&out, cap, compact);
+                let measured = if args.verbatim == Some(true) {
+                    verbatim::run(&out, cap)
+                } else {
+                    output::format_capped_run_measured(&out, cap, compact)
+                };
                 if metrics::metrics_enabled() {
                     let ev = metrics::build_run_event(
                         &self.client(),
@@ -381,7 +390,11 @@ impl FastshMcp {
             fail_fast,
         )
         .await;
-        let measured = output::format_budgeted_batch_measured(&batch_out, &jobs, budget, compact);
+        let measured = if args.verbatim == Some(true) {
+            verbatim::batch(&batch_out, &jobs, budget)
+        } else {
+            output::format_budgeted_batch_measured(&batch_out, &jobs, budget, compact)
+        };
         if metrics::metrics_enabled() {
             let ev = metrics::build_batch_event(&self.client(), "batch", &jobs, &batch_out, &measured);
             metrics::record_event_async(ev);
@@ -813,6 +826,9 @@ mod tests {
         let server = FastshMcp::new(None);
         let tools = server.tool_router.list_all();
         assert_eq!(tools.len(), 3);
+        for tool in tools.iter().filter(|t| t.name == "run" || t.name == "run_batch") {
+            assert!(tool.input_schema["properties"]["verbatim"].is_object());
+        }
         let schemas = serde_json::to_string(&tools.iter().map(|t| &t.input_schema).collect::<Vec<_>>()).unwrap();
         assert!(!schemas.contains("\"null\""), "{schemas}");
         assert!(!schemas.contains("$schema") && !schemas.contains("\"format\""), "{schemas}");
