@@ -1469,9 +1469,13 @@ pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             continue;
         }
 
-        let mut totals: HashMap<PathBuf, u64> = HashMap::new();
-        totals.insert(root.clone(), 0);
-        for entry in WalkBuilder::new(&root).standard_filters(false).threads(4).build().flatten() {
+        let summary_only = summarize || max_depth == Some(0);
+        let mut total = 0u64;
+        let mut rows = Vec::new();
+        // The serial walk is depth first. Track only directories that will be
+        // printed, recording the running byte count on entry and exit.
+        let mut open = Vec::new();
+        for entry in WalkBuilder::new(&root).standard_filters(false).build().flatten() {
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                 return (124, String::new(), String::new());
             }
@@ -1483,45 +1487,40 @@ pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             {
                 continue;
             }
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                totals.entry(normalize_drive_upper_path(entry.path())).or_insert(0);
-            } else if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                let mut cur = entry.path().parent();
-                while let Some(dir) = cur {
-                    let dir_norm = normalize_drive_upper_path(dir);
-                    *totals.entry(dir_norm.clone()).or_insert(0) += sz;
-                    if dir_norm == root {
-                        break;
-                    }
-                    cur = dir.parent();
+            if !summary_only {
+                while open.len() > entry.depth() {
+                    let (dir, start) = open.pop().unwrap();
+                    rows.push((dir, total - start));
                 }
+                if entry.file_type().is_some_and(|t| t.is_dir())
+                    && max_depth.is_none_or(|limit| entry.depth() <= limit)
+                {
+                    open.push((entry.path().to_owned(), total));
+                }
+            }
+            if entry.file_type().is_some_and(|t| t.is_file()) {
+                total += entry.metadata().map(|m| m.len()).unwrap_or(0);
             }
         }
-        if summarize {
-            let tot = totals.get(&root).copied().unwrap_or(0);
-            let disp = if human {
-                crate::web::format_bytes(tot as usize)
-            } else {
-                format!("{}", tot.div_ceil(1024))
-            };
-            out.push_str(&format!("{disp}\t{p_disp}\n"));
+        if summary_only {
+            rows.push((root, total));
         } else {
-            let mut rows: Vec<(PathBuf, u64)> = totals.into_iter().collect();
+            rows.extend(open.into_iter().map(|(dir, start)| (dir, total - start)));
             rows.sort_by(|a, b| a.0.cmp(&b.0));
-            for (dir, sz) in rows {
-                let depth = dir.strip_prefix(&root).map(|r| r.components().count()).unwrap_or(0);
-                if max_depth.map(|m| depth <= m).unwrap_or(true) {
-                    let disp = if human {
-                        crate::web::format_bytes(sz as usize)
-                    } else {
-                        format!("{}", sz.div_ceil(1024))
-                    };
-                    let rel = normalize_drive_upper_str(&format_path_display(cwd, &dir));
-                    let label = if rel.is_empty() { "." } else { &rel };
-                    out.push_str(&format!("{disp}\t{label}\n"));
-                }
-            }
+        }
+        for (dir, sz) in rows {
+            let disp = if human {
+                crate::web::format_bytes(sz as usize)
+            } else {
+                format!("{}", sz.div_ceil(1024))
+            };
+            let label = if summarize {
+                p_disp.clone()
+            } else {
+                normalize_drive_upper_str(&format_path_display(cwd, &dir))
+            };
+            let label = if label.is_empty() { "." } else { &label };
+            out.push_str(&format!("{disp}\t{label}\n"));
         }
     }
     (code, out, err)
@@ -6149,6 +6148,30 @@ mod tests {
             let r = crate::shell::run_command(bad_cmd, None, None).await.unwrap();
             assert_eq!(r.exit_code, 2, "expected exit 2 for `{bad_cmd}`, got out=`{}` err=`{}`", r.stdout, r.stderr);
         }
+    }
+
+    #[tokio::test]
+    async fn du_totals_include_deep_files_and_preserve_depth_and_summary_labels() {
+        let base = std::env::temp_dir().join(format!("fastsh_du_tree_{}", std::process::id()));
+        fs::create_dir_all(base.join("a/deep")).unwrap();
+        fs::create_dir_all(base.join("b")).unwrap();
+        fs::write(base.join("a/deep/file"), [0; 1024]).unwrap();
+        fs::write(base.join("a/file"), [0; 1]).unwrap();
+        fs::write(base.join("file"), [0; 1024]).unwrap();
+        let cwd = base.to_string_lossy();
+        for (cmd, expected) in [
+            ("du .", "3\t.\n2\ta\n1\ta/deep\n0\tb\n"),
+            ("du -d 1 .", "3\t.\n2\ta\n0\tb\n"),
+            ("du -d 0 ./a", "2\ta\n"),
+            ("du -s ./a b", "2\t./a\n0\tb\n"),
+            ("du -sh .", "2.0KB\t.\n"),
+        ] {
+            let r = crate::shell::run_command_with_root(cmd, Some(&cwd), None, Some(&base))
+                .await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert_eq!(r.stdout, expected, "{cmd}");
+        }
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[tokio::test]
