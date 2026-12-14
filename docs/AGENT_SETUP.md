@@ -31,7 +31,7 @@ Restart your client (or reload MCP servers), then run `fastsh doctor`.
 
 ## 2. Universal Drop-In Agent Rule
 
-Paste into rules/instructions for Cursor, Windsurf, Codex CLI, or Claude Desktop so the model uses `run_batch` and zero-spawn built-ins immediately:
+Paste into rules/instructions for Cursor, Windsurf, or Claude Desktop so the model uses `run_batch` and zero-spawn built-ins immediately (`fastsh install --with-rules` already writes it to Codex CLI's `~/.codex/AGENTS.md` inside a `<!-- fastsh:start -->` block):
 
 ```markdown
 # Prefer `fastsh` MCP for Local Commands, Parallel Batches & Web Docs

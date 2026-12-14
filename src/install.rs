@@ -889,6 +889,8 @@ fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<RuleTa
     let opencode_detected = opencode_dir.join("opencode.jsonc").is_file()
         || opencode_dir.join("opencode.json").is_file()
         || opencode_dir.is_dir();
+    let codex_dir = homes.user_profile.join(".codex");
+    let codex_detected = codex_dir.join("config.toml").is_file() || codex_dir.is_dir();
 
     vec![
         RuleTarget::OwnedFile {
@@ -930,6 +932,11 @@ fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<RuleTa
             path: opencode_dir.join("AGENTS.md"),
             content: AGENT_RULE_CONTENT,
             detected: opencode_detected,
+        },
+        RuleTarget::MarkedBlock {
+            path: codex_dir.join("AGENTS.md"),
+            content: AGENT_RULE_CONTENT,
+            detected: codex_detected,
         },
     ]
 }
@@ -1153,6 +1160,7 @@ pub fn run_install_with_hook_mode(
                 ensure_schema_version,
                 &target_exe,
                 &args,
+                t.id == "claude-code",
             ),
             ConfigKind::TomlServers => upsert_codex_toml_config(&t.config_path, &target_exe, &args),
             ConfigKind::DshCordisYaml => upsert_dsh_cordis_yaml(&t.config_path, &target_exe, &args),
@@ -1938,6 +1946,7 @@ fn upsert_json_servers(
     ensure_schema_version: Option<u64>,
     command: &Path,
     args: &[String],
+    always_load: bool,
 ) -> Result<bool, String> {
     let mut root_val = read_json_object_or_empty(file_path)?;
     let root_obj = root_val
@@ -1991,6 +2000,14 @@ fn upsert_json_servers(
                 entry.remove("disabled");
             }
         }
+    }
+    // Claude Code defers MCP tools behind ToolSearch, so the agent reaches for its
+    // always-loaded Bash instead. `alwaysLoad` loads fastsh's three tools up front;
+    // an explicit user `false` is kept.
+    if always_load {
+        entry
+            .entry("alwaysLoad".to_string())
+            .or_insert(Value::Bool(true));
     }
     servers_obj.insert("fastsh".to_string(), Value::Object(entry));
     write_json_pretty(file_path, &root_val)
@@ -3275,6 +3292,16 @@ mod tests {
         let claude_json: Value = serde_json::from_str(&fs::read_to_string(&claude_cfg).unwrap()).unwrap();
         assert_eq!(claude_json["numStartups"], 5);
         assert!(claude_json["mcpServers"]["fastsh"].is_object());
+        assert_eq!(claude_json["mcpServers"]["fastsh"]["alwaysLoad"], true);
+        assert!(agy_json["mcpServers"]["fastsh"].get("alwaysLoad").is_none());
+
+        // An explicit user `alwaysLoad: false` survives a reinstall.
+        let mut opted_out = claude_json.clone();
+        opted_out["mcpServers"]["fastsh"]["alwaysLoad"] = Value::Bool(false);
+        fs::write(&claude_cfg, serde_json::to_string(&opted_out).unwrap()).unwrap();
+        run_install_with_paths(&homes, &src_exe, false, Some(&root_str)).unwrap();
+        let reinstalled: Value = serde_json::from_str(&fs::read_to_string(&claude_cfg).unwrap()).unwrap();
+        assert_eq!(reinstalled["mcpServers"]["fastsh"]["alwaysLoad"], false);
 
         // Check Codex preserved comment + other server
         let codex_txt = fs::read_to_string(&codex_cfg).unwrap();
@@ -3739,6 +3766,48 @@ mod tests {
         assert!(!is_hook_disabled_str(" 0 "));
         assert!(is_hook_disabled_str("1"));
         assert!(is_hook_disabled_str("true"));
+    }
+
+    #[test]
+    fn codex_rules_use_marked_block_in_agents_md_and_preserve_user_text() {
+        let exe = std::env::current_exe().unwrap();
+
+        // Existing user AGENTS.md: block appended once, user text kept on uninstall.
+        let (base, homes) = temp_homes("codex_rules_existing");
+        let codex_dir = homes.user_profile.join(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::write(codex_dir.join("config.toml"), "model = \"gpt-5\"\n").unwrap();
+        let rules = codex_dir.join("AGENTS.md");
+        let user_text = "# My Codex Rules\nKeep it short.\n";
+        fs::write(&rules, user_text).unwrap();
+
+        let out = run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
+        assert!(out.contains(&rules.display().to_string()), "out: {out}");
+        let after = fs::read_to_string(&rules).unwrap();
+        assert!(after.starts_with(user_text), "after: {after}");
+        assert!(after.contains(RULE_BLOCK_START) && after.contains(RULE_BLOCK_END));
+        assert!(after.contains("Batch first"));
+
+        run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
+        let again = fs::read_to_string(&rules).unwrap();
+        assert_eq!(again.matches(RULE_BLOCK_START).count(), 1, "again: {again}");
+
+        run_uninstall_with_paths(&homes, false).unwrap();
+        let removed = fs::read_to_string(&rules).unwrap();
+        assert!(!removed.contains(RULE_BLOCK_START), "removed: {removed}");
+        assert!(removed.contains("# My Codex Rules") && removed.contains("Keep it short."));
+        let _ = fs::remove_dir_all(&base);
+
+        // No AGENTS.md yet: created on install, deleted on uninstall.
+        let (base, homes) = temp_homes("codex_rules_fresh");
+        let codex_dir = homes.user_profile.join(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let rules = codex_dir.join("AGENTS.md");
+        run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
+        assert!(fs::read_to_string(&rules).unwrap().contains(RULE_BLOCK_START));
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(!rules.exists());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
