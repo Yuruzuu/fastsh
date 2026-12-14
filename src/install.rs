@@ -651,54 +651,39 @@ fn render_rule_content(
             "---\ntrigger: always_on\ndescription: \"Task-based Windows command, search, and web doc routing via fastsh MCP.\"\n---\n\n",
         );
     }
-    let (tools_list, batch_name, session_name, native_list) = match naming {
+    let (tools_list, batch_name, native_list) = match naming {
         RuleNaming::AntigravityCallMcp => (
             "`call_mcp_tool` with `ServerName: \"fastsh\"` and `ToolName: \"run\" | \"run_batch\" | \"session\"`",
             "`call_mcp_tool(ServerName=\"fastsh\", ToolName=\"run_batch\")`",
-            "`call_mcp_tool(ServerName=\"fastsh\", ToolName=\"session\", Arguments={action:\"start\", wait_for:\"READY\"|\"port:3000\"})`",
             "PowerShell (`run_command`)",
         ),
         RuleNaming::DoubleUnderscore => (
             "`mcp__fastsh__run`, `mcp__fastsh__run_batch`, `mcp__fastsh__session`",
             "`mcp__fastsh__run_batch`",
-            "`mcp__fastsh__session(action=\"start\", wait_for=\"READY\"|\"port:3000\")`",
             "built-in `bash`/`powershell`/`pwsh`",
         ),
         RuleNaming::Omp => (
             "`mcp__fastsh_run`, `mcp__fastsh_run_batch`, `mcp__fastsh_session`",
             "`mcp__fastsh_run_batch`",
-            "`mcp__fastsh_session(action=\"start\", wait_for=\"READY\"|\"port:3000\")`",
             "the built-in `bash` tool",
         ),
         RuleNaming::Plain => (
             "`run`, `run_batch`, `session`",
             "`fastsh/run_batch`",
-            "`session(action=\"start\", wait_for=\"READY\"|\"port:3000\")`",
             "PowerShell or Bash",
         ),
     };
     out.push_str("# fastsh Usage (Windows)\n");
     out.push_str(&format!(
-        "- Use `fastsh` MCP ({tools_list}) instead of {native_list} for local code/file searches, log/JSON inspection, multi-step checks, git/build/test runs, and web fetches.\n"
+        "- Use `fastsh` MCP ({tools_list}) instead of {native_list} for searches, reads, listings, counts, git, builds, tests and web docs (`fetch <url>`).\n"
     ));
     out.push_str(&format!(
-        "- Batch independent lookups in 1 call with {batch_name} (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{{id, cmd, after: [\"prev\"]}}]` (`$OUT_prev` / `$FILE_prev`).\n"
+        "- Batch first: put independent commands in one {batch_name} call. Chain dependent steps with `jobs` and `after`.\n"
     ));
     out.push_str(
-        "- Built-ins (0ms spawn, 64 MB cached): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice a:1-80 b:20-90`, `diff`.\n",
+        "- Use `compact: true` for builds/tests and `max_output_bytes` for large reads.\n\
+         - Subset POSIX parser: no if/for/while/case, functions or cmdlets like `Get-ChildItem`. Use `xargs` or batch. `ls` omits `total` header lines. On `shell parse error` or `unsupported flag`, use the native shell or `FASTSH_NO_BUILTIN=<tool>`.\n",
     );
-    out.push_str(
-        "- Web docs: `fetch <url>` then drill from 1h cache via `--query`, `--find`, `--section`, or `--lines A-B`.\n",
-    );
-    out.push_str(
-        "- Keep payloads under context budgets: pass `compact: true` for builds/tests/logs/diffs, set explicit `max_output_bytes` (e.g. `4000`–`8000`) on large reads, and narrow reads with `outline --match`, `slice file:a-b`, or `rg --counts`.\n",
-    );
-    out.push_str(&format!(
-        "- Background servers/REPLs: {session_name}, then `read`, `write`, `kill`.\n"
-    ));
-    out.push_str(&format!(
-        "- Subset POSIX parser (no `if`/`for`/`while`/`case` loops, shell functions, or PowerShell cmdlets like `Get-ChildItem`; built-in `ls` omits `total` header lines): use {batch_name} (`cmds`) instead of loops. If `fastsh` reports `shell parse error` or `unsupported flag`, fall back immediately to the native shell or bypass a shadowed built-in with `FASTSH_NO_BUILTIN=<tool>`.\n"
-    ));
     if naming == RuleNaming::AntigravityCallMcp {
         out.push_str(
             "- Antigravity subagents and `/swarm` workers: enable MCP via `define_subagent(..., EnableMCPTools: true)` or `TypeName: \"self\"`, and invoke `call_mcp_tool` (`ServerName: \"fastsh\"`). If a subagent or worker has no MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`, or invoke via `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\"`) instead of writing raw PowerShell.\n",
@@ -706,7 +691,7 @@ fn render_rule_content(
     }
     if include_allow_shell {
         out.push_str(
-            "- Include `# allow-shell` when shell loops/PowerShell cmdlets, interactive TTYs, host-only shell environment variables, long-running (>30s) tasks, or immediate native-shell fallback after `shell parse error` are required while enforcement hooks are active.\n",
+            "- Add `# allow-shell` for native syntax, TTYs, host-only variables, tasks over 30s or parser fallback.\n",
         );
     }
     out
@@ -6545,6 +6530,8 @@ model:
         assert!(agents_txt.starts_with("# Existing Codex Rules\nKeep diffs focused."));
         assert!(has_marked_block(&agents_md, RULE_BLOCK_START));
         assert!(agents_txt.contains("Use `fastsh` MCP (`run`, `run_batch`, `session`)"));
+        assert!(agents_txt.contains("Batch first"));
+        assert!(agents_txt.len() < 800, "Codex rules grew to {} bytes", agents_txt.len());
         assert!(!agents_txt.contains("# allow-shell"));
 
         // Re-running --with-rules is idempotent (only one marked block)
