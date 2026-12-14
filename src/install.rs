@@ -379,14 +379,11 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
 }
 
 const AGENT_RULE_CONTENT: &str = r#"# fastsh Usage
-- Use `fastsh` MCP (`run`, `run_batch`, `session`) for local searches, file reads, listings, counts, git queries, builds, tests, and web fetches instead of the built-in shell tool (Bash, zsh, or PowerShell).
-- Batch first: every separate tool call costs a full model turn. Put all the independent lookups you need next (searches, file reads, `git log`/`git status`, counts) into ONE `run_batch` call (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{id, cmd, after: ["prev"]}]` (`$OUT_prev` / `$FILE_prev`).
-- Pass `compact: true` for builds and tests to fold repetitive output.
-- Built-ins (no process spawn, 64 MB cache): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`.
-- The fastsh shell has no `if`/`for`/`while` or functions: use `xargs`, separate `cmds`, or `/bin/sh -c '...'`.
-- Web docs: `fetch <url>` then drill from 1h cache via `--query`, `--find`, `--section`, or `--lines A-B`.
-- Background servers/REPLs: `session(action="start", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
-- Include `# allow-shell` only when an interactive TTY or host-only shell environment variable is strictly required.
+- Use the `fastsh` MCP tools (`run`, `run_batch`, `session`) instead of the built-in shell (Bash, zsh or PowerShell) for searches, file reads, listings, counts, git queries, builds, tests and web docs (`fetch <url>`).
+- Batch first: each tool call costs a full model turn. Put every independent lookup you need next into ONE `run_batch` call; chain dependent steps with `jobs` and `after`.
+- The fastsh shell has no `if`/`for`/`while` or functions: use `xargs`, separate commands, or `/bin/sh -c '...'`.
+- Pass `compact: true` for builds and tests.
+- Add `# allow-shell` to a shell command only when it needs an interactive TTY or the host shell's environment.
 "#;
 
 const AGY_ALWAYS_ON_RULE_CONTENT: &str = r#"---
@@ -395,14 +392,11 @@ description: "Route local searches, reads, git, builds, and web fetches through 
 ---
 
 # fastsh Usage
-- Use `fastsh` MCP (`run`, `run_batch`, `session`) for local searches, file reads, listings, counts, git queries, builds, tests, and web fetches instead of the built-in shell tool (Bash, zsh, or PowerShell).
-- Batch first: every separate tool call costs a full model turn. Put all the independent lookups you need next (searches, file reads, `git log`/`git status`, counts) into ONE `run_batch` call (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{id, cmd, after: ["prev"]}]` (`$OUT_prev` / `$FILE_prev`).
-- Pass `compact: true` for builds and tests to fold repetitive output.
-- Built-ins (no process spawn, 64 MB cache): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`.
-- The fastsh shell has no `if`/`for`/`while` or functions: use `xargs`, separate `cmds`, or `/bin/sh -c '...'`.
-- Web docs: `fetch <url>` then drill from 1h cache via `--query`, `--find`, `--section`, or `--lines A-B`.
-- Background servers/REPLs: `session(action="start", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
-- Include `# allow-shell` only when an interactive TTY or host-only shell environment variable is strictly required.
+- Use the `fastsh` MCP tools (`run`, `run_batch`, `session`) instead of the built-in shell (Bash, zsh or PowerShell) for searches, file reads, listings, counts, git queries, builds, tests and web docs (`fetch <url>`).
+- Batch first: each tool call costs a full model turn. Put every independent lookup you need next into ONE `run_batch` call; chain dependent steps with `jobs` and `after`.
+- The fastsh shell has no `if`/`for`/`while` or functions: use `xargs`, separate commands, or `/bin/sh -c '...'`.
+- Pass `compact: true` for builds and tests.
+- Add `# allow-shell` to a shell command only when it needs an interactive TTY or the host shell's environment.
 "#;
 
 const RULE_BLOCK_START: &str = "<!-- fastsh:start -->";
@@ -413,14 +407,11 @@ const DSH_HOOK_START: &str = "# fastsh-hook:start";
 const DSH_HOOK_END: &str = "# fastsh-hook:end";
 
 const DSH_RULE_CONTENT: &str = r#"# fastsh Usage
-- Use `fastsh` MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, `mcp__fastsh__session`) for local searches, file reads, listings, counts, git queries, builds, tests, and web fetches instead of built-in `bash`, `zsh`, or `pwsh`.
-- Batch first: every separate tool call costs a full model turn. Put all the independent lookups you need next (searches, file reads, `git log`/`git status`, counts) into ONE `mcp__fastsh__run_batch` call (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{id, cmd, after: ["prev"]}]` (`$OUT_prev` / `$FILE_prev`).
-- Pass `compact: true` for builds and tests to fold repetitive output.
-- Built-ins (no process spawn, 64 MB cache): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`.
-- The fastsh shell has no `if`/`for`/`while` or functions: use `xargs`, separate `cmds`, or `/bin/sh -c '...'`.
-- Web docs: `fetch <url>` then drill from 1h cache via `--query`, `--find`, `--section`, or `--lines A-B`.
-- Background servers/REPLs: `mcp__fastsh__session(action="start", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
-- Include `# allow-shell` only when an interactive TTY or host-only shell environment variable is strictly required.
+- Use the `fastsh` MCP tools (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, `mcp__fastsh__session`) instead of built-in `bash`, `zsh` or `pwsh` for searches, file reads, listings, counts, git queries, builds, tests and web docs (`fetch <url>`).
+- Batch first: each tool call costs a full model turn. Put every independent lookup you need next into ONE `mcp__fastsh__run_batch` call; chain dependent steps with `jobs` and `after`.
+- The fastsh shell has no `if`/`for`/`while` or functions: use `xargs`, separate commands, or `/bin/sh -c '...'`.
+- Pass `compact: true` for builds and tests.
+- Add `# allow-shell` to a shell command only when it needs an interactive TTY or the host shell's environment.
 "#;
 
 const DSH_GUARD_JS: &str = r#"// Managed by fastsh (`fastsh install --with-rules`). Remove with `fastsh uninstall`.

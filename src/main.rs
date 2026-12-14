@@ -146,74 +146,117 @@ enum StdinBatchItem {
     },
 }
 
+// Tool schemas are sent with every model call, so field docs stay short and rarely used
+// knobs are `#[schemars(skip)]`: still accepted, just not advertised.
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct RunArgs {
-    /// POSIX/bash command string (supports &&, ||, |, redirects, globs, /dev/null, /f/... or F:\... paths)
+    /// Shell command
     cmd: String,
-    /// Optional working directory (accepts /f/..., F:/..., or F:\...)
+    /// Working directory
     cwd: Option<String>,
-    /// Optional timeout in milliseconds
+    /// Timeout (ms)
     timeout_ms: Option<u64>,
-    /// Fold repetitive build/test chatter and duplicate lines (default false)
+    /// Fold repetitive build/test output
     compact: Option<bool>,
-    /// Max response bytes before head+tail spill to %TEMP% (default 16384; 0 disables)
+    /// Output cap in bytes (default 16384, 0 = none)
     max_output_bytes: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct BatchJobArg {
-    /// Optional job ID for DAG dependencies (`$OUT_<id>` / `$FILE_<id>`)
+    /// Job id, for `after` and `$OUT_<id>`
     id: Option<String>,
-    /// POSIX/bash command string to execute
+    /// Shell command
     cmd: String,
-    /// Optional working directory for this job (defaults to top-level `cwd`)
+    #[schemars(skip)]
     cwd: Option<String>,
-    /// Optional timeout in milliseconds for this job (defaults to top-level `timeout_ms`)
+    #[schemars(skip)]
     timeout_ms: Option<u64>,
-    /// Wait for these job IDs to succeed (`exit 0`) before starting
+    /// Job ids that must succeed first
     after: Option<Vec<String>>,
-    /// Wait for these job IDs to finish (any exit status) before starting
+    #[schemars(skip)]
     after_any: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct RunBatchArgs {
-    /// Shorthand command strings sharing top-level `cwd` (use this or `jobs`)
+    /// Independent commands
     cmds: Option<Vec<String>>,
-    /// Detailed job objects supporting per-job `cwd` and DAG `id`/`after` dependencies
+    /// Commands with ids and `after` dependencies
     jobs: Option<Vec<BatchJobArg>>,
-    /// Default working directory for all jobs in this batch
+    /// Working directory for all commands
     cwd: Option<String>,
-    /// Default per-job timeout in milliseconds
+    /// Per-command timeout (ms)
     timeout_ms: Option<u64>,
-    /// Maximum concurrent jobs (defaults to CPU count, up to 32)
+    #[schemars(skip)]
     max_concurrency: Option<usize>,
-    /// Total batch response byte cap (default 8800; 0 disables)
+    /// Total output cap in bytes (default 8800, 0 = none)
     max_output_bytes: Option<usize>,
-    /// Fold repetitive build/test chatter and duplicate lines (default false)
+    /// Fold repetitive build/test output
     compact: Option<bool>,
-    /// Cancel unstarted jobs on first failure (default false)
+    #[schemars(skip)]
     fail_fast: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SessionArgs {
-    /// Session action: "start", "read", "write", or "kill"
+    /// start, read, write or kill
     action: String,
-    /// Session ID returned by "start" (required for read, write, kill)
+    /// Session id from start
     id: Option<String>,
-    /// Command to launch (required for "start")
+    /// Command to start
     cmd: Option<String>,
-    /// Optional working directory for "start"
+    /// Working directory
     cwd: Option<String>,
-    /// Text to send to stdin (required for "write")
+    /// Text to send (write)
     input: Option<String>,
-    /// Optional wait time in milliseconds for "read" / "write" when buffer is empty (max 10000)
+    /// How long read/write wait for output (ms, max 10000)
     wait_ms: Option<u64>,
-    /// Wait until output matches this regex OR `port:<N>` accepts TCP before returning (usable on start, read, write)
+    /// Regex or `port:N` to wait for
     wait_for: Option<String>,
-    /// Max milliseconds to wait for `wait_for` (default 10000, max 30000)
+    /// Max wait for `wait_for` (ms, default 10000, max 30000)
     timeout_ms: Option<u64>,
+}
+
+/// Strips JSON-schema noise that costs tokens on every model call without telling the model
+/// anything: the `$schema` URL, `null` in optional fields' types, and integer `format` /
+/// `minimum: 0` annotations.
+fn slim_schema(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.remove("$schema");
+            let non_null_types = match map.get("type") {
+                Some(serde_json::Value::Array(types)) => Some(
+                    types
+                        .iter()
+                        .filter(|t| t.as_str() != Some("null"))
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            };
+            if let Some(mut types) = non_null_types {
+                let slimmed = if types.len() == 1 {
+                    types.remove(0)
+                } else {
+                    serde_json::Value::Array(types)
+                };
+                map.insert("type".to_string(), slimmed);
+            }
+            if map.get("type").and_then(|t| t.as_str()) == Some("integer") {
+                map.remove("format");
+                if map.get("minimum").and_then(|m| m.as_u64()) == Some(0) {
+                    map.remove("minimum");
+                }
+            }
+            for child in map.values_mut() {
+                slim_schema(child);
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(slim_schema),
+        _ => {}
+    }
 }
 
 #[derive(Clone)]
@@ -228,8 +271,16 @@ struct FastshMcp {
 
 impl FastshMcp {
     fn new(root: Option<PathBuf>) -> Self {
+        let mut tool_router = Self::tool_router();
+        for route in tool_router.map.values_mut() {
+            let mut schema = serde_json::Value::Object((*route.attr.input_schema).clone());
+            slim_schema(&mut schema);
+            if let serde_json::Value::Object(slimmed) = schema {
+                route.attr.input_schema = Arc::new(slimmed);
+            }
+        }
         Self {
-            tool_router: Self::tool_router(),
+            tool_router,
             sessions: Arc::new(SessionManager::new()),
             root,
             run_max_output_bytes: output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES),
@@ -248,7 +299,7 @@ impl FastshMcp {
 
 #[tool_router]
 impl FastshMcp {
-    #[tool(description = "Run a single POSIX/bash command in-process (rg, grep, fd, find, ls, cat, head, tail, wc, sort, uniq, sed, diff, cut, tr, awk, jq, xargs, tee, nl, stat, du, outline, slice, fetch, websearch, mkdir, rm, cp, mv, fold, compact) or run an external program with timeout and pipe cleanup.")]
+    #[tool(description = "Run one shell command. POSIX sh syntax (pipes, &&, ||, redirects, globs) but no if/for/while or functions: use xargs, several commands, or /bin/sh -c '...'. rg, grep, fd, find, ls, cat, head, tail, wc, sort, uniq, sed, awk, jq, cut, tr, diff, xargs, stat and du run in-process; `outline FILE` lists a file's definitions, `slice FILE:A-B` prints lines A-B. `fetch URL` reads a web page (cached 1 h); repeat it with --find TEXT, --section NAME or --lines A-B to read parts. Other programs run normally.")]
     async fn run(&self, Parameters(args): Parameters<RunArgs>) -> Result<CallToolResult, McpError> {
         let cap = args.max_output_bytes.unwrap_or(self.run_max_output_bytes);
         let compact = args.compact.unwrap_or(false);
@@ -285,7 +336,7 @@ impl FastshMcp {
         }
     }
 
-    #[tool(description = "Run N commands in parallel (or DAG `after` order) using shorthand `cmds` + top-level `cwd` or `jobs` objects, enforcing a compact total response budget.")]
+    #[tool(description = "Run several commands in one call (same shell as `run`); independent ones run in parallel. Use this instead of separate calls whenever you need more than one lookup. Example: {\"cwd\": \"/repo\", \"cmds\": [\"git status -s\", \"rg -c TODO src\"]}. For dependent steps use jobs: [{\"id\": \"a\", \"cmd\": \"rg -l TODO src\"}, {\"cmd\": \"echo \\\"$OUT_a\\\" | wc -l\", \"after\": [\"a\"]}] ($OUT_a is job a's output, $FILE_a a file holding it). Output over the cap is trimmed and saved in full to a file whose path is shown.")]
     async fn run_batch(
         &self,
         Parameters(args): Parameters<RunBatchArgs>,
@@ -347,7 +398,7 @@ impl FastshMcp {
         }
     }
 
-    #[tool(description = "Manage long-running background processes or REPL sessions (start, read, write, kill) with optional `wait_for` regex or `port:<N>` readiness check.")]
+    #[tool(description = "Run a background process such as a dev server, watcher or REPL. action=start with cmd (plus wait_for, a regex or port:N, to return once it is ready) gives an id; then read, write (with input) or kill with that id.")]
     async fn session(
         &self,
         Parameters(args): Parameters<SessionArgs>,
@@ -465,7 +516,7 @@ impl FastshMcp {
 impl ServerHandler for FastshMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Fast native shell MCP. Prefer `run_batch` with top-level `cwd` + `cmds: [...]` (or `jobs` with `id`/`after` DAG). In-process built-ins: `rg --counts`, `fd | xargs wc -l`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`, `fetch --find/--section/--lines`, and `session(wait_for=...)`.",
+            "Fast local shell. Put independent commands in one `run_batch` call.",
         )
     }
 
@@ -756,6 +807,33 @@ async fn async_main(cmd: Commands) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_schemas_stay_slim_and_hidden_knobs_still_parse() {
+        let server = FastshMcp::new(None);
+        let tools = server.tool_router.list_all();
+        assert_eq!(tools.len(), 3);
+        let schemas = serde_json::to_string(&tools.iter().map(|t| &t.input_schema).collect::<Vec<_>>()).unwrap();
+        assert!(!schemas.contains("\"null\""), "{schemas}");
+        assert!(!schemas.contains("$schema") && !schemas.contains("\"format\""), "{schemas}");
+        for hidden in ["fail_fast", "max_concurrency", "after_any"] {
+            assert!(!schemas.contains(hidden), "{hidden} advertised: {schemas}");
+        }
+        // Every model call carries this list; keep it from creeping back up.
+        let listed: usize = tools.iter().map(|t| serde_json::to_string(t).unwrap().len()).sum();
+        assert!(listed < 3_500, "tool list grew to {listed} bytes");
+
+        // Unadvertised knobs are still honoured when a caller sends them.
+        let args: RunBatchArgs = serde_json::from_value(serde_json::json!({
+            "cmds": ["true"], "fail_fast": true, "max_concurrency": 2,
+            "jobs": [{"cmd": "true", "cwd": "/tmp", "timeout_ms": 5, "after_any": ["a"]}]
+        }))
+        .unwrap();
+        assert_eq!((args.fail_fast, args.max_concurrency), (Some(true), Some(2)));
+        let job = &args.jobs.unwrap()[0];
+        assert_eq!((job.cwd.as_deref(), job.timeout_ms), (Some("/tmp"), Some(5)));
+        assert_eq!(job.after_any.as_deref(), Some(&["a".to_string()][..]));
+    }
 
     #[test]
     fn mcp_output_cap_passes_small_and_saves_large() {

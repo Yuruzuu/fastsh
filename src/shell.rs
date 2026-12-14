@@ -146,6 +146,19 @@ impl RunOutput {
         format!("[{}]", parts.join(" · "))
     }
 
+    /// Footer for MCP replies. A model gains nothing from `[3ms · built-in]` on every
+    /// command, so it only appears when it carries news: a failure, a timeout, a slow
+    /// command (>= 1 s), closed background helpers, or a hint.
+    pub fn model_footer(&self) -> Option<String> {
+        let has_hint = self.hint.as_deref().is_some_and(|h| !h.is_empty());
+        let newsworthy = self.timed_out
+            || self.exit_code != 0
+            || self.elapsed_ms >= 1000
+            || self.reaped_helpers > 0
+            || has_hint;
+        newsworthy.then(|| self.timing_footer())
+    }
+
     pub fn format_output(&self) -> String {
         let mut out = String::new();
         if !self.stdout.is_empty() {

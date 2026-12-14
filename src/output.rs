@@ -10,8 +10,10 @@ use crate::web;
 
 pub const DEFAULT_RUN_MAX_OUTPUT_BYTES: usize = 16_384;
 pub const DEFAULT_BATCH_MAX_OUTPUT_BYTES: usize = 8_800;
-const MAX_CMD_HEADER_CHARS: usize = 72;
-const COMPACT_CMD_HEADER_CHARS: usize = 28;
+// The model wrote the command, so a header only needs enough of it to tell jobs apart.
+const MAX_CMD_HEADER_CHARS: usize = 40;
+const COMPACT_CMD_HEADER_CHARS: usize = 24;
+const NO_OUTPUT: &str = "(no output)\n";
 
 static OVERFLOW_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -425,7 +427,10 @@ pub fn format_capped_run(out: &RunOutput, max_bytes: usize, compact: bool) -> St
 
 pub fn format_capped_run_measured(out: &RunOutput, max_bytes: usize, compact: bool) -> FormattedOutput {
     let mut body = prepare_run_body(out, compact);
-    let footer = out.timing_footer();
+    let footer = out.model_footer().unwrap_or_default();
+    if footer.is_empty() && body.trim().is_empty() {
+        body = NO_OUTPUT.to_string();
+    }
     let sep_len = usize::from(!body.is_empty() && !body.ends_with('\n'));
     let raw_bytes = body.len() + sep_len + footer.len();
 
@@ -533,6 +538,24 @@ fn digest_for_run(out: &RunOutput, body: &str, body_budget: usize) -> String {
     }
 }
 
+/// Appends one job's body and footer. Without a footer the body's trailing newline is dropped,
+/// so jobs stay separated by exactly one blank line. Returns how many newlines were added.
+fn push_job_body(out: &mut String, body: &str, footer: &str) -> usize {
+    let start = out.len();
+    if footer.is_empty() {
+        out.push_str(body.trim_end_matches('\n'));
+    } else {
+        if !body.is_empty() {
+            out.push_str(body);
+            if !body.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        out.push_str(footer);
+    }
+    out[start..].bytes().filter(|&c| c == b'\n').count()
+}
+
 /// Formats `run_batch` output while enforcing an optional total byte budget across all jobs
 /// with proportional per-job fairness (short jobs stay 100% verbatim).
 #[cfg(test)]
@@ -556,8 +579,6 @@ pub fn format_budgeted_batch_measured(
     let mut footers = Vec::with_capacity(jobs.len());
     let mut src_refs: Vec<Option<&SourceRef>> = Vec::with_capacity(jobs.len());
 
-    let mut builtin_count = 0usize;
-    let mut external_count = 0usize;
     let mut error_count = 0usize;
     let mut skipped_count = 0usize;
 
@@ -567,8 +588,8 @@ pub fn format_budgeted_batch_measured(
             .map(|(i, job)| {
                 let short_cmd = truncate_cmd_header(&job.cmd, limit);
                 match &job.id {
-                    Some(id) => format!("=== [{} · {id}] {short_cmd} ===\n", i + 1),
-                    None => format!("=== [{}] {short_cmd} ===\n", i + 1),
+                    Some(id) => format!("=== [{} · {id}] {short_cmd}\n", i + 1),
+                    None => format!("=== [{}] {short_cmd}\n", i + 1),
                 }
             })
             .collect()
@@ -578,16 +599,16 @@ pub fn format_budgeted_batch_measured(
     for res in &batch.results {
         match res {
             Ok(run) => {
-                if run.used_external {
-                    external_count += 1;
-                } else {
-                    builtin_count += 1;
-                }
                 if run.exit_code != 0 || run.timed_out {
                     error_count += 1;
                 }
-                bodies.push(prepare_run_body(run, compact));
-                footers.push(run.timing_footer());
+                let footer = run.model_footer().unwrap_or_default();
+                let mut body = prepare_run_body(run, compact);
+                if footer.is_empty() && body.trim().is_empty() {
+                    body = NO_OUTPUT.to_string();
+                }
+                bodies.push(body);
+                footers.push(footer);
                 src_refs.push(run.source_ref.as_ref());
             }
             Err(err) => {
@@ -596,31 +617,23 @@ pub fn format_budgeted_batch_measured(
                     skipped_count += 1;
                 }
                 bodies.push(format!("{err}\n"));
-                footers.push("[0ms · error]".to_string());
+                footers.push("[error]".to_string());
                 src_refs.push(None);
             }
         }
     }
 
+    // Only say something about the batch as a whole when part of it went wrong.
     let total = batch.results.len();
-    let mut footer_parts = vec![
-        format!("{}ms", batch.total_elapsed_ms),
-        format!("{total} jobs"),
-    ];
-    if external_count == 0 {
-        footer_parts.push(format!("{builtin_count} built-in"));
-    } else if builtin_count == 0 {
-        footer_parts.push(format!("{external_count} external"));
+    let batch_footer = if error_count > 0 || skipped_count > 0 {
+        let mut parts = vec![format!("{error_count} of {total} failed")];
+        if skipped_count > 0 {
+            parts.push(format!("{skipped_count} skipped"));
+        }
+        format!("\n\n[{}]", parts.join(" · "))
     } else {
-        footer_parts.push(format!("{builtin_count} built-in, {external_count} external"));
-    }
-    if error_count > 0 {
-        footer_parts.push(format!("{error_count} failed"));
-    }
-    if skipped_count > 0 {
-        footer_parts.push(format!("{skipped_count} skipped"));
-    }
-    let batch_footer = format!("\n\n[{}]", footer_parts.join(" · "));
+        String::new()
+    };
 
     let raw_len: usize = headers.iter().map(|h| h.len()).sum::<usize>()
         + bodies.iter().map(|b| b.len()).sum::<usize>()
@@ -635,14 +648,7 @@ pub fn format_budgeted_batch_measured(
                 out.push_str("\n\n");
             }
             out.push_str(&hdrs[i]);
-            let b = &cur_bodies[i];
-            if !b.is_empty() {
-                out.push_str(b);
-                if !b.ends_with('\n') {
-                    out.push('\n');
-                }
-            }
-            out.push_str(&footers[i]);
+            push_job_body(&mut out, &cur_bodies[i], &footers[i]);
         }
         out.push_str(&batch_footer);
         if let Some(note) = extra_note {
@@ -675,17 +681,7 @@ pub fn format_budgeted_batch_measured(
         raw_full.push_str(&headers[i]);
         cur_lines += headers[i].bytes().filter(|&c| c == b'\n').count();
         job_line_offsets.push(cur_lines);
-        let b = &bodies[i];
-        if !b.is_empty() {
-            raw_full.push_str(b);
-            cur_lines += b.bytes().filter(|&c| c == b'\n').count();
-            if !b.ends_with('\n') {
-                raw_full.push('\n');
-                cur_lines += 1;
-            }
-        }
-        raw_full.push_str(&footers[i]);
-        cur_lines += footers[i].bytes().filter(|&c| c == b'\n').count();
+        cur_lines += push_job_body(&mut raw_full, &bodies[i], &footers[i]);
     }
     raw_full.push_str(&batch_footer);
 
@@ -753,9 +749,11 @@ pub fn format_budgeted_batch_measured(
                 } else if share == 0 {
                     String::new()
                 } else if let Some(src) = src_refs[i] {
+                    // The model wrote this job's `fetch <url>` itself, so the re-run hint
+                    // doesn't repeat the (often long) URL.
                     let hint = JumpHint::Web {
                         url: src.url.clone(),
-                        compact_only: share < 1_500,
+                        compact_only: true,
                     };
                     let d = if let Some(ref q) = src.query {
                         if let Some(full) = web::read_cached_display_body(
@@ -869,6 +867,55 @@ mod tests {
             web_hits: 0,
             web_cached_hits: 0,
         }
+    }
+
+    fn mk_job(cmd: &str) -> BatchJob {
+        BatchJob {
+            id: None,
+            cmd: cmd.to_string(),
+            cwd: None,
+            timeout_ms: None,
+            after: vec![],
+            after_any: vec![],
+        }
+    }
+
+    #[test]
+    fn model_output_drops_routine_footers_but_keeps_news() {
+        // A fast, successful command: just its output, no `[5ms · built-in]`.
+        assert_eq!(format_capped_run(&mk_run("hello\n"), 16_384, false), "hello\n");
+        assert_eq!(format_capped_run(&mk_run(""), 16_384, false), NO_OUTPUT);
+
+        // Failures, timeouts and slow commands still say so.
+        let mut failed = mk_run("boom\n");
+        failed.exit_code = 2;
+        assert!(format_capped_run(&failed, 16_384, false).ends_with("exit 2]"));
+        let mut slow = mk_run("done\n");
+        slow.elapsed_ms = 1_500;
+        assert!(format_capped_run(&slow, 16_384, false).contains("1500ms"));
+
+        // A clean batch: short headers, one blank line between jobs, no summary line.
+        let jobs = vec![mk_job("rg -c TODO src"), mk_job(&format!("echo {}", "x".repeat(80)))];
+        let clean = BatchOutput {
+            results: vec![Ok(mk_run("3\n")), Ok(mk_run(""))],
+            total_elapsed_ms: 7,
+        };
+        let text = format_budgeted_batch(&clean, &jobs, 8_800, false);
+        assert!(text.starts_with("=== [1] rg -c TODO src\n3\n\n=== [2] echo "), "{text}");
+        assert!(text.ends_with("(no output)"), "{text}");
+        assert!(!text.contains("built-in") && !text.contains("ms]"), "{text}");
+        assert!(text.lines().all(|l| l.len() <= 60), "header not truncated: {text}");
+
+        // A batch with a failure gets that job's footer and a one-line tally.
+        let mut bad = mk_run("nope\n");
+        bad.exit_code = 1;
+        let mixed = BatchOutput {
+            results: vec![Ok(mk_run("3\n")), Ok(bad)],
+            total_elapsed_ms: 7,
+        };
+        let text = format_budgeted_batch(&mixed, &jobs, 8_800, false);
+        assert!(text.contains("nope\n[5ms · built-in · exit 1]"), "{text}");
+        assert!(text.ends_with("[1 of 2 failed]"), "{text}");
     }
 
     #[test]
