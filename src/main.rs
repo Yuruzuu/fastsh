@@ -15,6 +15,7 @@ mod session;
 mod shell;
 mod ui;
 mod update;
+mod verbatim;
 mod web;
 mod workspace_cache;
 
@@ -184,6 +185,8 @@ struct RunArgs {
     timeout_ms: Option<u64>,
     /// Fold repetitive build/test output
     compact: Option<bool>,
+    /// Literal output, overrides compact
+    verbatim: Option<bool>,
     /// Output cap in bytes (host default, 0 = none)
     max_output_bytes: Option<usize>,
 }
@@ -222,6 +225,8 @@ struct RunBatchArgs {
     max_output_bytes: Option<usize>,
     /// Fold repetitive build/test output
     compact: Option<bool>,
+    /// Literal output, overrides compact
+    verbatim: Option<bool>,
     #[schemars(skip)]
     fail_fast: Option<bool>,
 }
@@ -417,7 +422,7 @@ fn link_mcp_cancel(ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> (sh
 
 #[tool_router]
 impl FastshMcp {
-    #[tool(description = "Run a Windows command with POSIX syntax (pipes, &&, ||, redirects, globs) but no if/for/while/case, functions or PowerShell cmdlets. Use xargs or run_batch. rg (--counts), grep, fd, find, ls, cat, head, tail, wc, sort, uniq, sed, awk, jq, cut, tr, diff, xargs, stat and du run in-process; `outline FILE` lists a file's definitions, `slice FILE:A-B` prints lines A-B. `fetch URL` reads a web page (cached 1 h); repeat it with --find TEXT, --section NAME or --lines A-B to read parts. Other programs run normally.")]
+    #[tool(description = "Windows shell with POSIX pipes, &&, ||, redirects and globs. No if/for/while/case, functions or PowerShell cmdlets. rg (--counts), grep, fd, find, ls, cat, head, tail, wc, sort, uniq, sed, awk, jq, cut, tr, diff, xargs, stat and du run in-process; `outline FILE` lists a file's definitions, `slice FILE:A-B` prints lines A-B. `fetch URL` reads a web page (cached 1 h); repeat it with --find TEXT, --section NAME or --lines A-B to read parts.")]
     async fn run(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -441,8 +446,11 @@ impl FastshMcp {
         {
             Ok(mut out) => {
                 metrics::attach_replaceable_hint(&mut out, &args.cmd);
-                let measured =
-                    output::format_capped_run_measured_for_cmd(&out, Some(&args.cmd), cap, compact);
+                let measured = if args.verbatim == Some(true) {
+                    verbatim::run(&out, cap)
+                } else {
+                    output::format_capped_run_measured_for_cmd(&out, Some(&args.cmd), cap, compact)
+                };
                 let ev = metrics::build_run_event(
                     &client,
                     "run",
@@ -553,7 +561,11 @@ impl FastshMcp {
         )
         .await;
         metrics::attach_replaceable_hints(&mut batch_out, &jobs);
-        let measured = output::format_budgeted_batch_measured(&batch_out, &jobs, budget, compact);
+        let measured = if args.verbatim == Some(true) {
+            verbatim::batch(&batch_out, &jobs, budget)
+        } else {
+            output::format_budgeted_batch_measured(&batch_out, &jobs, budget, compact)
+        };
         let ev = metrics::build_batch_event(&client, "batch", &jobs, &batch_out, &measured);
         self.metrics_writer.record(ev);
         let all_failed = !batch_out.results.is_empty()
@@ -1231,6 +1243,8 @@ mod tests {
         let schemas = serde_json::to_string(&tools.iter().map(|t| &t.input_schema).collect::<Vec<_>>()).unwrap();
         assert!(!schemas.contains("\"null\""), "{schemas}");
         assert!(!schemas.contains("$schema") && !schemas.contains("\"format\""), "{schemas}");
+        assert!(schemas.contains("reserve_output_bytes"));
+        assert_eq!(schemas.matches("\"verbatim\"").count(), 2);
         for hidden in ["fail_fast", "max_concurrency", "after_any"] {
             assert!(!schemas.contains(hidden), "{hidden} advertised: {schemas}");
         }

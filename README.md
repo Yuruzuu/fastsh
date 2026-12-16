@@ -4,6 +4,10 @@
 
 ---
 
+## Literal MCP output
+
+Use `{"cmd":"cat src/main.rs","verbatim":true,"max_output_bytes":0}` with `run` to get the captured stdout exactly, including ANSI, blank lines and trailing whitespace. The same options work on `run_batch`, which separates jobs by number and optional ID. Stderr and failures have explicit markers. This mode overrides `compact` and skips summaries. The batch cap applies to the entire literal transcript, so per-job reservations only apply in normal mode. Normal byte limits still apply unless you specify zero. Capped results show literal excerpts and spill the full text to a temporary file. This controls formatting after execution, so commands such as `fetch` still produce their usual output.
+
 ## Why AI Agents Are Slow on Windows
 
 AI coding agents are significantly slower on Windows than on Linux for two direct technical reasons:
