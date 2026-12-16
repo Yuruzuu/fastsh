@@ -4,10 +4,6 @@
 
 ---
 
-## Literal MCP output
-
-Use `{"cmd":"cat src/main.rs","verbatim":true,"max_output_bytes":0}` with `run` to get the captured stdout exactly, including ANSI, blank lines and trailing whitespace. The same options work on `run_batch`, which separates jobs by number and optional ID. Stderr and failures have explicit markers. This mode overrides `compact` and skips summaries. The batch cap applies to the entire literal transcript, so per-job reservations only apply in normal mode. Normal byte limits still apply unless you specify zero. Capped results show literal excerpts and spill the full text to a temporary file. This controls formatting after execution, so commands such as `fetch` still produce their usual output.
-
 ## Why AI Agents Are Slow on Windows
 
 AI coding agents are significantly slower on Windows than on Linux for two direct technical reasons:
@@ -65,6 +61,21 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for reproducible commands, recorded video r
 ---
 
 ## Built-In Utilities That Reduce Context & API Cost
+
+Use `outline src/main.rs` to find definitions, then read only the lines you need.
+
+| Command | Result |
+| --- | --- |
+| `slice src/main.rs:1-8,20-25` | Returns both ranges in order after decoding the file once. |
+| `slice src/main.rs#slim_schema,main` | Finds matching declarations and estimates their boundaries, up to 200 lines per match. |
+| `slice 'README.md#Security Boundaries & Opt-Outs'` | Reads a Markdown section through its subsections, ignoring headings inside fenced code. |
+| `du -sh src` or `du -d 1 src` | Counts each file once and tracks only the directories needed for display. |
+
+Symbol lookup uses language-specific rules. Complex declarations and unusual indentation can affect the result. Use explicit ranges when you need exact boundaries. A missing symbol reports an error while keeping the other matches.
+
+For MCP batches, set `reserve_output_bytes` on a job to give its output priority within the shared cap. Other jobs still get a preview when space allows. Fast successful commands omit routine timing in MCP replies. The CLI still prints timings.
+
+To preserve captured stdout, including ANSI escapes, blank lines and trailing spaces, pass `{"cmd":"cat src/main.rs","verbatim":true,"max_output_bytes":0}` to `run`. In `run_batch`, literal output separates jobs by number and optional ID. Errors and stderr have explicit markers. Literal mode overrides `compact` and skips summaries and per-job reservations. A nonzero cap applies to the whole transcript and spills excess output to a file.
 
 - **Smart web & output distillation (`< 8.8 KB` inline):** Instead of dumping `150 KB` HTML pages or build logs into context — or spilling past Antigravity's `10 KB` inline cutoff — `fastsh` distills output into a compact line-numbered structural map (`L...`) and caches web pages locally for 1 hour so agents retrieve exact answers via `--query`, `--section`, `--find`, or `--lines A-B` in milliseconds.
 

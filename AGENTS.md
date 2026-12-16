@@ -15,7 +15,8 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 | `session` | Background servers, watchers, REPLs | `action` (`start\|read\|write\|kill`), `id?`, `cmd?`, `cwd?`, `input?`, `wait_for?` (CRLF/multiline regex with 16 KiB window, pre-write marker exclusion, FIFO consumer serialization, or `port:<N>`) |
 
 - **Batch independent work in 1 call** (`run_batch` with top-level `cwd` + `cmds`); keep `8,800 B` cap.
-- **Prefer zero-spawn built-ins over `python -c`:** `rg --counts`, `rg -E cp932`, `rg -N -I`, `fd -H --no-ignore -t f`, `fd ... | xargs wc -l | grep -v ' total$' | sort -rn`, `outline --match 'fn run_' src`, `slice a:1-80 b:20-90`, `awk`, `jq`, `sed`, `iconv`, `diff`, `sha256sum`, `compact`.
+- **Prefer zero-spawn built-ins over `python -c`:** `rg --counts`, `rg -E cp932`, `rg -N -I`, `fd -H --no-ignore -t f`, `fd ... | xargs wc -l | grep -v ' total$' | sort -rn`, `outline --match 'fn run_' src`, `slice a:1-8,20-25`, `slice src/main.rs#main`, `awk`, `jq`, `sed`, `iconv`, `diff`, `sha256sum`, `compact`.
+- `slice FILE#symbol,other` estimates definition blocks up to 200 lines per match. Use `slice FILE:1-5,10-12` for exact ranges. `verbatim: true` preserves literal output for `run` and `run_batch`, overriding compaction and reservations.
 - **Two-step `fetch`:** `fetch <url>` for the `L...` structural map (1-hour cache + `ETag` `304`), then `--query`, `--section`, `--find`, or `--lines A-B` (< 10 ms; `--fresh` bypasses cache).
 - **Fallback, quoting & GUI apps:** If `fastsh` returns `shell parse error`, `unsupported flag`, or `jq: unsupported in built-in jq:`, fall back to the native shell (or install `jq` on `PATH` for automatic external fallback), or bypass built-ins via `FASTSH_NO_BUILTIN=awk,jq` (ignored under `--root`). Use POSIX single quotes (`'...'`) to pass raw literal arguments (`'C:\dir path\'`, `'func\('`) byte-exact to external Windows binaries. Because `run` reaps Job Object children on exit, launch persistent desktop GUI apps via native `Start-Process`.
 
@@ -28,7 +29,7 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 | `build.rs` + `assets/fastsh.ico` | Zero-crate Win32 `.res` icon embedding for `fastsh.exe` |
 | `src/main.rs` | Clap CLI + `rmcp` stdio MCP server (`run`, `run_batch`, `session` with `_meta.anthropic/alwaysLoad` + `2026-07-28` `clientInfo`) |
 | `src/shell/` | `deno_task_shell` POSIX execution (`exec`, `batch`, `fs_ops`, `search`, `text_ops`, `fence`, `preprocess`), Windows paths, `--root` fence, DAG `run_batch` |
-| `src/builtins_text.rs`, `src/builtins_code.rs`, `src/diff.rs`, `src/encoding.rs`, `src/hash_ops.rs` | `awk`, `xargs`, `jq`, `outline` (incl. C#/Java/Kotlin/Markdown), `slice`, Myers `diff`, `iconv` & `rg -E`/`sed -i` transcoding, native Windows CNG `md5sum`/`sha*sum`, `fold`, `compact` |
+| `src/builtins_text.rs`, `src/builtins_code.rs`, `src/slice_symbol.rs`, `src/diff.rs`, `src/encoding.rs`, `src/hash_ops.rs` | `awk`, `xargs`, `jq`, `outline` (incl. C#/Java/Kotlin/Markdown), `slice`, Myers `diff`, `iconv` & `rg -E`/`sed -i` transcoding, native Windows CNG `md5sum`/`sha*sum`, `fold`, `compact` |
 | `src/runner_win.rs` | Isolated `CreateProcessW`, Job Objects, 150 ms orphan-pipe close, `NTFS`/`ReFS` check |
 | `src/workspace_cache.rs` | 64 MB LRU cache + overlapped `ReadDirectoryChangesW` watcher (`FASTSH_NO_CACHE=1` disables) |
 | `src/session.rs` | Background `SessionManager` + `fastsh doctor` |

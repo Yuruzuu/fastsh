@@ -733,7 +733,7 @@ fn render_skill_content(naming: RuleNaming, include_allow_shell: bool) -> String
     ));
     out.push_str("## Built-ins (0ms spawn, 64 MB cached)\n");
     out.push_str(
-        "- Code & files: `rg --counts -F -e pat1 -e pat2`, `fd -e py .`, `outline <file> --match <sym>`, `slice a:1-80 b:20-90`, `diff`.\n",
+        "- Code & files: `rg --counts -F -e pat1 -e pat2`, `fd -e py .`, `outline <file> --match <sym>`, `slice a:1-8,20-25`, `slice src/main.rs#main`, `diff`.\n",
     );
     out.push_str(
         "- Pipes & filters: `awk`, `jq`, `cut`, `tr`, `wc`, `sort`, `head`, `tail` (built-in `ls` omits `total` header lines).\n\n",

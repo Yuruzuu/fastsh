@@ -2856,7 +2856,7 @@ impl ShellCommand for OutlineCommand {
     }
 }
 
-fn strip_rust_visibility(s: &str) -> &str {
+pub(crate) fn strip_rust_visibility(s: &str) -> &str {
     if let Some(after) = s.strip_prefix("pub(") {
         if let Some(close) = after.find(')') {
             return after[close + 1..].trim_start();
@@ -2870,7 +2870,7 @@ fn strip_rust_visibility(s: &str) -> &str {
     s
 }
 
-pub(crate) fn has_outline_rules(ext: &str) -> bool {
+fn has_outline_rules(ext: &str) -> bool {
     matches!(
         ext,
         "rs" | "py"
@@ -3573,7 +3573,7 @@ pub(crate) fn run_slice_sync(
             PosixArgParser::format_usage(
                 "slice",
                 "[OPTIONS] <file:start-end[,s2-e2] | file:line | file#symbol[,sym2]> [...]",
-                "View line ranges or symbol definitions from one or more files.",
+                "View line ranges or estimated definition blocks (up to 200 lines each).",
                 SLICE_SPECS,
             ),
             String::new(),
@@ -3587,15 +3587,17 @@ pub(crate) fn run_slice_sync(
         return (
             1,
             String::new(),
-            "slice: usage: slice <file:start-end | file:line> [...]\n".to_string(),
+            "slice: usage: slice <file:start-end[,s2-e2] | file:line | file#symbol[,sym2]> [...]\n".to_string(),
         );
     }
 
     let mut out = String::new();
     let mut err = String::new();
     let mut code = 0;
-    let mut emitted_sections = 0usize;
     for raw in &specs {
+        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+            return (124, String::new(), String::new());
+        }
         let Some(target) = crate::slice_symbol::parse_slice_target(raw, context) else {
             err.push_str(&format!(
                 "slice: invalid spec '{raw}' (expected file:start-end[,s2-e2], file:line, or file#symbol)\n"
@@ -3628,10 +3630,13 @@ pub(crate) fn run_slice_sync(
                 let resolved_ranges: Vec<(usize, usize)> = match target.selectors {
                     crate::slice_symbol::SliceSelectors::Ranges(r) => r,
                     crate::slice_symbol::SliceSelectors::Symbols(syms) => {
+                        let Some(groups) = crate::slice_symbol::resolve_symbols(
+                            &lines, file_str, &syms, &ctx.stats.abort_flag,
+                        ) else {
+                            return (124, String::new(), String::new());
+                        };
                         let mut found = Vec::new();
-                        for sym in syms {
-                            let ranges =
-                                crate::slice_symbol::resolve_symbol_ranges(&lines, file_str, sym);
+                        for (sym, ranges) in syms.into_iter().zip(groups) {
                             if ranges.is_empty() {
                                 err.push_str(&format!(
                                     "slice: symbol '{sym}' not found in {file_str} (try `outline {file_str}`)\n"
@@ -3645,10 +3650,12 @@ pub(crate) fn run_slice_sync(
                     }
                 };
                 for (start_l, end_l) in resolved_ranges {
-                    if emitted_sections > 0 {
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                        return (124, String::new(), String::new());
+                    }
+                    if !out.is_empty() {
                         out.push('\n');
                     }
-                    emitted_sections += 1;
                     if lines.is_empty() || start_l > lines.len() {
                         out.push_str(&format!(
                             "==> {file_str}:{start_l}-{end_l} (of {}, past EOF) <==\n",
@@ -4043,6 +4050,34 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn slice_handles_multi_selectors_in_shell_and_respects_root() {
+        let dir = std::env::temp_dir().join(format!("fastsh_slice_multi_{}", std::process::id()));
+        let root = dir.join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("test.rs"), "fn a() {}\r\n\r\nfn b() {}\r\n").unwrap();
+        fs::write(dir.join("outside.rs"), "fn secret() {}\n").unwrap();
+        let cwd = root.to_string_lossy();
+        let run = |cmd| crate::shell::run_command_with_root(cmd, Some(&cwd), None, Some(&root));
+
+        let ranges = run("slice -N test.rs:3-3,1-1").await.unwrap();
+        assert_eq!(ranges.exit_code, 0, "{}", ranges.stderr);
+        assert_eq!(ranges.stdout, "==> test.rs:3-3 (of 3) <==\nfn b() {}\n\n==> test.rs:1-1 (of 3) <==\nfn a() {}\n");
+        let symbols = run("slice -N test.rs#b,a").await.unwrap();
+        assert_eq!(symbols.exit_code, 0, "{}", symbols.stderr);
+        assert_eq!(symbols.stdout, ranges.stdout);
+        let mixed = run("slice test.rs#a,missing").await.unwrap();
+        assert_eq!(mixed.exit_code, 1);
+        assert!(mixed.stdout.contains("1: fn a() {}"));
+        assert!(mixed.stderr.contains("symbol 'missing' not found"));
+        for cmd in ["slice ../outside.rs#secret", "slice ../outside.rs:1-2,3-4"] {
+            let blocked = run(cmd).await.unwrap();
+            assert_ne!(blocked.exit_code, 0);
+            assert!(blocked.stdout.is_empty(), "{}", blocked.stdout);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

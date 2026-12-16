@@ -423,7 +423,7 @@ fn link_mcp_cancel(ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> (sh
 
 #[tool_router]
 impl FastshMcp {
-    #[tool(description = "Windows shell with POSIX pipes, &&, ||, redirects and globs. No if/for/while/case, functions or PowerShell cmdlets. rg (--counts), grep, fd, find, ls, cat, head, tail, wc, sort, uniq, sed, awk, jq, cut, tr, diff, xargs, stat and du run in-process; `outline FILE` lists a file's definitions, `slice FILE:A-B` prints lines A-B. `fetch URL` reads a web page (cached 1 h); repeat it with --find TEXT, --section NAME or --lines A-B to read parts.")]
+    #[tool(description = "Windows shell with POSIX pipes, &&, ||, redirects and globs. No if/for/while/case, functions or PowerShell cmdlets. rg (--counts), grep, fd, find, ls, cat, head, tail, wc, sort, uniq, sed, awk, jq, cut, tr, diff, xargs, stat and du run in-process; outline FILE lists definitions. Read ranges with slice FILE:1-5,20-30 or definitions with slice FILE#name,other (up to 200 lines each). `fetch URL` reads a web page (cached 1 h); repeat it with --find TEXT, --section NAME or --lines A-B to read parts.")]
     async fn run(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
