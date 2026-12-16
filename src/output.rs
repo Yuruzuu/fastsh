@@ -1797,8 +1797,8 @@ impl<'a> StreamBody<'a> {
         len
     }
 
-    pub(crate) fn push_combined_into(&self, out: &mut String) -> usize {
-        match self.try_for_each_combined_piece(true, |s| {
+    fn push_combined_into(&self, out: &mut String, trailing_lf: bool) -> usize {
+        match self.try_for_each_combined_piece(trailing_lf, |s| {
             out.push_str(s);
             Ok::<(), std::convert::Infallible>(())
         }) {
@@ -1809,7 +1809,7 @@ impl<'a> StreamBody<'a> {
 
     pub(crate) fn render_combined(&self) -> String {
         let mut out = String::with_capacity(self.combined_len());
-        self.push_combined_into(&mut out);
+        self.push_combined_into(&mut out, true);
         out
     }
 }
@@ -3183,6 +3183,8 @@ pub fn format_budgeted_batch_measured(
     };
 
     let body_lens: Vec<usize> = streams_list.iter().map(|s| s.combined_len()).collect();
+    // Footerless bodies always have text (including the no-output placeholder).
+    // Omit their final newline because the batch separator supplies it.
     let raw_len: usize = headers.iter().map(|h| h.len()).sum::<usize>()
         + body_lens.iter().sum::<usize>()
         + footers.iter().map(String::len).sum::<usize>()
@@ -3225,10 +3227,7 @@ pub fn format_budgeted_batch_measured(
                 text.push_str("\n\n");
             }
             text.push_str(&headers[i]);
-            streams_list[i].push_combined_into(&mut text);
-            if footers[i].is_empty() {
-                text.pop();
-            }
+            streams_list[i].push_combined_into(&mut text, !footers[i].is_empty());
             text.push_str(&footers[i]);
         }
         text.push_str(&batch_footer);
@@ -3565,7 +3564,7 @@ mod tests {
         assert_eq!(written, rendered.as_bytes());
         assert_eq!(lines, rendered.matches('\n').count());
         let mut pushed = String::new();
-        assert_eq!(streams.push_combined_into(&mut pushed), lines);
+        assert_eq!(streams.push_combined_into(&mut pushed, true), lines);
         assert_eq!(pushed, rendered);
 
         let path = save_overflow_file_with_writer(|w| {
