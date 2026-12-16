@@ -152,6 +152,8 @@ fn read_raw_inputs(
                 return Err(2);
             }
             Arc::new(buf)
+        } else if crate::shell::fence::is_null_device(&f) {
+            Arc::new(Vec::new())
         } else {
             let full = match ctx.resolve_path(cwd, &f, PathAccess::Read) {
                 Ok(p) => p,
@@ -1165,16 +1167,25 @@ fn system_time_epoch_secs(res: std::io::Result<SystemTime>) -> u64 {
 fn format_stat_line(
     fmt: &str,
     display_name: &str,
-    meta: &fs::Metadata,
+    meta: Option<&fs::Metadata>,
     is_symlink: bool,
 ) -> String {
+    // `meta == None` is the virtual null device (`/dev/null`, `NUL`): an empty
+    // world-writable character device, reported without touching the host FS.
+    let (len, is_dir, is_file, readonly) = match meta {
+        Some(m) => (m.len(), m.is_dir(), m.is_file(), m.permissions().readonly()),
+        None => (0, false, false, false),
+    };
+    let epoch = |f: fn(&fs::Metadata) -> std::io::Result<SystemTime>| {
+        meta.map_or(0, |m| system_time_epoch_secs(f(m)))
+    };
     let mut out = String::new();
     let mut chars = fmt.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '%' {
             match chars.next() {
                 Some('%') => out.push('%'),
-                Some('s') => out.push_str(&meta.len().to_string()),
+                Some('s') => out.push_str(&len.to_string()),
                 Some('n') => out.push_str(display_name),
                 Some('N') => {
                     out.push('\'');
@@ -1182,28 +1193,30 @@ fn format_stat_line(
                     out.push('\'');
                 }
                 Some('F') => {
-                    let desc = if is_symlink {
+                    let desc = if meta.is_none() {
+                        "character special file"
+                    } else if is_symlink {
                         "symbolic link"
-                    } else if meta.is_dir() {
+                    } else if is_dir {
                         "directory"
-                    } else if meta.is_file() {
+                    } else if is_file {
                         "regular file"
                     } else {
                         "other"
                     };
                     out.push_str(desc);
                 }
-                Some('Y') => out.push_str(&system_time_epoch_secs(meta.modified()).to_string()),
-                Some('X') => out.push_str(&system_time_epoch_secs(meta.accessed()).to_string()),
-                Some('Z') | Some('W') => {
-                    out.push_str(&system_time_epoch_secs(meta.created()).to_string())
-                }
-                Some('b') => out.push_str(&meta.len().div_ceil(512).to_string()),
+                Some('Y') => out.push_str(&epoch(fs::Metadata::modified).to_string()),
+                Some('X') => out.push_str(&epoch(fs::Metadata::accessed).to_string()),
+                Some('Z') | Some('W') => out.push_str(&epoch(fs::Metadata::created).to_string()),
+                Some('b') => out.push_str(&len.div_ceil(512).to_string()),
                 Some('B') => out.push_str("512"),
                 Some('a') => {
-                    let mode = if meta.permissions().readonly() {
+                    let mode = if meta.is_none() {
+                        "666"
+                    } else if readonly {
                         "444"
-                    } else if meta.is_dir() {
+                    } else if is_dir {
                         "755"
                     } else {
                         "644"
@@ -1211,15 +1224,17 @@ fn format_stat_line(
                     out.push_str(mode);
                 }
                 Some('A') => {
-                    let perm = if is_symlink {
+                    let perm = if meta.is_none() {
+                        "crw-rw-rw-"
+                    } else if is_symlink {
                         "lrwxrwxrwx"
-                    } else if meta.is_dir() {
-                        if meta.permissions().readonly() {
+                    } else if is_dir {
+                        if readonly {
                             "dr-xr-xr-x"
                         } else {
                             "drwxr-xr-x"
                         }
-                    } else if meta.permissions().readonly() {
+                    } else if readonly {
                         "-r--r--r--"
                     } else {
                         "-rw-r--r--"
@@ -1279,6 +1294,15 @@ pub(crate) fn run_stat_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32,
     let mut out = String::new();
     let mut err = String::new();
     for p in paths {
+        if crate::shell::fence::is_null_device(&p) {
+            // Never `symlink_metadata("NUL")` (`os error 1`) or fence-join it.
+            match custom_fmt {
+                Some(ref fmt) => out.push_str(&format_stat_line(fmt, &p, None, false)),
+                None if show_lines => out.push_str(&format!("{p}\tchar\t0\t0 lines\n")),
+                None => out.push_str(&format!("{p}\tchar\t0 bytes\n")),
+            }
+            continue;
+        }
         let full = match ctx.resolve_path(cwd, &p, PathAccess::Read) {
             Ok(f) => f,
             Err(msg) => {
@@ -1293,7 +1317,7 @@ pub(crate) fn run_stat_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32,
         match fs::metadata(&full) {
             Ok(meta) => {
                 if let Some(ref fmt) = custom_fmt {
-                    out.push_str(&format_stat_line(fmt, &p, &meta, is_symlink));
+                    out.push_str(&format_stat_line(fmt, &p, Some(&meta), is_symlink));
                 } else {
                     let kind = if meta.is_dir() {
                         "dir"
@@ -2490,8 +2514,118 @@ impl ShellCommand for SysUtilCommand {
     }
 }
 
-fn format_date_pattern(fmt: &str, secs: i64) -> String {
+/// Days since 1970-01-01 for a proleptic Gregorian civil date.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Local UTC offset (seconds east of UTC) in effect at UTC epoch `secs`, via
+/// the active Windows time zone (DST-aware for that instant).
+#[cfg(windows)]
+fn local_utc_offset_secs(secs: i64) -> Option<i32> {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
     let (y, m, d, hour, min, sec) = utc_ymdhms_from_secs(secs);
+    if !(1601..=30827).contains(&y) {
+        return None;
+    }
+    let utc = SYSTEMTIME {
+        wYear: y as u16,
+        wMonth: m as u16,
+        wDayOfWeek: 0,
+        wDay: d as u16,
+        wHour: hour as u16,
+        wMinute: min as u16,
+        wSecond: sec as u16,
+        wMilliseconds: 0,
+    };
+    // SAFETY: both pointers reference valid stack `SYSTEMTIME`s for the whole
+    // call; a null zone pointer selects the currently active time zone.
+    let mut local: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    let ok = unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) } != 0;
+    if !ok {
+        return None;
+    }
+    let local_secs = days_from_civil(local.wYear as i64, local.wMonth as i64, local.wDay as i64)
+        * 86_400
+        + local.wHour as i64 * 3600
+        + local.wMinute as i64 * 60
+        + local.wSecond as i64;
+    let off = local_secs - secs;
+    // Real zones span UTC-12..UTC+14; anything else is a broken conversion.
+    (off.abs() <= 18 * 3600).then_some(off as i32)
+}
+
+#[cfg(not(windows))]
+fn local_utc_offset_secs(_secs: i64) -> Option<i32> {
+    None
+}
+
+/// `UTC` for a zero offset, else `UTC+05:30` / `UTC-08:00`: whitespace-free
+/// (unlike Windows zone display names) so `awk` field splitting stays stable.
+fn utc_offset_label(offset_secs: i32) -> String {
+    if offset_secs == 0 {
+        return "UTC".to_string();
+    }
+    let sign = if offset_secs < 0 { '-' } else { '+' };
+    let abs = offset_secs.unsigned_abs();
+    format!("UTC{sign}{:02}:{:02}", abs / 3600, (abs % 3600) / 60)
+}
+
+/// Decomposes UTC epoch `secs` into local
+/// `(year, month, day, hour, minute, second, utc_offset_secs, zone_label)`.
+/// Shared by `date` and `ls -l`; falls back to UTC when the zone lookup fails.
+pub(crate) fn local_ymdhms_from_secs(secs: i64) -> (i32, u32, u32, u32, u32, u32, i32, String) {
+    let offset = local_utc_offset_secs(secs).unwrap_or(0);
+    let (y, m, d, hour, min, sec) = utc_ymdhms_from_secs(secs + offset as i64);
+    (
+        y as i32,
+        m as u32,
+        d as u32,
+        hour as u32,
+        min as u32,
+        sec as u32,
+        offset,
+        utc_offset_label(offset),
+    )
+}
+
+const DATE_WEEKDAYS: [&str; 7] = [
+    "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+];
+const DATE_MONTHS: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September",
+    "October", "November", "December",
+];
+
+/// GNU `date` default output layout.
+const DATE_DEFAULT_FMT: &str = "%a %b %e %H:%M:%S %Z %Y";
+
+/// Formats `secs` with a `strftime` subset. Unknown `%X` specifiers are an
+/// error (GNU would print something; echoing `%X` back silently lies).
+fn format_date_pattern(fmt: &str, secs: i64, utc: bool) -> Result<String, String> {
+    let (y, m, d, hour, min, sec, offset, zone) = if utc {
+        let (y, m, d, h, mi, s) = utc_ymdhms_from_secs(secs);
+        (y as i32, m as u32, d as u32, h as u32, mi as u32, s as u32, 0, "UTC".to_string())
+    } else {
+        local_ymdhms_from_secs(secs)
+    };
+    let days = days_from_civil(y as i64, m as i64, d as i64);
+    let wday = (days + 4).rem_euclid(7) as usize; // 1970-01-01 was a Thursday
+    let yday = days - days_from_civil(y as i64, 1, 1) + 1;
+    let weekday = DATE_WEEKDAYS[wday];
+    let month = DATE_MONTHS[(m as usize).clamp(1, 12) - 1];
+    let off_sign = if offset < 0 { '-' } else { '+' };
+    let off_abs = offset.unsigned_abs();
+    let (off_h, off_m) = (off_abs / 3600, (off_abs % 3600) / 60);
+    let hour12 = if hour % 12 == 0 { 12 } else { hour % 12 };
+
     let mut out = String::with_capacity(fmt.len() + 16);
     let mut chars = fmt.chars();
     while let Some(ch) = chars.next() {
@@ -2502,63 +2636,112 @@ fn format_date_pattern(fmt: &str, secs: i64) -> String {
         match chars.next() {
             Some('%') => out.push('%'),
             Some('Y') => out.push_str(&format!("{y:04}")),
+            Some('y') => out.push_str(&format!("{:02}", y.rem_euclid(100))),
+            Some('C') => out.push_str(&format!("{:02}", y.div_euclid(100))),
             Some('m') => out.push_str(&format!("{m:02}")),
             Some('d') => out.push_str(&format!("{d:02}")),
+            Some('e') => out.push_str(&format!("{d:>2}")),
+            Some('j') => out.push_str(&format!("{yday:03}")),
             Some('H') => out.push_str(&format!("{hour:02}")),
+            Some('I') => out.push_str(&format!("{hour12:02}")),
             Some('M') => out.push_str(&format!("{min:02}")),
             Some('S') => out.push_str(&format!("{sec:02}")),
+            Some('p') => out.push_str(if hour < 12 { "AM" } else { "PM" }),
             Some('s') => out.push_str(&secs.to_string()),
             Some('F') => out.push_str(&format!("{y:04}-{m:02}-{d:02}")),
+            Some('D') => out.push_str(&format!("{m:02}/{d:02}/{:02}", y.rem_euclid(100))),
             Some('T') => out.push_str(&format!("{hour:02}:{min:02}:{sec:02}")),
-            Some('Z') => out.push_str("UTC"),
-            Some('z') => out.push_str("+0000"),
+            Some('R') => out.push_str(&format!("{hour:02}:{min:02}")),
+            Some('a') => out.push_str(&weekday[..3]),
+            Some('A') => out.push_str(weekday),
+            Some('b') | Some('h') => out.push_str(&month[..3]),
+            Some('B') => out.push_str(month),
+            Some('u') => out.push_str(&(if wday == 0 { 7 } else { wday }).to_string()),
+            Some('w') => out.push_str(&wday.to_string()),
+            Some('Z') => out.push_str(&zone),
+            Some('z') => out.push_str(&format!("{off_sign}{off_h:02}{off_m:02}")),
+            Some(':') if chars.clone().next() == Some('z') => {
+                chars.next();
+                out.push_str(&format!("{off_sign}{off_h:02}:{off_m:02}"));
+            }
             Some('n') => out.push('\n'),
             Some('t') => out.push('\t'),
             Some(other) => {
-                out.push('%');
-                out.push(other);
+                return Err(format!("date: unsupported format specifier '%{other}'"));
             }
             None => out.push('%'),
         }
     }
-    out
+    Ok(out)
 }
 
 pub(crate) fn run_date_sync(args: &[String]) -> (i32, String, String) {
     #[derive(Clone, Copy)]
     enum DateFmt {
-        Rfc3339,
+        Default,
         IsoDate,
+        IsoMinutes,
         IsoSeconds,
     }
-    let mut mode = DateFmt::Rfc3339;
+    fn iso_mode(spec: &str) -> Option<DateFmt> {
+        match spec {
+            "" | "date" => Some(DateFmt::IsoDate),
+            "minutes" => Some(DateFmt::IsoMinutes),
+            "seconds" => Some(DateFmt::IsoSeconds),
+            _ => None,
+        }
+    }
+    let mut mode = DateFmt::Default;
+    let mut utc = false;
     let mut custom_fmt: Option<String> = None;
     for a in args {
         if a == "-h" || a == "--help" {
             return (
                 0,
-                "usage: date [-u|--utc] [-I|--iso-8601|-Iseconds] [+FORMAT]\n".to_string(),
+                "usage: date [-u|--utc] [-I[date|minutes|seconds]|--iso-8601[=SPEC]] [+FORMAT]\n"
+                    .to_string(),
                 String::new(),
             );
         } else if a == "-u" || a == "--utc" || a == "--universal" {
-            // Output is always UTC.
-        } else if a == "-I" || a == "--iso-8601" {
-            mode = DateFmt::IsoDate;
-            custom_fmt = None;
-        } else if a == "-Iseconds" || a == "--iso-8601=seconds" {
-            mode = DateFmt::IsoSeconds;
+            utc = true;
+        } else if let Some(spec) = a
+            .strip_prefix("--iso-8601")
+            .and_then(|r| if r.is_empty() { Some("") } else { r.strip_prefix('=') })
+        {
+            match iso_mode(spec) {
+                Some(m) => mode = m,
+                None => {
+                    return (1, String::new(), format!("date: unsupported ISO-8601 precision '{spec}'\n"))
+                }
+            }
             custom_fmt = None;
         } else if let Some(f) = a.strip_prefix('+') {
             custom_fmt = Some(f.to_string());
         } else if a.starts_with('-') && a.len() > 1 && !a.starts_with("--") {
-            for ch in a[1..].chars() {
-                match ch {
-                    'u' => {}
-                    'I' => {
-                        mode = DateFmt::IsoDate;
-                        custom_fmt = None;
+            let flags = &a[1..];
+            if let Some(pos) = flags.find('I') {
+                // `-I` consumes the rest of the cluster as its precision (`-Iseconds`, `-uI`).
+                if !flags[..pos].chars().all(|c| c == 'u') {
+                    let bad = flags[..pos].chars().find(|&c| c != 'u').unwrap_or('?');
+                    return (1, String::new(), format!("date: unsupported flag '-{bad}'\n"));
+                }
+                if pos > 0 {
+                    utc = true;
+                }
+                let spec = &flags[pos + 1..];
+                match iso_mode(spec) {
+                    Some(m) => mode = m,
+                    None => {
+                        return (1, String::new(), format!("date: unsupported ISO-8601 precision '{spec}'\n"))
                     }
-                    _ => return (1, String::new(), format!("date: unsupported flag '-{ch}'\n")),
+                }
+                custom_fmt = None;
+            } else {
+                for ch in flags.chars() {
+                    match ch {
+                        'u' => utc = true,
+                        _ => return (1, String::new(), format!("date: unsupported flag '-{ch}'\n")),
+                    }
                 }
             }
         } else if a.starts_with('-') {
@@ -2571,19 +2754,19 @@ pub(crate) fn run_date_sync(args: &[String]) -> (i32, String, String) {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
-    let body = match custom_fmt {
-        Some(ref f) => format_date_pattern(f, secs),
-        None => {
-            let (y, m, d, hour, min, sec) = utc_ymdhms_from_secs(secs);
-            match mode {
-                DateFmt::IsoDate => format!("{y:04}-{m:02}-{d:02}"),
-                DateFmt::Rfc3339 | DateFmt::IsoSeconds => {
-                    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
-                }
-            }
-        }
+    // `-u` ISO output keeps the historical `Z` suffix; local time uses `+HH:MM`.
+    let iso_zone = if utc { "Z" } else { "%:z" };
+    let fmt: Cow<'_, str> = match (&custom_fmt, mode) {
+        (Some(f), _) => Cow::Borrowed(f.as_str()),
+        (None, DateFmt::Default) => Cow::Borrowed(DATE_DEFAULT_FMT),
+        (None, DateFmt::IsoDate) => Cow::Borrowed("%F"),
+        (None, DateFmt::IsoMinutes) => Cow::Owned(format!("%FT%H:%M{iso_zone}")),
+        (None, DateFmt::IsoSeconds) => Cow::Owned(format!("%FT%T{iso_zone}")),
     };
-    (0, format!("{body}\n"), String::new())
+    match format_date_pattern(&fmt, secs, utc) {
+        Ok(body) => (0, format!("{body}\n"), String::new()),
+        Err(msg) => (1, String::new(), format!("{msg}\n")),
+    }
 }
 
 fn env_or_proc(env: &HashMap<std::ffi::OsString, std::ffi::OsString>, key: &str) -> String {
@@ -3423,6 +3606,9 @@ fn unescape_awk_string(raw: &str) -> String {
 }
 
 const MAX_AWK_REGEX_CACHE: usize = 256;
+/// Upper bound for `$N = v` / `NF = n`: one assignment must not allocate an
+/// unbounded field vector (`$2000000000 = 1` would otherwise OOM).
+const MAX_AWK_FIELD_IDX: usize = 1_000_000;
 
 struct AwkVm {
     vars: HashMap<String, AwkVal>,
@@ -3529,6 +3715,9 @@ impl AwkVm {
                 if !line.is_empty() {
                     let mut last = 0usize;
                     let _ = rm.find_iter(line.as_bytes(), |m| {
+                        if m.end() <= m.start() || m.start() < last {
+                            return true;
+                        }
                         if let Some(seg) = line.get(last..m.start()) {
                             Self::write_field_slot(&mut self.fields, &mut cursor, seg);
                             last = m.end();
@@ -3573,11 +3762,16 @@ impl AwkVm {
         }
     }
 
-    fn set_field(&mut self, idx: usize, val: AwkVal) {
+    fn set_field(&mut self, idx: usize, val: AwkVal) -> Result<(), String> {
+        if idx > MAX_AWK_FIELD_IDX {
+            return Err(format!(
+                "awk: field index {idx} exceeds maximum ({MAX_AWK_FIELD_IDX})"
+            ));
+        }
         if idx == 0 {
             let s = val.to_awk_str().into_owned();
             self.split_fields(&s);
-            return;
+            return Ok(());
         }
         if idx >= self.field_count {
             if self.fields.len() <= idx {
@@ -3601,6 +3795,37 @@ impl AwkVm {
             self.fields[0] = AwkVal::from_input(rebuilt);
         }
         self.pinned &= !awk_pin("NF");
+        Ok(())
+    }
+
+    /// POSIX `NF = n`: truncates or pads (with empty fields) the record and
+    /// rebuilds `$0` with `OFS`; `NF` then keeps tracking the field count.
+    fn set_nf(&mut self, val: &AwkVal) -> Result<(), String> {
+        let new_nf = awk_record_no_seed(val);
+        if new_nf > MAX_AWK_FIELD_IDX {
+            return Err(format!(
+                "awk: NF value {new_nf} exceeds maximum ({MAX_AWK_FIELD_IDX})"
+            ));
+        }
+        let new_count = new_nf + 1;
+        if self.fields.len() < new_count {
+            self.fields.resize(new_count, AwkVal::Str(String::new()));
+        }
+        if new_count > self.field_count {
+            for slot in &mut self.fields[self.field_count..new_count] {
+                *slot = AwkVal::Str(String::new());
+            }
+        }
+        self.field_count = new_count;
+        let rebuilt = self.fields[1..new_count]
+            .iter()
+            .map(|v| v.to_awk_str())
+            .collect::<Vec<_>>()
+            .join(&self.ofs);
+        self.fields[0] = AwkVal::from_input(rebuilt);
+        self.pinned &= !awk_pin("NF");
+        self.vars.remove("NF");
+        Ok(())
     }
 
     fn get_var(&self, name: &str) -> AwkVal {
@@ -3681,12 +3906,20 @@ impl AwkVm {
         }
     }
 
-    fn eval_lvalue_set(&mut self, lv: &AwkLValue, key_opt: Option<String>, idx_opt: Option<usize>, val: AwkVal) {
+    fn eval_lvalue_set(
+        &mut self,
+        lv: &AwkLValue,
+        key_opt: Option<String>,
+        idx_opt: Option<usize>,
+        val: AwkVal,
+    ) -> Result<(), String> {
         match lv {
+            AwkLValue::Var(name) if name == "NF" => self.set_nf(&val)?,
             AwkLValue::Var(name) => self.set_var(name.clone(), val),
-            AwkLValue::Field(_) => self.set_field(idx_opt.unwrap_or(0), val),
+            AwkLValue::Field(_) => self.set_field(idx_opt.unwrap_or(0), val)?,
             AwkLValue::ArrElem { arr, .. } => self.set_arr(arr, key_opt.unwrap_or_default(), val),
         }
+        Ok(())
     }
 
     fn eval_expr(&mut self, expr: &AwkExpr, depth: usize) -> Result<AwkVal, String> {
@@ -3730,21 +3963,21 @@ impl AwkVm {
             AwkExpr::PreInc { target, delta } => {
                 let (cur, key_opt, idx_opt) = self.eval_lvalue_get(target, depth + 1)?;
                 let next = AwkVal::Num(cur.as_num() + *delta);
-                self.eval_lvalue_set(target, key_opt, idx_opt, next.clone());
+                self.eval_lvalue_set(target, key_opt, idx_opt, next.clone())?;
                 Ok(next)
             }
             AwkExpr::PostInc { target, delta } => {
                 let (cur, key_opt, idx_opt) = self.eval_lvalue_get(target, depth + 1)?;
                 let old_num = cur.as_num();
                 let next = AwkVal::Num(old_num + *delta);
-                self.eval_lvalue_set(target, key_opt, idx_opt, next);
+                self.eval_lvalue_set(target, key_opt, idx_opt, next)?;
                 Ok(AwkVal::Num(old_num))
             }
             AwkExpr::Assign { target, op, rhs } => {
                 if *op == AwkAssignOp::Assign {
                     let rval = self.eval_expr(rhs, depth + 1)?;
                     let (_, key_opt, idx_opt) = self.eval_lvalue_get(target, depth + 1)?;
-                    self.eval_lvalue_set(target, key_opt, idx_opt, rval.clone());
+                    self.eval_lvalue_set(target, key_opt, idx_opt, rval.clone())?;
                     Ok(rval)
                 } else {
                     let (cur, key_opt, idx_opt) = self.eval_lvalue_get(target, depth + 1)?;
@@ -3771,7 +4004,7 @@ impl AwkVm {
                         AwkAssignOp::Assign => unreachable!(),
                     };
                     let nv = AwkVal::Num(v);
-                    self.eval_lvalue_set(target, key_opt, idx_opt, nv.clone());
+                    self.eval_lvalue_set(target, key_opt, idx_opt, nv.clone())?;
                     Ok(nv)
                 }
             }
@@ -3986,12 +4219,15 @@ impl AwkVm {
                     let mut list = Vec::new();
                     let mut last = 0usize;
                     let _ = rm.find_iter(s.as_bytes(), |m| {
-                        if m.start() >= last && m.end() > m.start() {
-                            if let Some(seg) = s.get(last..m.start()) {
-                                list.push(seg.to_string());
-                                last = m.end();
-                                return true;
-                            }
+                        // Zero-length matches (`/ */` between letters) separate
+                        // nothing: skip them instead of ending the scan early.
+                        if m.end() <= m.start() || m.start() < last {
+                            return true;
+                        }
+                        if let Some(seg) = s.get(last..m.start()) {
+                            list.push(seg.to_string());
+                            last = m.end();
+                            return true;
                         }
                         false
                     });
@@ -4069,9 +4305,10 @@ impl AwkVm {
                 }
                 match target_dest {
                     SubTarget::WholeLine => self.split_fields(&res),
+                    SubTarget::Var(v) if v == "NF" => self.set_nf(&AwkVal::from_input(res))?,
                     SubTarget::Var(v) => self.set_var(v, AwkVal::from_input(res)),
                     SubTarget::Arr(arr, key) => self.set_arr(&arr, key, AwkVal::from_input(res)),
-                    SubTarget::Field(idx) => self.set_field(idx, AwkVal::from_input(res)),
+                    SubTarget::Field(idx) => self.set_field(idx, AwkVal::from_input(res))?,
                     SubTarget::None => {}
                 }
                 Ok(AwkVal::Num(count as f64))
@@ -5487,18 +5724,22 @@ pub(crate) fn run_awk_sync(
     let (prog_src, files): (String, Vec<String>) = if !progfiles.is_empty() {
         let mut combined = String::new();
         for pf in progfiles {
-            let full = match ctx.resolve_path(cwd, &pf, PathAccess::Read) {
-                Ok(p) => p,
-                Err(msg) => {
-                    let _ = stderr.write_line(&msg);
-                    return 1;
-                }
-            };
-            let bytes = match workspace_cache::global().read_file_verified(&full) {
-                Ok(b) => b,
-                Err(e) => {
-                    let _ = stderr.write_line(&format!("awk: {pf}: {e}"));
-                    return 2;
+            let bytes = if crate::shell::fence::is_null_device(&pf) {
+                Arc::new(Vec::new())
+            } else {
+                let full = match ctx.resolve_path(cwd, &pf, PathAccess::Read) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        let _ = stderr.write_line(&msg);
+                        return 1;
+                    }
+                };
+                match workspace_cache::global().read_file_verified(&full) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = stderr.write_line(&format!("awk: {pf}: {e}"));
+                        return 2;
+                    }
                 }
             };
             let dec_pf =
@@ -5554,6 +5795,8 @@ pub(crate) fn run_awk_sync(
                     return 2;
                 }
                 Arc::new(raw)
+            } else if crate::shell::fence::is_null_device(&f) {
+                Arc::new(Vec::new())
             } else {
                 let full = match ctx.resolve_path(cwd, &f, PathAccess::Read) {
                     Ok(p) => p,
@@ -6329,13 +6572,19 @@ mod tests {
 
     #[tokio::test]
     async fn date_hostname_whoami_printenv_time_zero_spawn_and_edge_cases() {
-        // 1. date: UTC RFC3339, -I / -Iseconds, single-pass %%Y escape, --help, errors
+        // 1. date: GNU default layout, -u, -I / -Iseconds, single-pass %%Y escape, --help, errors
         let r = crate::shell::run_command("date -u", None, None).await.unwrap();
         assert_eq!(r.exit_code, 0, "{}", r.stderr);
         assert!(r.used_builtin && !r.used_external);
-        let d_s = r.stdout.trim();
-        assert_eq!(d_s.len(), 20, "{d_s}");
-        assert!(d_s.ends_with('Z') && &d_s[10..11] == "T", "{d_s}");
+        let d_fields: Vec<&str> = r.stdout.split_whitespace().collect();
+        assert_eq!(d_fields.len(), 6, "GNU `%a %b %e %H:%M:%S %Z %Y`: {}", r.stdout);
+        assert_eq!(d_fields[4], "UTC", "{}", r.stdout);
+        assert_eq!(d_fields[3].len(), 8, "{}", r.stdout);
+
+        let r_local = crate::shell::run_command("date", None, None).await.unwrap();
+        assert_eq!(r_local.exit_code, 0, "{}", r_local.stderr);
+        assert_eq!(r_local.stdout.split_whitespace().count(), 6, "{}", r_local.stdout);
+        assert!(r_local.stdout.split_whitespace().nth(4).unwrap().starts_with("UTC"));
 
         let r_iso = crate::shell::run_command("date -I", None, None).await.unwrap();
         assert_eq!(r_iso.exit_code, 0);
@@ -6343,11 +6592,28 @@ mod tests {
         assert_eq!(iso_s.len(), 10, "{iso_s}");
         assert_eq!(&iso_s[4..5], "-");
 
-        let r_isec = crate::shell::run_command("date -Iseconds", None, None).await.unwrap();
+        let r_isec = crate::shell::run_command("date -u -Iseconds", None, None).await.unwrap();
         assert_eq!(r_isec.exit_code, 0);
-        assert!(r_isec.stdout.trim().ends_with('Z'), "{}", r_isec.stdout);
+        let isec_s = r_isec.stdout.trim();
+        assert!(isec_s.ends_with('Z') && &isec_s[10..11] == "T", "{isec_s}");
+        assert_eq!(isec_s.len(), 20, "{isec_s}");
 
-        let r_esc = crate::shell::run_command("date +%%Y-%Y-%Z", None, None).await.unwrap();
+        let r_isec_local = crate::shell::run_command("date -Iseconds", None, None).await.unwrap();
+        assert_eq!(r_isec_local.exit_code, 0);
+        let isl = r_isec_local.stdout.trim();
+        assert_eq!(isl.len(), 25, "local ISO carries +HH:MM offset: {isl}");
+        assert!(matches!(&isl[19..20], "+" | "-") && &isl[22..23] == ":", "{isl}");
+
+        let r_unknown = crate::shell::run_command("date +%Q", None, None).await.unwrap();
+        assert_eq!(r_unknown.exit_code, 1);
+        assert!(r_unknown.stdout.is_empty());
+        assert!(
+            r_unknown.stderr.contains("unsupported format specifier '%Q'"),
+            "{}",
+            r_unknown.stderr
+        );
+
+        let r_esc = crate::shell::run_command("date -u +%%Y-%Y-%Z", None, None).await.unwrap();
         assert_eq!(r_esc.exit_code, 0, "{}", r_esc.stderr);
         assert!(
             r_esc.stdout.starts_with("%Y-20") && r_esc.stdout.trim_end().ends_with("-UTC"),
@@ -6551,5 +6817,131 @@ mod tests {
             };
         }
         drop(deep_stmt);
+    }
+
+    #[tokio::test]
+    async fn awk_field_index_cap_exits_2_and_skips_end() {
+        let r = crate::shell::run_command(
+            "printf 'hello\\n' | awk '{ $2000000 = 1 } END { print \"end\" }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 2, "stdout={} stderr={}", r.stdout, r.stderr);
+        assert!(
+            r.stderr.contains("exceeds maximum") && r.stderr.contains("2000000"),
+            "{}",
+            r.stderr
+        );
+        assert!(!r.stdout.contains("end"), "{}", r.stdout);
+    }
+
+    #[tokio::test]
+    async fn awk_nf_assignment_rebuilds_record_and_split_skips_empty_matches() {
+        let r = crate::shell::run_command(
+            "printf 'a b c\\n' | awk '{ NF = 2; print $0 \"|\" $3 \"|\" NF }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert_eq!(r.stdout.trim(), "a b||2");
+
+        let r_grow = crate::shell::run_command(
+            "printf 'a b\\n' | awk 'BEGIN { OFS = \"-\" } { NF = 4; print; print NF }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_grow.exit_code, 0, "{}", r_grow.stderr);
+        assert_eq!(r_grow.stdout, "a-b--\n4\n");
+
+        let r_split = crate::shell::run_command(
+            "awk 'BEGIN { n = split(\"a  b\", arr, / */); print n, arr[1], arr[2] }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_split.exit_code, 0, "{}", r_split.stderr);
+        assert_eq!(r_split.stdout.trim(), "2 a b");
+    }
+
+    #[tokio::test]
+    async fn text_builtins_treat_dev_null_as_empty_operand() {
+        let dir = std::env::temp_dir().join(format!("fastsh_bt_devnull_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f.txt"), "x y\n").unwrap();
+        let cwd_s = dir.to_string_lossy().into_owned();
+        for cmd in [
+            "awk '{print $1}' /dev/null",
+            "awk -f /dev/null f.txt",
+            "cut -f1 /dev/null",
+            "cut -d' ' -f1 NUL",
+        ] {
+            let r = crate::shell::run_command(cmd, Some(&cwd_s), None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert!(r.stdout.is_empty(), "{cmd}: {}", r.stdout);
+            assert!(r.stderr.is_empty(), "{cmd}: {}", r.stderr);
+        }
+        let r_awk = crate::shell::run_command("awk '{print $2}' f.txt /dev/null", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r_awk.exit_code, 0, "{}", r_awk.stderr);
+        assert_eq!(r_awk.stdout, "y\n");
+
+        let r_stat = crate::shell::run_command("stat -c '%n %s %F' /dev/null", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r_stat.exit_code, 0, "{}", r_stat.stderr);
+        assert_eq!(r_stat.stdout.trim(), "/dev/null 0 character special file");
+        let r_stat_nul = crate::shell::run_command_with_root("stat NUL", Some(&cwd_s), None, Some(&dir))
+            .await
+            .unwrap();
+        assert_eq!(r_stat_nul.exit_code, 0, "{}", r_stat_nul.stderr);
+        assert!(r_stat_nul.stdout.contains("0 bytes"), "{}", r_stat_nul.stdout);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn date_pattern_formats_fixed_utc_instant_and_rejects_unknown_specifiers() {
+        // 2026-12-14 13:55:50 UTC was a Monday.
+        let secs = days_from_civil(2026, 12, 14) * 86_400 + 13 * 3600 + 55 * 60 + 50;
+        assert_eq!(
+            format_date_pattern(DATE_DEFAULT_FMT, secs, true).unwrap(),
+            "Mon Dec 14 13:55:50 UTC 2026"
+        );
+        assert_eq!(
+            format_date_pattern("%A %B %e|%j|%y|%I%p|%u%w|%z|%:z|%D|%R", secs, true).unwrap(),
+            "Monday December 14|348|26|01PM|11|+0000|+00:00|12/14/26|13:55"
+        );
+        let early = days_from_civil(2026, 3, 5) * 86_400;
+        assert_eq!(format_date_pattern("%e|%a", early, true).unwrap(), " 5|Thu");
+        assert_eq!(format_date_pattern("100%%", secs, true).unwrap(), "100%");
+        let err = format_date_pattern("%Y-%Q", secs, true).unwrap_err();
+        assert!(err.contains("unsupported format specifier '%Q'"), "{err}");
+        assert!(format_date_pattern("%:x", secs, true).is_err());
+    }
+
+    #[test]
+    fn local_time_helper_is_consistent_with_its_offset() {
+        let secs = 1_800_000_000i64;
+        let (y, m, d, h, mi, s, off, zone) = local_ymdhms_from_secs(secs);
+        let local_secs = days_from_civil(y as i64, m as i64, d as i64) * 86_400
+            + h as i64 * 3600
+            + mi as i64 * 60
+            + s as i64;
+        assert_eq!(local_secs - secs, off as i64);
+        assert!(off.abs() <= 18 * 3600);
+        assert!(zone.starts_with("UTC") && !zone.contains(' '), "{zone}");
+        assert_eq!(utc_offset_label(0), "UTC");
+        assert_eq!(utc_offset_label(19_800), "UTC+05:30");
+        assert_eq!(utc_offset_label(-28_800), "UTC-08:00");
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
     }
 }

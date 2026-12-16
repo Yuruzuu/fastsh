@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::builtins_code;
@@ -77,7 +78,7 @@ pub(crate) fn truncate_utf8_fence_safe(text: &str, max_bytes: usize) -> String {
 // 2. Unified Single-Pass Document Structure Classifier & Chunk Index
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DocKind {
     Json,
     Table,
@@ -88,7 +89,7 @@ pub enum DocKind {
     Flat,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Chunk {
     pub start_line: usize,
     pub end_line: usize,
@@ -100,6 +101,103 @@ pub struct Chunk {
     pub has_code: bool,
     pub byte_start: usize,
     pub byte_end: usize,
+}
+
+/// Bump whenever the meaning of any serialized `CachedStructure` field
+/// changes: sidecars with another version are dropped at load and the
+/// caller takes the fresh-analyze path instead.
+pub(crate) const CACHED_STRUCTURE_VERSION: u32 = 1;
+
+/// Structural map of one cached web display body, computed once at cache
+/// write so warm `--query` / `--find` / `--section` calls skip the per-line
+/// classification, chunk parse, and BM25 sub-chunk split.
+///
+/// Every consumer re-checks `applies_to(text)` (exact byte length +
+/// in-bounds, ordered, char-boundary ranges) before slicing, so a stale or
+/// corrupted sidecar degrades to the fresh path instead of panicking.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CachedStructure {
+    #[serde(default)]
+    pub version: u32,
+    /// Byte length of the text this structure was built from.
+    #[serde(default)]
+    pub text_len: usize,
+    /// `DocProfile::analyze(text, Some("md"), true)` kind / chunks: exactly
+    /// what the web `--query` path and the Markdown digest compute fresh.
+    pub kind: DocKind,
+    pub chunks: Vec<Chunk>,
+    pub sub_chunks: Vec<Chunk>,
+    /// `parse_chunks(text, classify_doc(text, None))`: the no-hint map that
+    /// fresh `--find` breadcrumbs use (code-kind selection is hint-gated, so
+    /// it can differ from `chunks`).
+    #[serde(default)]
+    pub find_chunks: Option<Vec<Chunk>>,
+}
+
+impl CachedStructure {
+    pub(crate) fn build_for_cache(text: &str) -> Self {
+        let profile = DocProfile::analyze(text, Some("md"), true);
+        let sub_chunks = split_for_bm25(text, &profile.chunks);
+        let find_chunks = parse_chunks(text, classify_doc(text, None));
+        Self {
+            version: CACHED_STRUCTURE_VERSION,
+            text_len: text.len(),
+            kind: profile.kind,
+            chunks: profile.chunks,
+            sub_chunks,
+            find_chunks: Some(find_chunks),
+        }
+    }
+
+    /// True only when this structure was built for `text`'s exact length and
+    /// every stored range is in bounds, start <= end, non-decreasing, and on
+    /// char boundaries. A same-length corruption of a persisted sidecar (still
+    /// valid JSON) fails here instead of panicking a later slice.
+    pub(crate) fn applies_to(&self, text: &str) -> bool {
+        fn ranges_ok(chunks: &[Chunk], text: &str) -> bool {
+            let (mut prev_start, mut prev_end) = (0usize, 0usize);
+            for c in chunks {
+                if c.byte_start > c.byte_end
+                    || c.byte_end > text.len()
+                    || c.byte_start < prev_start
+                    || c.byte_end < prev_end
+                    || !text.is_char_boundary(c.byte_start)
+                    || !text.is_char_boundary(c.byte_end)
+                {
+                    return false;
+                }
+                prev_start = c.byte_start;
+                prev_end = c.byte_end;
+            }
+            true
+        }
+        self.version == CACHED_STRUCTURE_VERSION
+            && self.text_len == text.len()
+            && ranges_ok(&self.chunks, text)
+            && ranges_ok(&self.sub_chunks, text)
+            && self
+                .find_chunks
+                .as_deref()
+                .is_none_or(|f| ranges_ok(f, text))
+    }
+
+    pub(crate) fn approx_bytes(&self) -> usize {
+        self.chunks
+            .iter()
+            .chain(self.sub_chunks.iter())
+            .chain(self.find_chunks.iter().flatten())
+            .map(|c| c.heading.len() + c.breadcrumb.len() + c.preview.len() + 112)
+            .sum()
+    }
+}
+
+/// Cached Markdown-hint structure usable for `text` under `kind_hint`.
+fn md_structure_for<'s>(
+    structure: Option<&'s CachedStructure>,
+    text: &str,
+    kind_hint: Option<&str>,
+) -> Option<&'s CachedStructure> {
+    structure.filter(|s| kind_hint == Some("md") && s.applies_to(text))
 }
 
 fn parse_atx_heading(line: &str) -> Option<(u8, String)> {
@@ -1298,10 +1396,39 @@ pub(crate) fn extract_query_chunks(
     line_offset: usize,
     jump_hint: &JumpHint,
 ) -> String {
-    let profile = DocProfile::analyze(text, kind_hint, true);
-    let kind = profile.kind;
-    let base_chunks = profile.chunks;
-    let sub_chunks = split_for_bm25(text, &base_chunks);
+    extract_query_chunks_with_structure(
+        text,
+        query,
+        budget_bytes,
+        kind_hint,
+        line_offset,
+        jump_hint,
+        None,
+    )
+}
+
+/// `extract_query_chunks` reusing a cached structure built for exactly `text`
+/// with the `md` hint; any mismatch falls back to a fresh analyze.
+pub(crate) fn extract_query_chunks_with_structure(
+    text: &str,
+    query: &str,
+    budget_bytes: usize,
+    kind_hint: Option<&str>,
+    line_offset: usize,
+    jump_hint: &JumpHint,
+    structure: Option<&CachedStructure>,
+) -> String {
+    let structure = md_structure_for(structure, text, kind_hint);
+    let owned_profile;
+    let owned_sub_chunks;
+    let (kind, base_chunks, sub_chunks): (DocKind, &[Chunk], &[Chunk]) = match structure {
+        Some(s) => (s.kind, &s.chunks, &s.sub_chunks),
+        None => {
+            owned_profile = DocProfile::analyze(text, kind_hint, true);
+            owned_sub_chunks = split_for_bm25(text, &owned_profile.chunks);
+            (owned_profile.kind, &owned_profile.chunks, &owned_sub_chunks)
+        }
+    };
     let terms = query_terms(query);
 
     if sub_chunks.is_empty() || terms.is_empty() {
@@ -1309,12 +1436,13 @@ pub(crate) fn extract_query_chunks(
         if budget_bytes > 0 {
             let rem = budget_bytes.saturating_sub(res.len());
             if rem > 0 {
-                res.push_str(&smart_digest(
+                res.push_str(&smart_digest_with_structure(
                     text,
                     rem,
                     kind_hint,
                     line_offset,
                     jump_hint,
+                    structure,
                 ));
             }
             return truncate_utf8_fence_safe(&res, budget_bytes);
@@ -1337,7 +1465,7 @@ pub(crate) fn extract_query_chunks(
     let mut touched: Vec<usize> = Vec::new();
     let mut total_len = 0usize;
 
-    for c in &sub_chunks {
+    for c in sub_chunks {
         let mut body_count = 0usize;
         for_each_bm25_token(&text[c.byte_start..c.byte_end], |tok| {
             body_count += 1;
@@ -1405,7 +1533,7 @@ pub(crate) fn extract_query_chunks(
 
     if scored.is_empty() {
         let header = format!("[no matches for query '{query}' — showing document map]\n");
-        let digest = smart_digest(
+        let digest = smart_digest_with_structure(
             text,
             if budget_bytes == 0 {
                 4096
@@ -1415,6 +1543,7 @@ pub(crate) fn extract_query_chunks(
             kind_hint,
             line_offset,
             jump_hint,
+            structure,
         );
         let out = format!("{header}{digest}");
         return if budget_bytes > 0 {
@@ -1491,7 +1620,7 @@ pub(crate) fn extract_query_chunks(
     }
 
     let rem_space = eff_budget.saturating_sub(out.len() + jump_str.len() + 8);
-    let index_line = format_section_index(&base_chunks, &excluded, line_offset, rem_space);
+    let index_line = format_section_index(base_chunks, &excluded, line_offset, rem_space);
     if !index_line.is_empty() {
         out.push('\n');
         out.push_str(&index_line);
@@ -1508,18 +1637,39 @@ pub(crate) fn extract_query_chunks(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn extract_find_with_breadcrumbs(
     text: &str,
     pattern: &str,
     line_offset: usize,
+) -> Result<String, (i32, String)> {
+    extract_find_with_breadcrumbs_cached(text, pattern, line_offset, None)
+}
+
+/// `--find` with breadcrumbs, reusing the cached no-hint find map when it was
+/// built for exactly `text`; otherwise builds it fresh as before caching.
+pub(crate) fn extract_find_with_breadcrumbs_cached(
+    text: &str,
+    pattern: &str,
+    line_offset: usize,
+    structure: Option<&CachedStructure>,
 ) -> Result<String, (i32, String)> {
     let matcher = RegexMatcherBuilder::new()
         .case_insensitive(true)
         .build(pattern)
         .map_err(|e| (2, format!("fetch --find: invalid regex '{pattern}': {e}")))?;
 
-    let kind = classify_doc(text, None);
-    let chunks = parse_chunks(text, kind);
+    let owned_chunks;
+    let chunks: &[Chunk] = match structure
+        .filter(|s| s.applies_to(text))
+        .and_then(|s| s.find_chunks.as_deref())
+    {
+        Some(f) => f,
+        None => {
+            owned_chunks = parse_chunks(text, classify_doc(text, None));
+            &owned_chunks
+        }
+    };
     let lines: Vec<&str> = text.lines().collect();
     if lines.is_empty() {
         return Ok(format!("[no matches for '{pattern}']"));
@@ -1551,7 +1701,7 @@ pub(crate) fn extract_find_with_breadcrumbs(
         }
         let s = lo + 1 + line_offset;
         let e = hi + 1 + line_offset;
-        if let Some(bc) = find_chunk_breadcrumb(&chunks, lo + 1) {
+        if let Some(bc) = find_chunk_breadcrumb(chunks, lo + 1) {
             out.push_str(&format!("[in: {bc} (L{s}-{e})]\n"));
         } else {
             out.push_str(&format!("[in: L{s}-{e}]\n"));
@@ -2886,11 +3036,74 @@ pub(crate) fn smart_digest_with_policy(
     jump_hint: &JumpHint,
     log_policy: BuildLogPolicy,
 ) -> String {
+    smart_digest_with_policy_and_structure(
+        text,
+        budget_bytes,
+        kind_hint,
+        line_offset,
+        jump_hint,
+        log_policy,
+        None,
+    )
+}
+
+/// `smart_digest` reusing a cached Markdown structure instead of
+/// re-analyzing. For `DocKind::Markdown` every zoom level reads only
+/// `kind`, `chunks`, and `total_lines` from the profile (line signals and
+/// JSON fields are consulted only for BuildLog/Flat/Json), so the synthetic
+/// profile below is exact. Any other kind, hint, or a structure built for
+/// different text falls back to the full analyze.
+pub(crate) fn smart_digest_with_structure(
+    text: &str,
+    budget_bytes: usize,
+    kind_hint: Option<&str>,
+    line_offset: usize,
+    jump_hint: &JumpHint,
+    structure: Option<&CachedStructure>,
+) -> String {
+    smart_digest_with_policy_and_structure(
+        text,
+        budget_bytes,
+        kind_hint,
+        line_offset,
+        jump_hint,
+        BuildLogPolicy {
+            exit_failed: kind_hint == Some("log"),
+            preserve_warnings: false,
+            force_fold_warnings: false,
+        },
+        structure,
+    )
+}
+
+fn smart_digest_with_policy_and_structure(
+    text: &str,
+    budget_bytes: usize,
+    kind_hint: Option<&str>,
+    line_offset: usize,
+    jump_hint: &JumpHint,
+    log_policy: BuildLogPolicy,
+    structure: Option<&CachedStructure>,
+) -> String {
     if budget_bytes == 0 || text.len() <= budget_bytes {
         return text.to_string();
     }
 
-    let profile = DocProfile::analyze(text, kind_hint, true);
+    let profile = match md_structure_for(structure, text, kind_hint) {
+        Some(s) if s.kind == DocKind::Markdown => {
+            let segments = collect_segments(text).0;
+            DocProfile {
+                kind: DocKind::Markdown,
+                total_lines: segments.len().max(1),
+                parsed_json: None,
+                json_parse_attempted: false,
+                line_signals: vec![SIG_UNCOMPUTED; segments.len()],
+                chunks: s.chunks.clone(),
+                segments,
+            }
+        }
+        _ => DocProfile::analyze(text, kind_hint, true),
+    };
     let kind = profile.kind;
     let chunks = &profile.chunks;
     let total_lines = profile.total_lines.max(1);
@@ -3081,6 +3294,115 @@ pub(crate) fn smart_digest_with_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_structure_matches_fresh_query_find_and_digest() {
+        let mut doc = String::from("# Title\n\nIntro about widgets.\n\n");
+        for i in 0..12 {
+            doc.push_str(&format!(
+                "## Section {i}\nWidgets and gizmos in part {i}, with keywordbravo{i} details and filler prose to grow the body.\n\n"
+            ));
+        }
+        let structure = CachedStructure::build_for_cache(&doc);
+        assert!(structure.applies_to(&doc));
+        assert_eq!(structure.kind, DocKind::Markdown);
+
+        let fresh = extract_query_chunks(&doc, "gizmos keywordbravo7", 1200, Some("md"), 0, &JumpHint::None);
+        let cached = extract_query_chunks_with_structure(
+            &doc,
+            "gizmos keywordbravo7",
+            1200,
+            Some("md"),
+            0,
+            &JumpHint::None,
+            Some(&structure),
+        );
+        assert_eq!(cached, fresh);
+
+        let fresh_miss = extract_query_chunks(&doc, "zzznomatch", 900, Some("md"), 0, &JumpHint::None);
+        let cached_miss = extract_query_chunks_with_structure(
+            &doc,
+            "zzznomatch",
+            900,
+            Some("md"),
+            0,
+            &JumpHint::None,
+            Some(&structure),
+        );
+        assert_eq!(cached_miss, fresh_miss);
+
+        let fresh_find = extract_find_with_breadcrumbs(&doc, "gizmos", 0).unwrap();
+        let cached_find = extract_find_with_breadcrumbs_cached(&doc, "gizmos", 0, Some(&structure)).unwrap();
+        assert_eq!(cached_find, fresh_find);
+
+        for budget in [200usize, 700, 1500] {
+            let fresh_digest = smart_digest(&doc, budget, Some("md"), 0, &JumpHint::None);
+            let cached_digest =
+                smart_digest_with_structure(&doc, budget, Some("md"), 0, &JumpHint::None, Some(&structure));
+            assert_eq!(cached_digest, fresh_digest, "budget {budget}");
+        }
+
+        // Serde round-trip (the on-disk sidecar format) keeps it applicable.
+        let json = serde_json::to_string(&structure).unwrap();
+        let back: CachedStructure = serde_json::from_str(&json).unwrap();
+        assert!(back.applies_to(&doc));
+        assert_eq!(back.chunks.len(), structure.chunks.len());
+        assert_eq!(back.sub_chunks.len(), structure.sub_chunks.len());
+    }
+
+    #[test]
+    fn cached_find_uses_no_hint_classification_like_fresh_find() {
+        // Fresh --find classifies with no hint (Code here), while the cached
+        // md-hint analyze lands on another kind: the separate find map must
+        // reproduce the fresh breadcrumbs exactly.
+        let doc = "# Title\n\nIntro alpha_marker prose.\nfn alpha() {\nfn beta() {\nfn gamma() {\nMore alpha_marker prose.\n";
+        let structure = CachedStructure::build_for_cache(doc);
+        let fresh = extract_find_with_breadcrumbs(doc, "alpha_marker", 0).unwrap();
+        let cached = extract_find_with_breadcrumbs_cached(doc, "alpha_marker", 0, Some(&structure)).unwrap();
+        assert_eq!(cached, fresh);
+    }
+
+    #[test]
+    fn cached_structure_rejects_other_text_versions_and_bad_ranges() {
+        let doc = "# A\n\nalpha text\n\n## B\nbeta gizmo text\n\n## C\ngamma\n";
+        let structure = CachedStructure::build_for_cache(doc);
+        assert!(structure.applies_to(doc));
+
+        // Different text (e.g. a --section substring): never applied.
+        assert!(!structure.applies_to(&doc[..doc.len() - 3]));
+        let other = doc.replace("gamma", "GAMMA!");
+        assert!(!structure.applies_to(&other));
+
+        let mut wrong_version = structure.clone();
+        wrong_version.version = CACHED_STRUCTURE_VERSION + 1;
+        assert!(!wrong_version.applies_to(doc));
+
+        let mut out_of_bounds = structure.clone();
+        out_of_bounds.sub_chunks.last_mut().unwrap().byte_end = doc.len() + 5;
+        assert!(!out_of_bounds.applies_to(doc));
+        // Consumers fall back to the fresh path instead of slicing past the end.
+        let fresh = extract_query_chunks(doc, "gizmo", 600, Some("md"), 0, &JumpHint::None);
+        let guarded = extract_query_chunks_with_structure(
+            doc,
+            "gizmo",
+            600,
+            Some("md"),
+            0,
+            &JumpHint::None,
+            Some(&out_of_bounds),
+        );
+        assert_eq!(guarded, fresh);
+
+        let multibyte = "# Ünïcödé\n\n## Ä\nätext\n\n## Ö\nötext\n";
+        let mut split_char = CachedStructure::build_for_cache(multibyte);
+        split_char.chunks[0].byte_end = 3; // inside 'Ü'
+        assert!(!split_char.applies_to(multibyte));
+
+        // Non-md hint never uses the md-hint structure.
+        let plain = smart_digest(doc, 40, None, 0, &JumpHint::None);
+        let with_struct = smart_digest_with_structure(doc, 40, None, 0, &JumpHint::None, Some(&structure));
+        assert_eq!(with_struct, plain);
+    }
 
     #[test]
     fn fence_tracker_ignores_hashes_inside_code_and_closes_cut_fences() {

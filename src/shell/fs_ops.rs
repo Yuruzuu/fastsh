@@ -18,8 +18,8 @@ use crate::workspace_cache;
 
 use super::fence::{
     blocked_root_err, canonicalize_clean, check_path_within_clean_root, check_path_within_root,
-    is_reparse_or_symlink, normalize_lexical_components, path_starts_with_ci, paths_equal_ci,
-    raw_implies_dir_target, raw_trailing_dot_or_space_component, resolve_arg_path,
+    is_null_device, is_reparse_or_symlink, normalize_lexical_components, path_starts_with_ci,
+    paths_equal_ci, raw_implies_dir_target, raw_trailing_dot_or_space_component, resolve_arg_path,
     validate_safe_write_path_components, ExecCtx, PathAccess,
 };
 use super::ExecStats;
@@ -230,6 +230,10 @@ pub(crate) fn read_text_inputs(
                 return Err(2);
             }
             Arc::new(buf)
+        } else if is_null_device(&f) {
+            // `/dev/null` / `NUL` is a virtual empty file: never joined onto
+            // `cwd`, fenced by `--root`, or `symlink_metadata`-probed.
+            Arc::new(Vec::new())
         } else {
             let full = match ctx.resolve_path(cwd, &f, PathAccess::Read) {
                 Ok(p) => p,
@@ -388,7 +392,13 @@ pub(super) fn run_ls_sync(
         match fs::metadata(&resolved) {
             Ok(meta) => {
                 if opts.dir_only || !meta.is_dir() {
-                    files.push((t.clone(), resolved, meta));
+                    // Explicit operands use following metadata, so symlink
+                    // detection still needs its own lookup (few operands).
+                    let is_sym = (opts.long || opts.classify)
+                        && fs::symlink_metadata(&resolved)
+                            .map(|sm| is_reparse_or_symlink(&sm))
+                            .unwrap_or(false);
+                    files.push((t.clone(), resolved, meta, is_sym));
                 } else {
                     dirs.push((t.clone(), resolved));
                 }
@@ -400,10 +410,11 @@ pub(super) fn run_ls_sync(
         }
     }
 
+    let fmt = LsFmt::new();
     if !files.is_empty() {
         sort_ls_entries(&mut files, opts);
-        for (name, path, meta) in &files {
-            format_ls_entry(&mut out, name, path, meta, opts);
+        for (name, _path, meta, is_sym) in &files {
+            format_ls_entry(&mut out, name, meta, *is_sym, opts, &fmt);
         }
     }
 
@@ -422,11 +433,38 @@ pub(super) fn run_ls_sync(
             opts,
             show_headers,
             &mut visited,
+            ctx,
+            &fmt,
         );
     }
 
     Ok((exit_code, out, err))
 }
+
+/// Per-invocation `ls -l` constants, computed once instead of per entry.
+struct LsFmt {
+    owner: String,
+    now_secs: i64,
+}
+
+impl LsFmt {
+    fn new() -> Self {
+        // Whitespace in a Windows account name (e.g. `Jane Doe`) would shift
+        // `awk '{print $5}'` off the size column, so fold it to `_`.
+        let owner = std::env::var("USERNAME")
+            .ok()
+            .map(|u| u.trim().replace(char::is_whitespace, "_"))
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| "user".to_string());
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        Self { owner, now_secs }
+    }
+}
+
+type LsEntry = (String, PathBuf, fs::Metadata, bool);
 
 #[allow(clippy::too_many_arguments)]
 fn list_dir_recursive(
@@ -438,6 +476,8 @@ fn list_dir_recursive(
     opts: LsOpts,
     show_header: bool,
     visited: &mut HashSet<PathBuf>,
+    ctx: &ExecCtx,
+    fmt: &LsFmt,
 ) {
     if opts.recursive {
         if let Ok(canon) = canonicalize_clean(dir_path) {
@@ -459,14 +499,21 @@ fn list_dir_recursive(
         }
     };
 
-    let mut entries = Vec::new();
+    let mut entries: Vec<LsEntry> = Vec::new();
     if opts.all && !opts.almost_all {
+        let dot_is_sym = |p: &Path| {
+            fs::symlink_metadata(p)
+                .map(|sm| is_reparse_or_symlink(&sm))
+                .unwrap_or(false)
+        };
         if let Ok(m) = fs::metadata(dir_path) {
-            entries.push((".".to_string(), dir_path.to_path_buf(), m));
+            let is_sym = dot_is_sym(dir_path);
+            entries.push((".".to_string(), dir_path.to_path_buf(), m, is_sym));
         }
         if let Some(parent) = dir_path.parent() {
             if let Ok(m) = fs::metadata(parent) {
-                entries.push(("..".to_string(), parent.to_path_buf(), m));
+                let is_sym = dot_is_sym(parent);
+                entries.push(("..".to_string(), parent.to_path_buf(), m, is_sym));
             }
         }
     }
@@ -477,15 +524,28 @@ fn list_dir_recursive(
             continue;
         }
         if let Ok(meta) = entry.metadata() {
-            entries.push((name, entry.path(), meta));
+            // `DirEntry::metadata` does not traverse symlinks, so symlink and
+            // reparse detection reuse the already-fetched metadata.
+            let is_sym = is_reparse_or_symlink(&meta);
+            entries.push((name, entry.path(), meta, is_sym));
         }
     }
 
     sort_ls_entries(&mut entries, opts);
     let mut subdirs = Vec::new();
-    for (name, path, meta) in &entries {
-        format_ls_entry(out, name, path, meta, opts);
+    for (name, path, meta, is_sym) in &entries {
+        format_ls_entry(out, name, meta, *is_sym, opts, fmt);
         if opts.recursive && meta.is_dir() && name != "." && name != ".." {
+            // Never descend through junctions/symlinks (cycles, root escape),
+            // and keep every recursed directory inside `--root`.
+            if *is_sym {
+                continue;
+            }
+            if let Some(root_dir) = ctx.root.as_deref() {
+                if check_path_within_clean_root(root_dir, path, PathAccess::Read).is_err() {
+                    continue;
+                }
+            }
             let sub_disp = if display == "." {
                 name.clone()
             } else {
@@ -497,11 +557,26 @@ fn list_dir_recursive(
 
     for (sub_disp, sub_path) in subdirs {
         out.push('\n');
-        list_dir_recursive(out, err, exit_code, &sub_disp, &sub_path, opts, true, visited);
+        list_dir_recursive(
+            out, err, exit_code, &sub_disp, &sub_path, opts, true, visited, ctx, fmt,
+        );
     }
 }
 
-fn sort_ls_entries(entries: &mut [(String, PathBuf, fs::Metadata)], opts: LsOpts) {
+/// ASCII case-insensitive byte compare with no allocation. Byte-identical to
+/// comparing `to_ascii_lowercase()` copies because ASCII folding is per-byte.
+pub(super) fn cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    for (x, y) in a.iter().zip(b) {
+        let (x, y) = (x.to_ascii_lowercase(), y.to_ascii_lowercase());
+        if x != y {
+            return x.cmp(&y);
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn sort_ls_entries(entries: &mut [LsEntry], opts: LsOpts) {
     entries.sort_by(|a, b| {
         let ord = if opts.sort_size {
             b.2.len().cmp(&a.2.len()).then_with(|| a.0.cmp(&b.0))
@@ -510,7 +585,7 @@ fn sort_ls_entries(entries: &mut [(String, PathBuf, fs::Metadata)], opts: LsOpts
             let tb = b.2.modified().unwrap_or(UNIX_EPOCH);
             tb.cmp(&ta).then_with(|| a.0.cmp(&b.0))
         } else {
-            a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase())
+            cmp_ascii_ci(&a.0, &b.0)
         };
         if opts.reverse { ord.reverse() } else { ord }
     });
@@ -539,11 +614,15 @@ fn ls_is_executable(name: &str, meta: &fs::Metadata) -> bool {
     }
 }
 
-fn format_ls_entry(out: &mut String, name: &str, path: &Path, meta: &fs::Metadata, opts: LsOpts) {
-    let is_sym = (opts.long || opts.classify)
-        && fs::symlink_metadata(path)
-            .map(|sm| is_reparse_or_symlink(&sm))
-            .unwrap_or(false);
+fn format_ls_entry(
+    out: &mut String,
+    name: &str,
+    meta: &fs::Metadata,
+    entry_is_sym: bool,
+    opts: LsOpts,
+    fmt: &LsFmt,
+) {
+    let is_sym = (opts.long || opts.classify) && entry_is_sym;
     let suffix = if opts.classify {
         if is_sym {
             "@"
@@ -584,9 +663,14 @@ fn format_ls_entry(out: &mut String, name: &str, path: &Path, meta: &fs::Metadat
     let mtime = meta
         .modified()
         .ok()
-        .map(format_system_time)
-        .unwrap_or_else(|| "---- -- -- --:--".to_string());
-    out.push_str(&format!("{kind}{ro}{ro}{ro} {size_str:>8} {mtime} {name}{suffix}\n"));
+        .map(|st| format_ls_mtime(st, fmt.now_secs))
+        .unwrap_or_else(|| "??? ?? ??:??".to_string());
+    // GNU field order: perms, links, owner, group, size, mtime, name — so
+    // `awk '{print $5}'` reads the size exactly like on Linux.
+    let owner = &fmt.owner;
+    out.push_str(&format!(
+        "{kind}{ro}{ro}{ro} 1 {owner} group {size_str:>8} {mtime} {name}{suffix}\n"
+    ));
 }
 
 fn format_human_size(bytes: u64) -> String {
@@ -625,10 +709,25 @@ pub(crate) fn utc_ymdhms_from_secs(secs: i64) -> (i64, i64, i64, i64, i64, i64) 
     (y, m, d, hour, min, sec)
 }
 
-fn format_system_time(st: SystemTime) -> String {
-    let secs = st.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
-    let (y, m, d, hour, min, _) = utc_ymdhms_from_secs(secs);
-    format!("{y:04}-{m:02}-{d:02} {hour:02}:{min:02}")
+const MONTH_ABBR: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// GNU `ls -l` local mtime: `Mon DD HH:MM` within the last ~6 months,
+/// otherwise `Mon DD  YYYY` (also for timestamps in the future).
+fn format_ls_mtime(st: SystemTime, now_secs: i64) -> String {
+    let secs = match st.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => -(e.duration().as_secs() as i64),
+    };
+    let (y, m, d, hour, min, ..) = crate::builtins_text::local_ymdhms_from_secs(secs);
+    let mon = MONTH_ABBR[(m as usize).clamp(1, 12) - 1];
+    const SIX_MONTHS_SECS: i64 = 31_556_952 / 2;
+    if secs <= now_secs && now_secs - secs < SIX_MONTHS_SECS {
+        format!("{mon} {d:>2} {hour:02}:{min:02}")
+    } else {
+        format!("{mon} {d:>2} {y:>5}")
+    }
 }
 
 // ============================================================================
@@ -694,6 +793,10 @@ pub(super) fn run_cat_sync(
     let mut prev_blank = false;
 
     for path_str in files {
+        if is_null_device(&path_str) {
+            // Virtual empty file: contributes no bytes and no lines.
+            continue;
+        }
         if !number_all && !number_nonblank && !squeeze_blank {
             if path_str == "-" {
                 if let Err(e) = stdin.clone().pipe_to_sender(stdout.clone()) {
@@ -1042,6 +1145,8 @@ pub(super) fn run_head_or_tail_sync(
         let mut wrote_header = false;
         let mut reader: Box<dyn BufRead> = if path_str == "-" {
             Box::new(BufReader::with_capacity(64 * 1024, PipeReadAdapter(stdin.clone())))
+        } else if is_null_device(path_str) {
+            Box::new(io::empty())
         } else {
             let full = match ctx.resolve_path(cwd, path_str, PathAccess::Read) {
                 Ok(p) => p,
@@ -1339,6 +1444,9 @@ pub(super) fn run_wc_sync(
                             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                                 return Err("wc: aborted".to_string());
                             }
+                            if is_null_device(f) {
+                                return Ok(WcCounts::default());
+                            }
                             let full = ctx.resolve_path(cwd, f, PathAccess::Read)?;
                             count_wc_file(
                                 &full,
@@ -1401,6 +1509,8 @@ pub(super) fn run_wc_sync(
                         continue;
                     }
                 }
+            } else if is_null_device(f) {
+                WcCounts::default()
             } else {
                 let full = match ctx.resolve_path(cwd, f, PathAccess::Read) {
                     Ok(p) => p,
@@ -2524,5 +2634,150 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
 impl ShellCommand for GuardedMvCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         exec_blocking_fs_mut(context, &self.ctx, run_mv_sync)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fastsh_fsops_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn cmp_ascii_ci_matches_lowercase_copy_compare() {
+        let cases = [
+            ("abc", "ABD"),
+            ("ABC", "abc"),
+            ("a", "AB"),
+            ("Zeta", "alpha"),
+            ("_x", "Ax"),
+            ("", "a"),
+            ("\u{e9}a", "\u{c9}a"),
+        ];
+        for (a, b) in cases {
+            assert_eq!(
+                cmp_ascii_ci(a, b),
+                a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()),
+                "{a:?} vs {b:?}"
+            );
+            assert_eq!(
+                cmp_ascii_ci(b, a),
+                b.to_ascii_lowercase().cmp(&a.to_ascii_lowercase()),
+                "{b:?} vs {a:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ls_mtime_uses_gnu_recent_and_old_layouts() {
+        let now = 1_800_000_000i64;
+        let recent = UNIX_EPOCH + std::time::Duration::from_secs((now - 3_600) as u64);
+        let s = format_ls_mtime(recent, now);
+        let parts: Vec<&str> = s.split_whitespace().collect();
+        assert_eq!(parts.len(), 3, "{s}");
+        assert!(MONTH_ABBR.contains(&parts[0]), "{s}");
+        assert!(parts[2].contains(':'), "recent mtime shows HH:MM: {s}");
+
+        let old = UNIX_EPOCH + std::time::Duration::from_secs((now - 400 * 86_400) as u64);
+        let s_old = format_ls_mtime(old, now);
+        let parts_old: Vec<&str> = s_old.split_whitespace().collect();
+        assert_eq!(parts_old.len(), 3, "{s_old}");
+        assert_eq!(parts_old[2].len(), 4, "old mtime shows year: {s_old}");
+        assert!(parts_old[2].chars().all(|c| c.is_ascii_digit()), "{s_old}");
+
+        let future = UNIX_EPOCH + std::time::Duration::from_secs((now + 86_400) as u64);
+        assert!(!format_ls_mtime(future, now).contains(':'));
+    }
+
+    #[tokio::test]
+    async fn ls_long_puts_size_in_gnu_field_five() {
+        let dir = temp_dir("ls_long");
+        fs::write(dir.join("sized.txt"), "12345").unwrap();
+        let cwd_s = dir.to_string_lossy().into_owned();
+        let r = crate::shell::run_command("ls -l sized.txt", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        let fields: Vec<&str> = r.stdout.split_whitespace().collect();
+        assert_eq!(fields.len(), 9, "GNU 9-column layout: {}", r.stdout);
+        assert!(fields[0].starts_with('-'), "{}", r.stdout);
+        assert_eq!(fields[1], "1");
+        assert_eq!(fields[3], "group");
+        assert_eq!(fields[4], "5", "size column: {}", r.stdout);
+        assert_eq!(fields[8], "sized.txt");
+
+        let r_awk = crate::shell::run_command("ls -l sized.txt | awk '{print $5}'", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r_awk.stdout.trim(), "5", "{}", r_awk.stderr);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ls_recursive_lists_nested_dirs_under_root() {
+        let dir = temp_dir("ls_rec");
+        fs::create_dir_all(dir.join("a").join("b")).unwrap();
+        fs::write(dir.join("a").join("b").join("leaf.txt"), "x").unwrap();
+        let cwd_s = dir.to_string_lossy().into_owned();
+        let r = crate::shell::run_command_with_root("ls -R", Some(&cwd_s), None, Some(&dir))
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert!(r.stdout.contains("a/b:"), "{}", r.stdout);
+        assert!(r.stdout.contains("leaf.txt"), "{}", r.stdout);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn text_inputs_treat_dev_null_as_empty_file() {
+        let dir = temp_dir("devnull_inputs");
+        fs::write(dir.join("f.txt"), "b\na\n").unwrap();
+        let cwd_s = dir.to_string_lossy().into_owned();
+        let r_wc = crate::shell::run_command("wc -l /dev/null", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r_wc.exit_code, 0, "{}", r_wc.stderr);
+        assert_eq!(r_wc.stdout.split_whitespace().next(), Some("0"), "{}", r_wc.stdout);
+        let r_wc2 = crate::shell::run_command("wc -l f.txt NUL", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r_wc2.exit_code, 0, "{}", r_wc2.stderr);
+        assert!(r_wc2.stdout.contains("NUL"), "{}", r_wc2.stdout);
+        let r_cat = crate::shell::run_command("cat f.txt /dev/null", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r_cat.exit_code, 0, "{}", r_cat.stderr);
+        assert_eq!(r_cat.stdout, "b\na\n");
+        for cmd in [
+            "sort /dev/null",
+            "sort NUL",
+            "uniq /dev/null",
+            "sed -n p /dev/null",
+            "cat /dev/null",
+            "cat -n /dev/null",
+            "head -n 1 /dev/null",
+            "tail -n 1 /dev/null",
+        ] {
+            let r = crate::shell::run_command(cmd, Some(&cwd_s), None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert!(r.stdout.is_empty(), "{cmd}: {}", r.stdout);
+            assert!(r.stderr.is_empty(), "{cmd}: {}", r.stderr);
+        }
+        let r = crate::shell::run_command("sort f.txt /dev/null", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert_eq!(r.stdout, "a\nb\n");
+        // Under `--root`, the null device is never joined onto cwd or fenced.
+        let r_root = crate::shell::run_command_with_root("sort /dev/null", Some(&cwd_s), None, Some(&dir))
+            .await
+            .unwrap();
+        assert_eq!(r_root.exit_code, 0, "{}", r_root.stderr);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

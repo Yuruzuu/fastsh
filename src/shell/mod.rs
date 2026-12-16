@@ -200,6 +200,7 @@ pub struct BatchJob {
     pub timeout_ms: Option<u64>,
     pub after: Vec<String>,
     pub after_any: Vec<String>,
+    pub reserve_output_bytes: Option<usize>,
 }
 
 /// Result of a `run_batch` execution.
@@ -571,6 +572,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
             BatchJob {
                 id: Some("step2".into()),
@@ -579,6 +581,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec!["step1".into()],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
             BatchJob {
                 id: Some("failer".into()),
@@ -587,6 +590,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
             BatchJob {
                 id: Some("skipped_dep".into()),
@@ -595,6 +599,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec!["failer".into()],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
         ];
         let out = run_batch_with_opts(jobs, Some(4), None, false).await;
@@ -988,6 +993,7 @@ mod tests {
             timeout_ms: None,
             after: vec![],
             after_any: vec![],
+            reserve_output_bytes: None,
         }];
         let bad_out = run_batch_with_opts(bad_dag, None, None, false).await;
         assert!(bad_out.results[0].is_err());
@@ -1000,6 +1006,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
             BatchJob {
                 id: Some("foo".into()),
@@ -1008,6 +1015,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
         ];
         let dup_out = run_batch_with_opts(dup_dag, None, None, false).await;
@@ -1021,6 +1029,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
             BatchJob {
                 id: Some("cleanup".into()),
@@ -1029,6 +1038,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec!["bad".into()],
+                reserve_output_bytes: None,
             },
         ];
         let ff_out = run_batch_with_opts(fail_fast_dag, Some(2), None, true).await;
@@ -1388,6 +1398,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
             BatchJob {
                 id: Some("b".into()),
@@ -1396,6 +1407,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec!["a".into()],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
         ];
         let batch_res = run_batch_with_root(jobs, Some(2), Some(&base)).await;
@@ -1479,6 +1491,7 @@ mod tests {
                     timeout_ms: None,
                     after: vec![],
                     after_any: vec![],
+                    reserve_output_bytes: None,
                 },
                 BatchJob {
                     id: Some("b".into()),
@@ -1487,6 +1500,7 @@ mod tests {
                     timeout_ms: None,
                     after: vec!["a".into()],
                     after_any: vec![],
+                    reserve_output_bytes: None,
                 },
             ],
             Some(2),
@@ -2409,6 +2423,9 @@ mod tests {
             r#"ls "//server/share/""#
         );
         assert_eq!(preprocess_command(r#"echo "\\""#), r#"echo "\\""#);
+        // Double-quoted `\\` emits one `\` unless the next char would pair with it in deno
+        assert_eq!(preprocess_command(r#"echo "a\\b""#), r#"echo "a\b""#);
+        assert_eq!(preprocess_command(r#"echo "a\\\(b""#), r#"echo "a\\\(b""#);
         assert_eq!(preprocess_command(r#"cat \\?\C:\foo"#), r#"cat \\?\C:\foo"#);
         assert_eq!(preprocess_command("sed /a/d file.txt"), "sed /a/d file.txt");
         assert_eq!(
@@ -4424,6 +4441,7 @@ mod tests {
                     cwd: None,
                     after: vec![],
                     after_any: vec![],
+                    reserve_output_bytes: None,
                     timeout_ms: Some(5_000),
                 },
                 BatchJob {
@@ -4432,6 +4450,7 @@ mod tests {
                     cwd: None,
                     after: vec!["a".into()],
                     after_any: vec![],
+                    reserve_output_bytes: None,
                     timeout_ms: Some(5_000),
                 },
                 BatchJob {
@@ -4440,6 +4459,7 @@ mod tests {
                     cwd: None,
                     after: vec!["b".into()],
                     after_any: vec![],
+                    reserve_output_bytes: None,
                     timeout_ms: Some(5_000),
                 },
                 BatchJob {
@@ -4448,6 +4468,7 @@ mod tests {
                     cwd: None,
                     after: vec![],
                     after_any: vec!["b".into()],
+                    reserve_output_bytes: None,
                     timeout_ms: Some(5_000),
                 },
             ],
@@ -4706,6 +4727,100 @@ mod tests {
             .unwrap();
         assert_eq!(r_dbl_bs.exit_code, 0, "stderr={}", r_dbl_bs.stderr);
         assert!(r_dbl_bs.stdout.ends_with("hi"), "stdout={:?}", r_dbl_bs.stdout);
+    }
+
+    #[tokio::test]
+    async fn double_quoted_backslash_escapes_preserve_parens_and_tilde_issue95() {
+        // Exact Issue #95 `echo` / `printf` repros and double-backslash collapsing
+        let cases = [
+            (r#"echo "drop\(close\(""#, "drop\\(close\\(\n"),
+            (r#"echo "\(\)\~""#, "\\(\\)\\~\n"),
+            (r#"printf '%s' "\~""#, "\\~"),
+            (r#"printf '%s' "\~foo""#, "\\~foo"),
+            (r#"printf '%s' "a\\(b\\)c\\~d""#, "a\\(b\\)c\\~d"),
+            // Nested & compound contexts
+            (
+                r#"printf '%s' $(printf '%s' "drop\(close\)")"#,
+                "drop\\(close\\)",
+            ),
+            (
+                r#"printf '%s' "$(printf '%s' "drop\(close\)")""#,
+                "drop\\(close\\)",
+            ),
+            (
+                r#"printf '%s' "${FASTSH_UNSET_95:-a\(b\)c\~d}""#,
+                "a\\(b\\)c\\~d",
+            ),
+            // Unquoted `\(`, `\)`, `\~` still strip their backslash per POSIX
+            (r#"printf '%s' \( \) \~"#, "()~"),
+            // Double-quoted POSIX specials (`\"`, `\$`, `` \` ``) still unescape
+            (r#"printf '%s' "\"\$x\`""#, "\"$x`"),
+            // `\\` collapses to one backslash, including before an escaped paren / tilde
+            (r#"printf '%s' "a\\b""#, "a\\b"),
+            (r#"printf '%s' "a\\\\b""#, "a\\\\b"),
+            (r#"printf '%s' "a\\\(b""#, "a\\\\(b"),
+            (r#"printf '%s' "a\\\~b""#, "a\\\\~b"),
+            (r#"printf '%s' "a\\\\(b""#, "a\\\\(b"),
+            (r#"printf '%s' "a\\\'b""#, "a\\\\'b"),
+            // Backtick bodies inside double quotes are unquoted command lists
+            (r#"printf '%s' "`printf '%s' \(`""#, "("),
+            (r#"printf '%s' "`printf '%s' \)\~`""#, ")~"),
+            (r#"printf '%s' "x`printf '%s' "a\(b"`y""#, "xa\\(by"),
+        ];
+        for (cmd, expected) in cases {
+            let res = run_command(cmd, None, Some(5_000)).await.unwrap();
+            assert_eq!(res.exit_code, 0, "cmd={cmd:?} stderr={}", res.stderr);
+            assert_eq!(res.stdout, expected, "cmd={cmd:?}");
+        }
+
+        // Full ASCII non-special punctuation & letter sweep inside double quotes
+        let sweep = "()[]{}+*?^.|/!@#%&-=:;,<>~'aAbBnNrRtT";
+        for ch in sweep.chars() {
+            let cmd = format!(r#"printf '%s' "\{ch}""#);
+            let expected = format!(r#"\{ch}"#);
+            let res = run_command(&cmd, None, Some(5_000)).await.unwrap();
+            assert_eq!(res.exit_code, 0, "ch={ch:?} stderr={}", res.stderr);
+            assert_eq!(res.stdout, expected, "ch={ch:?}");
+        }
+
+        // Real-world `rg` repro (both direct built-in fast path and piped LocalSet path)
+        let dir = std::env::temp_dir().join(format!("fastsh_issue95_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cwd_s = dir.to_string_lossy().to_string();
+        fs::write(
+            dir.join("sample.rs"),
+            "fn drop() {}\nlet _ = drop(x);\nlet _ = close(y);\nother()\n",
+        )
+        .unwrap();
+
+        let r_rg = run_command(
+            r#"rg -n "fn drop|drop\(|close\(" sample.rs"#,
+            Some(&cwd_s),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_rg.exit_code, 0, "stderr={}", r_rg.stderr);
+        assert!(r_rg.stdout.contains("1:fn drop() {}"), "stdout={:?}", r_rg.stdout);
+        assert!(r_rg.stdout.contains("2:let _ = drop(x);"), "stdout={:?}", r_rg.stdout);
+        assert!(r_rg.stdout.contains("3:let _ = close(y);"), "stdout={:?}", r_rg.stdout);
+        assert!(!r_rg.stdout.contains("other()"), "stdout={:?}", r_rg.stdout);
+
+        let r_pipe = run_command(
+            r#"cat sample.rs | rg "fn drop|drop\(|close\(""#,
+            Some(&cwd_s),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_pipe.exit_code, 0, "stderr={}", r_pipe.stderr);
+        assert!(r_pipe.stdout.contains("fn drop() {}"), "stdout={:?}", r_pipe.stdout);
+        assert!(r_pipe.stdout.contains("let _ = drop(x);"), "stdout={:?}", r_pipe.stdout);
+        assert!(r_pipe.stdout.contains("let _ = close(y);"), "stdout={:?}", r_pipe.stdout);
+        assert!(!r_pipe.stdout.contains("other()"), "stdout={:?}", r_pipe.stdout);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -5161,5 +5276,385 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preprocess_preserves_regex_and_script_patterns_while_rewriting_paths() {
+        // Pattern / script / program positions must keep drive-like and UNC-like tokens verbatim,
+        // while file paths, -f/--file paths, redirect targets, and `echo` keep existing rewrites.
+        assert_eq!(
+            preprocess_command(r#"rg "s:\d+" C:\dir\f.txt"#),
+            r#"rg "s:\d+" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg "s:\d+" "C:\My Dir\f.txt""#),
+            r#"rg "s:\d+" "C:/My Dir/f.txt""#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg --regexp="x:\w+" C:\dir\f.txt"#),
+            r#"rg --regexp="x:\w+" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg -e "s:\d+" -e "k:\s+" C:\dir\f.txt"#),
+            r#"rg -e "s:\d+" -e "k:\s+" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg -ne"s:\d+" C:\dir\f.txt"#),
+            r#"rg -ne"s:\d+" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg -E utf-8 "s:\d+" C:\dir\f.txt"#),
+            r#"rg -E utf-8 "s:\d+" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"grep -E "s:\d+" C:\dir\f.txt"#),
+            r#"grep -E "s:\d+" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"grep -nE "s:\d+" C:\dir\f.txt"#),
+            r#"grep -nE "s:\d+" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg -- "s:\d+" C:\dir\f.txt"#),
+            r#"rg -- "s:\d+" C:/dir/f.txt"#
+        );
+        let unc_out = preprocess_command(r#"rg "\\srv\share" \\srv\share\f.txt"#);
+        assert!(
+            !unc_out.contains("\"//srv"),
+            "pattern must not be UNC-rewritten: {unc_out}"
+        );
+        assert!(
+            unc_out.ends_with(" //srv/share/f.txt"),
+            "file path must still be rewritten: {unc_out}"
+        );
+        assert_eq!(
+            preprocess_command(r#"rg -f C:\pats.txt C:\dir\f.txt"#),
+            r#"rg -f C:/pats.txt C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg --file=C:\pats.txt C:\dir\f.txt"#),
+            r#"rg --file=C:/pats.txt C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg "s:\d+" > C:\out.txt"#),
+            r#"rg "s:\d+" > C:/out.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg > C:\out.txt "s:\d+" C:\dir\f.txt"#),
+            r#"rg > C:/out.txt "s:\d+" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"sed -E "s/key=s:\d+/hit/" C:\dir\f.txt"#),
+            r#"sed -E "s/key=s:\d+/hit/" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"sed -i '' "s/key=s:\d+/hit/" C:\dir\f.txt"#),
+            r#"sed -i '' "s/key=s:\d+/hit/" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"sed -i.bak "s/key=s:\d+/hit/" C:\dir\f.txt"#),
+            r#"sed -i.bak "s/key=s:\d+/hit/" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"sed --expression="s/key=s:\d+/hit/" C:\dir\f.txt"#),
+            r#"sed --expression="s/key=s:\d+/hit/" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"sed -ne"s/key=s:\d+/hit/p" C:\dir\f.txt"#),
+            r#"sed -ne"s/key=s:\d+/hit/p" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"sed -f C:\script.sed C:\dir\f.txt"#),
+            r#"sed -f C:/script.sed C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"sed "s/k:\d+/x/" C:\dir\f.txt"#),
+            r#"sed "s/k:\d+/x/" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"awk "/key=s:\d+/ {print}" C:\dir\f.txt"#),
+            r#"awk "/key=s:\d+/ {print}" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"awk '/key=s:\d+/ {print}' C:\dir\f.txt"#),
+            r#"awk '/key=s:\d+/ {print}' C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"awk -f C:\prog.awk C:\dir\f.txt"#),
+            r#"awk -f C:/prog.awk C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"echo "it's F:\a\b""#),
+            r#"echo "it's F:/a/b""#
+        );
+
+        // Unquoted `$(...)` occupying pattern / script / program positions must still advance
+        // lex state so following file path arguments keep normal path rewriting.
+        assert_eq!(
+            preprocess_command(r#"rg $(cat pat.txt) C:\logs\a.log"#),
+            r#"rg $(cat pat.txt) C:/logs/a.log"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg -e$(cat p) C:\dir\f.txt"#),
+            r#"rg -e$(cat p) C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg --regexp=$(cat p) C:\dir\f.txt"#),
+            r#"rg --regexp=$(cat p) C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"grep -A$(echo 2) "s:\d" C:\dir\f.txt"#),
+            r#"grep -A$(echo 2) "s:\d" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"grep -n $(echo foo) "C:\My Dir\f.txt""#),
+            r#"grep -n $(echo foo) "C:/My Dir/f.txt""#
+        );
+        assert_eq!(
+            preprocess_command(r#"sed $(echo s/a/b/) C:\dir\f.txt"#),
+            r#"sed $(echo s/a/b/) C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"awk $(echo 1) C:\dir\f.txt"#),
+            r#"awk $(echo 1) C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg $(cat p) /c/logs/a.log"#),
+            r#"rg $(cat p) C:/logs/a.log"#
+        );
+    }
+
+    #[test]
+    fn unquoted_substitution_resumes_the_outer_word_and_path_policy() {
+        for word in [
+            r#"$(printf pre)"s:\d+""#,
+            r#"$(printf p)$(printf re)"s:\d+""#,
+            r#"pre$(printf f)'ix'"s:\d+""#,
+            r#"-e$(printf pre)"s:\d+""#,
+            r#"--regexp=$(printf pre)"s:\d+""#,
+        ] {
+            assert_eq!(
+                preprocess_command(&format!(r#"rg {word} C:\dir\f.txt"#)),
+                format!("rg {word} C:/dir/f.txt")
+            );
+        }
+        assert_eq!(
+            preprocess_command(r#"rg -g$(printf my).rs "s:\d+" C:\logs\a.rs"#),
+            r#"rg -g$(printf my).rs "s:\d+" C:/logs/a.rs"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg $(cat $(printf C:\p.txt))"s:\d+" > C:\out.txt"#),
+            r#"rg $(cat $(printf C:/p.txt))"s:\d+" > C:/out.txt"#
+        );
+    }
+
+    #[tokio::test]
+    async fn regex_and_script_patterns_execute_without_windows_path_corruption() {
+        let cases: &[(&str, i32, &str)] = &[
+            (r#"echo pres:123 | rg $(printf pre)"s:\d+""#, 0, "pres:123"),
+            (r#"echo preS:/ddd | rg $(printf pre)"s:\d+""#, 1, ""),
+            (r#"echo "s:123" | rg -g$(printf my).rs "s:\d+""#, 0, "s:123"),
+            (r#"echo "s:123" | rg "s:\d+""#, 0, "s:123"),
+            (r#"echo "S:/ddd" | rg "s:\d+""#, 1, ""),
+            (r#"echo "s:123" | grep -E "s:\d+""#, 0, "s:123"),
+            (r#"echo "s:123" | rg -E utf-8 "s:\d+""#, 0, "s:123"),
+            (r#"echo "s:123" | rg -ne"s:\d+""#, 0, "1:s:123"),
+            (r#"echo "key=s:123" | sed -E "s/key=s:\d+/hit/""#, 0, "hit"),
+            (r#"echo "key=s:123" | awk "/key=s:\d+/ {print}""#, 0, "key=s:123"),
+        ];
+        for (cmd, want_code, want_out) in cases {
+            let res = run_command(cmd, None, Some(5_000))
+                .await
+                .unwrap_or_else(|e| panic!("cmd failed `{cmd}`: {e}"));
+            assert_eq!(
+                res.exit_code, *want_code,
+                "exit code mismatch for `{cmd}`: stdout={:?} stderr={:?}",
+                res.stdout, res.stderr
+            );
+            assert_eq!(
+                res.stdout.trim(),
+                *want_out,
+                "stdout mismatch for `{cmd}`: stderr={:?}",
+                res.stderr
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn v150_security_heredoc_dev_null_gnu_and_jq_regressions() {
+        let base = std::env::temp_dir().join(format!("fastsh_v150_integ_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let outside = base.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "TOP_SECRET_150\n").unwrap();
+        fs::write(root.join("sample.txt"), "alpha\nbeta\n").unwrap();
+        fs::write(root.join("data.json"), "{\"id\":7,\"name\":\"fastsh\"}\n").unwrap();
+        let root_s = root.to_string_lossy().to_string();
+        let out_fwd = outside.to_string_lossy().replace('\\', "/");
+
+        // 1. #99 #1: --root blocks command substitution inside ${...}
+        let r = run_command_with_root(
+            &format!("echo ${{UNSET:-$(cat < \"{out_fwd}/secret.txt\")}}"),
+            Some(&root_s),
+            Some(5_000),
+            Some(&root),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r.exit_code, 0, "stdout={:?} stderr={:?}", r.stdout, r.stderr);
+        assert!(!r.stdout.contains("TOP_SECRET_150"), "leaked: {}", r.stdout);
+
+        // 2. #99 #2 + tightened static_prefix: unquoted $VAR globbing blocked for outside, /*, C:/*
+        for pat in [format!("{out_fwd}/*"), "/*".to_string(), "C:/*".to_string()] {
+            let cmd = format!("P='{pat}'; echo $P");
+            let r = run_command_with_root(&cmd, Some(&root_s), Some(5_000), Some(&root))
+                .await
+                .unwrap();
+            assert_ne!(r.exit_code, 0, "pat={pat} stdout={:?} stderr={:?}", r.stdout, r.stderr);
+            assert!(!r.stdout.contains("secret.txt"), "pat={pat} leaked: {}", r.stdout);
+        }
+
+        // 3. #99 #4: output redirects reject ADS, DOS device CON, and trailing dot
+        for bad in ["echo x > file.txt:ads", "echo x > CON", "echo x > \"trailing.\""] {
+            let r = run_command(bad, Some(&root_s), Some(5_000)).await.unwrap();
+            assert_ne!(r.exit_code, 0, "bad redirect `{bad}` unexpectedly succeeded");
+        }
+
+        // 4. #99 #23 & #25: arithmetic short-circuit & 3-arg test precedence
+        let r_arith = run_command(
+            "echo $(( 0 ? 1/0 : 42 )) $(( 0 && 1/0 )) $(( 1 || 1/0 ))",
+            Some(&root_s),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_arith.exit_code, 0, "stderr={}", r_arith.stderr);
+        assert_eq!(r_arith.stdout.trim(), "42 0 1");
+
+        let r_test = run_command("test \"!\" = \"!\" && echo YES", Some(&root_s), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_test.exit_code, 0, "stderr={}", r_test.stderr);
+        assert_eq!(r_test.stdout.trim(), "YES");
+
+        // 5. #94: heredocs emit clear error without false ${...} expansion; << in arith/quotes & <<< unaffected
+        let err_hd = run_command("cat <<'EOF'\n${foo.bar}\nEOF", Some(&root_s), Some(5_000))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_hd.contains("heredocs (<<) are not supported"),
+            "err={err_hd}"
+        );
+        let r_sh = run_command("echo $((1 << 2)) '<<'", Some(&root_s), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_sh.exit_code, 0, "stderr={}", r_sh.stderr);
+        assert_eq!(r_sh.stdout.trim(), "4 <<");
+
+        // 6. #136: /dev/null works under --root as redirect and across all 8+ file builtins
+        let r_redir = run_command_with_root(
+            "echo hi > /dev/null && cat < /dev/null",
+            Some(&root_s),
+            Some(5_000),
+            Some(&root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_redir.exit_code, 0, "stderr={}", r_redir.stderr);
+        for cmd in [
+            "sort /dev/null",
+            "sed 's/a/b/' /dev/null",
+            "cut -c1 /dev/null",
+            "awk '{print}' /dev/null",
+            "jq . /dev/null",
+            "diff /dev/null sample.txt",
+        ] {
+            let r = run_command_with_root(cmd, Some(&root_s), Some(5_000), Some(&root))
+                .await
+                .unwrap();
+            let ok = if cmd.starts_with("diff ") {
+                r.exit_code == 1 && r.stdout.contains("--- /dev/null")
+            } else {
+                r.exit_code == 0
+            };
+            assert!(ok, "cmd=`{cmd}` code={} out={:?} err={:?}", r.exit_code, r.stdout, r.stderr);
+        }
+        // #134 + #136: grep -c emits zero counts including /dev/null
+        let r_gc = run_command_with_root(
+            "grep -c nomatch sample.txt /dev/null",
+            Some(&root_s),
+            Some(5_000),
+            Some(&root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_gc.exit_code, 1, "stderr={}", r_gc.stderr);
+        assert!(r_gc.stderr.is_empty(), "stderr={}", r_gc.stderr);
+        assert!(r_gc.stdout.contains("sample.txt:0"), "stdout={}", r_gc.stdout);
+        assert!(r_gc.stdout.contains("/dev/null:0"), "stdout={}", r_gc.stdout);
+
+        // 7. #135 + #104: jq interpolation + --arg works; unsupported filter emits clear label (exit 3)
+        let r_jq_ok = run_command(
+            r#"jq -r --arg tag v1 '"\($tag):\(.id):\(.name)"' data.json"#,
+            Some(&root_s),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_jq_ok.exit_code, 0, "stderr={}", r_jq_ok.stderr);
+        assert_eq!(r_jq_ok.stdout.trim(), "v1:7:fastsh");
+
+        // Direct unpiped unsupported jq filter with mock external jq.cmd on PATH falls back cleanly
+        let mock_bin = base.join("mock_jq_bin");
+        fs::create_dir_all(&mock_bin).unwrap();
+        fs::write(mock_bin.join("jq.cmd"), "@echo MOCK_JQ_FALLBACK\r\n").unwrap();
+        let mut env_with_mock = std::collections::HashMap::new();
+        env_with_mock.insert(
+            std::ffi::OsString::from("PATH"),
+            mock_bin.as_os_str().to_os_string(),
+        );
+        let r_jq_fb = exec::run_command_with_root_env_and_files_cancel_opts(
+            "jq 'reduce .[] as $x (0; . + $x)' data.json",
+            Some(&root_s),
+            Some(5_000),
+            None,
+            Some(&env_with_mock),
+            Vec::new(),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_jq_fb.exit_code, 0, "out={:?} err={:?}", r_jq_fb.stdout, r_jq_fb.stderr);
+        assert!(r_jq_fb.stdout.contains("MOCK_JQ_FALLBACK"), "out={:?}", r_jq_fb.stdout);
+
+        // 8. #82 sibling: uniq same-file in-place refuses lossy non-UTF-8 without corrupting disk
+        let latin_path = root.join("latin.txt");
+        let raw_latin = b"caf\xe9\ncaf\xe9\n";
+        fs::write(&latin_path, raw_latin).unwrap();
+        let mut unset_env = std::collections::HashMap::new();
+        unset_env.insert(
+            std::ffi::OsString::from("FASTSH_FALLBACK_ENCODING"),
+            std::ffi::OsString::from(""),
+        );
+        let r_uniq = exec::run_command_with_root_env_and_files_cancel_opts(
+            "uniq latin.txt latin.txt",
+            Some(&root_s),
+            Some(5_000),
+            Some(&root),
+            Some(&unset_env),
+            Vec::new(),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_ne!(r_uniq.exit_code, 0, "uniq should refuse lossy in-place write");
+        assert_eq!(fs::read(&latin_path).unwrap(), raw_latin);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

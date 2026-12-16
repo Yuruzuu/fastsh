@@ -367,6 +367,40 @@ fn decode_utf16_if_text(body: &[u8], enc: &'static Encoding) -> Option<String> {
     Some(cow.into_owned())
 }
 
+/// Decodes the body after an explicit UTF-16 BOM. Unlike `decode_utf16_if_text`, the BOM already
+/// identifies the encoding, so an empty body (`FF FE` alone) and NUL-free bodies that happen to be
+/// valid UTF-8 (e.g. `漢字` = `22 6F 57 5B` in UTF-16LE) must still decode as UTF-16 instead of
+/// falling back to lossy UTF-8. Rejects malformed UTF-16 and decoded U+0000 (binary payloads).
+fn decode_utf16_bom_body(body: &[u8], enc: &'static Encoding) -> Option<String> {
+    if body.is_empty() {
+        return Some(String::new());
+    }
+    let probe = &body[..body.len().min(FALLBACK_PROBE_BYTES)];
+    let complete = body.len() <= FALLBACK_PROBE_BYTES;
+    let mut decoder = enc.new_decoder_without_bom_handling();
+    let mut src = probe;
+    let mut scratch = String::with_capacity(probe.len().clamp(16, 8192));
+    loop {
+        scratch.clear();
+        let (res, read) = decoder.decode_to_string_without_replacement(src, &mut scratch, complete);
+        if memchr::memchr(0, scratch.as_bytes()).is_some() {
+            return None;
+        }
+        src = &src[read..];
+        match res {
+            DecoderResult::InputEmpty => break,
+            DecoderResult::OutputFull => {
+                if read == 0 {
+                    return None;
+                }
+            }
+            DecoderResult::Malformed(_, _) => return None,
+        }
+    }
+    let (cow, _) = enc.decode_without_bom_handling(body);
+    Some(cow.into_owned())
+}
+
 /// Decodes raw bytes to UTF-8 text strictly first, falling back to UTF-16 BOM, explicit
 /// `FASTSH_FALLBACK_ENCODING`, or an optional system console/OEM/MBCS encoding before
 /// resorting to lossy `U+FFFD` replacement.
@@ -414,7 +448,7 @@ pub(crate) fn decode_bytes_with_system_fallback(
 
     // UTF-16LE / UTF-16BE BOM detection (both BOMs are invalid UTF-8 so zero cost on UTF-8).
     if bytes.starts_with(&[0xFF, 0xFE]) {
-        if let Some(decoded) = decode_utf16_if_text(&bytes[2..], UTF_16LE) {
+        if let Some(decoded) = decode_utf16_bom_body(&bytes[2..], UTF_16LE) {
             return DecodedText {
                 text: decoded,
                 invalid_sequences: 0,
@@ -422,7 +456,7 @@ pub(crate) fn decode_bytes_with_system_fallback(
             };
         }
     } else if bytes.starts_with(&[0xFE, 0xFF]) {
-        if let Some(decoded) = decode_utf16_if_text(&bytes[2..], UTF_16BE) {
+        if let Some(decoded) = decode_utf16_bom_body(&bytes[2..], UTF_16BE) {
             return DecodedText {
                 text: decoded,
                 invalid_sequences: 0,
@@ -557,7 +591,7 @@ fn decode_bytes_with_system_fallback_and_encoding(
     };
 
     if bytes.starts_with(&[0xFF, 0xFE]) {
-        if let Some(decoded) = decode_utf16_if_text(&bytes[2..], UTF_16LE) {
+        if let Some(decoded) = decode_utf16_bom_body(&bytes[2..], UTF_16LE) {
             return (
                 DecodedText {
                     text: decoded,
@@ -568,7 +602,7 @@ fn decode_bytes_with_system_fallback_and_encoding(
             );
         }
     } else if bytes.starts_with(&[0xFE, 0xFF]) {
-        if let Some(decoded) = decode_utf16_if_text(&bytes[2..], UTF_16BE) {
+        if let Some(decoded) = decode_utf16_bom_body(&bytes[2..], UTF_16BE) {
             return (
                 DecodedText {
                     text: decoded,
@@ -813,7 +847,7 @@ fn is_valid_utf8_prefix(bytes: &[u8], complete: bool) -> bool {
     }
 }
 
-fn is_utf16_encoding(enc: &'static Encoding) -> bool {
+pub(crate) fn is_utf16_encoding(enc: &'static Encoding) -> bool {
     enc == UTF_16LE || enc == UTF_16BE
 }
 
@@ -2408,5 +2442,54 @@ mod tests {
 
         crate::workspace_cache::global().unwatch_root(&base);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn utf16_bom_empty_and_non_nul_cjk_decode_cleanly() {
+        // BOM-only UTF-16LE file (empty body).
+        let (dec_empty, enc_empty) = decode_bytes_with_system_fallback_and_encoding(
+            &[0xFF, 0xFE],
+            FallbackPreference::Unset,
+            None,
+        );
+        assert_eq!(dec_empty.text, "");
+        assert_eq!(dec_empty.invalid_sequences, 0);
+        assert_eq!(enc_empty, SourceEncoding::Utf16Le { bom: true });
+
+        // BOM-only UTF-16BE file (empty body).
+        let (dec_empty_be, enc_empty_be) = decode_bytes_with_system_fallback_and_encoding(
+            &[0xFE, 0xFF],
+            FallbackPreference::Unset,
+            None,
+        );
+        assert_eq!(dec_empty_be.text, "");
+        assert_eq!(enc_empty_be, SourceEncoding::Utf16Be { bom: true });
+
+        // UTF-16LE "漢字" (U+6F22 U+5B57 -> 22 6F 57 5B): no NULs and a valid-ASCII body.
+        let cjk_le = [0xFF, 0xFE, 0x22, 0x6F, 0x57, 0x5B];
+        let (dec_cjk, enc_cjk) =
+            decode_bytes_with_system_fallback_and_encoding(&cjk_le, FallbackPreference::Unset, None);
+        assert_eq!(dec_cjk.text, "漢字");
+        assert_eq!(dec_cjk.invalid_sequences, 0);
+        assert_eq!(enc_cjk, SourceEncoding::Utf16Le { bom: true });
+
+        // UTF-16BE "漢字" (6F 22 5B 57).
+        let cjk_be = [0xFE, 0xFF, 0x6F, 0x22, 0x5B, 0x57];
+        let (dec_cjk_be, enc_cjk_be) =
+            decode_bytes_with_system_fallback_and_encoding(&cjk_be, FallbackPreference::Unset, None);
+        assert_eq!(dec_cjk_be.text, "漢字");
+        assert_eq!(enc_cjk_be, SourceEncoding::Utf16Be { bom: true });
+
+        // The non-`_and_encoding` decoder takes the same BOM path.
+        let plain = decode_bytes_with_system_fallback(&cjk_le, FallbackPreference::Unset, None);
+        assert_eq!(plain.text, "漢字");
+        assert_eq!(plain.invalid_sequences, 0);
+        assert!(!plain.is_binary);
+
+        // A BOM followed by a decoded U+0000 (binary payload) still does not decode as UTF-16.
+        let bin = [0xFF, 0xFE, 0x00, 0x00, 0x41, 0x00];
+        let (_, enc_bin) =
+            decode_bytes_with_system_fallback_and_encoding(&bin, FallbackPreference::Unset, None);
+        assert_eq!(enc_bin, SourceEncoding::Utf8);
     }
 }

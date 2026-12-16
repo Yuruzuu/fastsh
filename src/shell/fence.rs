@@ -14,6 +14,16 @@ pub(crate) enum PathAccess {
     Unlink,
 }
 
+/// Returns `true` when `raw` names the POSIX or Win32 null device (`/dev/null`, `NUL`, `\\.\NUL`).
+/// Checked centrally so built-in readers never touch `symlink_metadata("NUL")` (`os error 1`)
+/// and never join `"NUL"` onto `cwd` under `--root`.
+pub(crate) fn is_null_device(raw: &str) -> bool {
+    raw.eq_ignore_ascii_case("/dev/null")
+        || raw.eq_ignore_ascii_case("nul")
+        || raw.eq_ignore_ascii_case(r"\\.\nul")
+        || raw.eq_ignore_ascii_case(r"\\?\nul")
+}
+
 #[derive(Clone)]
 pub(crate) struct ExecCtx {
     pub stats: Arc<ExecStats>,
@@ -29,6 +39,10 @@ impl ExecCtx {
         raw: &str,
         access: PathAccess,
     ) -> Result<PathBuf, String> {
+        // The null device is neither inside nor outside `--root`: never join it onto `cwd`.
+        if is_null_device(raw) {
+            return Ok(PathBuf::from("NUL"));
+        }
         let candidate = resolve_arg_path(cwd, raw);
         let resolved = match &self.root {
             Some(r) => match check_path_within_clean_root(r, &candidate, access) {
@@ -592,10 +606,50 @@ pub fn resolve_cwd(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
 }
 
 pub(crate) fn resolve_arg_path(cwd: &Path, raw: &str) -> PathBuf {
+    if is_null_device(raw) {
+        return PathBuf::from("NUL");
+    }
     let p = normalize_windows_path(raw);
     if p.is_absolute() || matches!(p.components().next(), Some(Component::Prefix(_))) {
         p
     } else {
         cwd.join(p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn null_device_operands_never_join_cwd() {
+        let cwd = Path::new(r"C:\work\proj");
+        for raw in ["/dev/null", "NUL", "nul", r"\\.\NUL", r"\\?\nul"] {
+            assert!(is_null_device(raw), "{raw}");
+            assert_eq!(resolve_arg_path(cwd, raw), PathBuf::from("NUL"), "{raw}");
+        }
+        assert!(!is_null_device("null"));
+        assert!(!is_null_device("nul.txt"));
+        assert!(!is_null_device("/dev/nullx"));
+        assert_eq!(resolve_arg_path(cwd, "nul.txt"), cwd.join("nul.txt"));
+        assert_eq!(resolve_arg_path(cwd, "sub/x"), cwd.join(r"sub\x"));
+    }
+
+    #[test]
+    fn resolve_path_null_device_bypasses_root_join() {
+        let root = std::env::temp_dir();
+        let ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: Some(root.clone()),
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        for access in [PathAccess::Read, PathAccess::Write] {
+            assert_eq!(
+                ctx.resolve_path(&root, "/dev/null", access).unwrap(),
+                PathBuf::from("NUL")
+            );
+            assert_eq!(ctx.resolve_path(&root, "NUL", access).unwrap(), PathBuf::from("NUL"));
+        }
     }
 }

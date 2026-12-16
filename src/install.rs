@@ -71,6 +71,8 @@ pub struct HomePaths {
     /// Strata home directory: `STRATA_HOME` (with `~` expansion), else `%USERPROFILE%\.strata`.
     /// Its embedded DSH harness home lives at `<strata_home>\data\agent\home`.
     pub strata_home: PathBuf,
+    /// AtomCode home directory: `ATOMCODE_HOME` (with `~` expansion), else `%USERPROFILE%\.atomcode`.
+    pub atomcode_home: PathBuf,
     /// Optional explicit DSH profile name (`DSH_PROFILE` or `--profile <name>`).
     pub dsh_profile: Option<String>,
 }
@@ -416,6 +418,11 @@ impl HomePaths {
             std::env::var("STRATA_HOME").ok().as_deref(),
             ".strata",
         );
+        let atomcode_home = resolve_env_home(
+            &user_profile,
+            std::env::var("ATOMCODE_HOME").ok().as_deref(),
+            ".atomcode",
+        );
         let dsh_profile = std::env::var("DSH_PROFILE")
             .ok()
             .and_then(|v| validate_dsh_profile_name(&v));
@@ -439,6 +446,7 @@ impl HomePaths {
             codebuddy_home,
             qoder_home,
             strata_home,
+            atomcode_home,
             dsh_profile,
         })
     }
@@ -462,6 +470,7 @@ impl HomePaths {
             HomeBase::CodeBuddyHome => &self.codebuddy_home,
             HomeBase::QoderHome => &self.qoder_home,
             HomeBase::StrataHome => &self.strata_home,
+            HomeBase::AtomCodeHome => &self.atomcode_home,
         }
     }
 
@@ -531,41 +540,38 @@ fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Ve
         let cfg = &spec.config;
         match cfg.detect_mode {
             DetectMode::AntigravityDual => {
-                // Supports both App (~/.gemini/config/mcp_config.json) and IDE (~/.gemini/antigravity/mcp_config.json)
+                // Antigravity 2.0 shares one config (~/.gemini/config/mcp_config.json) across the
+                // App (~/.gemini/antigravity), `agy` CLI (~/.gemini/antigravity-cli), and IDE
+                // (~/.gemini/antigravity-ide). A plain Gemini CLI home (~/.gemini with only
+                // settings.json) is not Antigravity. An existing legacy
+                // ~/.gemini/antigravity/mcp_config.json stays updated as a second target.
+                let gemini_dir = homes.user_profile.join(".gemini");
                 let agy_cfg_dir = homes.join_rel(cfg.base, cfg.rel_dir);
                 let agy_cfg_file = agy_cfg_dir.join(cfg.file_name);
-                let agy_ide_dir = homes.user_profile.join(".gemini").join("antigravity");
-                let agy_ide_file = agy_ide_dir.join(cfg.file_name);
-
-                if agy_cfg_file.is_file() || (agy_cfg_dir.is_dir() && !agy_ide_dir.is_dir()) {
+                let agy_app_dir = gemini_dir.join("antigravity");
+                let agy_legacy_file = agy_app_dir.join(cfg.file_name);
+                let detected = agy_cfg_file.is_file()
+                    || agy_cfg_dir.is_dir()
+                    || agy_app_dir.is_dir()
+                    || gemini_dir.join("antigravity-cli").is_dir()
+                    || gemini_dir.join("antigravity-ide").is_dir();
+                targets.push(AgentTarget {
+                    id: spec.id,
+                    canonical_name: spec.display_name,
+                    name: Cow::Borrowed(cfg.label),
+                    default_preset: spec.default_preset,
+                    config_path: agy_cfg_file,
+                    detected,
+                    kind: cfg.kind,
+                });
+                if agy_legacy_file.is_file() {
                     targets.push(AgentTarget {
                         id: spec.id,
                         canonical_name: spec.display_name,
-                        name: Cow::Borrowed(cfg.label),
+                        name: Cow::Borrowed("Antigravity IDE"),
                         default_preset: spec.default_preset,
-                        config_path: agy_cfg_file,
+                        config_path: agy_legacy_file,
                         detected: true,
-                        kind: cfg.kind,
-                    });
-                    if agy_ide_file.is_file() {
-                        targets.push(AgentTarget {
-                            id: spec.id,
-                            canonical_name: spec.display_name,
-                            name: Cow::Borrowed("Antigravity IDE"),
-                            default_preset: spec.default_preset,
-                            config_path: agy_ide_file,
-                            detected: true,
-                            kind: cfg.kind,
-                        });
-                    }
-                } else {
-                    targets.push(AgentTarget {
-                        id: spec.id,
-                        canonical_name: spec.display_name,
-                        name: Cow::Borrowed(cfg.label),
-                        default_preset: spec.default_preset,
-                        config_path: agy_ide_file.clone(),
-                        detected: agy_ide_file.is_file() || agy_ide_dir.is_dir(),
                         kind: cfg.kind,
                     });
                 }
@@ -640,11 +646,136 @@ fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Ve
     targets
 }
 
+/// CLI fallback guidance shared by Antigravity rules, skill, and hook denials. It never names a
+/// fixed install directory: `--no-copy` / `--binary` / Scoop / winget installs live elsewhere.
+const FASTSH_CLI_FALLBACK: &str = "run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`). If fastsh is off PATH, use the executable path in the fastsh MCP configuration";
+
+/// Antigravity tool guidance that works whether or not the host honors `tools.*.eager`:
+/// eager hosts list `mcp_fastsh_*`, others (and MCP-enabled subagents) reach the same tools
+/// through `call_mcp_tool`, so neither form points at a nonexistent tool name.
+const ANTIGRAVITY_TOOL_ROUTE: &str = "call `mcp_fastsh_run`, `mcp_fastsh_run_batch`, or `mcp_fastsh_session` when they are listed; otherwise use `call_mcp_tool` with `ServerName: \"fastsh\"` and `ToolName: \"run\" | \"run_batch\" | \"session\"`";
+
+/// Header of the content Antigravity rules/workflows were rendered with; used to recognize the
+/// legacy `~/.gemini/antigravity/global_workflows/fastsh.md` as fastsh-owned before removing it.
+const RULE_CONTENT_HEADING: &str = "# fastsh Usage (Windows)";
+
+fn render_antigravity_always_on_rule(always_on_frontmatter: bool, include_allow_shell: bool) -> String {
+    let mut out = String::new();
+    if always_on_frontmatter {
+        out.push_str(
+            "---\ntrigger: always_on\ndescription: \"Route Windows shell, search, and web doc tasks to fastsh MCP.\"\n---\n\n",
+        );
+    }
+    out.push_str(RULE_CONTENT_HEADING);
+    out.push('\n');
+    out.push_str(&format!(
+        "- Use fastsh MCP instead of `run_command` for local searches, file/log inspection, git/build/test runs, and web doc fetches: {ANTIGRAVITY_TOOL_ROUTE}.\n"
+    ));
+    out.push_str(
+        "- Batch independent lookups in 1 `run_batch` call; pass `compact: true` or `max_output_bytes`, and narrow reads with `outline`/`slice`/`rg --counts`.\n",
+    );
+    out.push_str(&format!(
+        "- Subagents & `/swarm` workers: set `EnableMCPTools: true` (or `TypeName: \"self\"`) and use `call_mcp_tool` (`ServerName: \"fastsh\"`); without MCP tools, {FASTSH_CLI_FALLBACK}.\n"
+    ));
+    let allow_shell_note = if include_allow_shell {
+        " with `# allow-shell`"
+    } else {
+        ""
+    };
+    out.push_str(&format!(
+        "- Subset POSIX parser (no loops or PowerShell cmdlets like `Get-ChildItem`; built-in `ls` omits `total` header lines): on `shell parse error` or `unsupported flag`, fall back to `run_command`{allow_shell_note} or `FASTSH_NO_BUILTIN=<tool>`.\n"
+    ));
+    if include_allow_shell {
+        out.push_str(
+            "- Also add `# allow-shell` for interactive TTYs, >30s tasks, or host-only shell env while enforcement hooks are active.\n",
+        );
+    }
+    out.push_str(
+        "- Use the `/fastsh` skill (`skills/fastsh/SKILL.md`) for built-ins, `run_batch` DAG jobs, 2-step `fetch` cache queries, and `session` workflows.\n",
+    );
+    out
+}
+
+/// `(run, run_batch, session)` tool names as a host surfaces them.
+fn rule_tool_names(naming: RuleNaming) -> (&'static str, &'static str, &'static str) {
+    match naming {
+        RuleNaming::Antigravity => ("mcp_fastsh_run", "mcp_fastsh_run_batch", "mcp_fastsh_session"),
+        RuleNaming::DoubleUnderscore => (
+            "mcp__fastsh__run",
+            "mcp__fastsh__run_batch",
+            "mcp__fastsh__session",
+        ),
+        RuleNaming::Omp => ("mcp__fastsh_run", "mcp__fastsh_run_batch", "mcp__fastsh_session"),
+        RuleNaming::Plain => ("run", "run_batch", "session"),
+    }
+}
+
+fn render_skill_content(naming: RuleNaming, include_allow_shell: bool) -> String {
+    let (run_tool, batch_tool, session_tool) = rule_tool_names(naming);
+    let antigravity = naming == RuleNaming::Antigravity;
+    let mut out = String::new();
+    out.push_str(
+        "---\nname: fastsh\ndescription: Windows command execution, built-in code/file search, DAG batching, 2-step web doc cache queries, and background sessions via fastsh MCP. Use for `/fastsh` or multi-step shell, search, and doc tasks.\n---\n\n",
+    );
+    out.push_str("# fastsh Skill (Windows)\n\n");
+    out.push_str("## MCP Tools\n");
+    if antigravity {
+        out.push_str(&format!("- Route: {ANTIGRAVITY_TOOL_ROUTE}. Arguments are identical either way.\n"));
+    }
+    out.push_str(&format!(
+        "- `{run_tool}`: single command (`cmd`, optional `cwd`, `timeout_ms`, `compact`, `max_output_bytes`).\n"
+    ));
+    out.push_str(&format!(
+        "- `{batch_tool}`: parallel lookups via `cwd` + `cmds: [...]`, or DAG chains via `jobs: [{{\"id\": \"a\", \"cmd\": \"...\"}}, {{\"id\": \"b\", \"cmd\": \"...\", \"after\": [\"a\"]}}]` (`$OUT_a` / `$FILE_a`).\n"
+    ));
+    out.push_str(&format!(
+        "- `{session_tool}`: background servers/REPLs — `action: \"start\"` with `wait_for: \"READY\"` or `\"port:3000\"`, then `read`, `write`, `kill`.\n\n"
+    ));
+    out.push_str("## Built-ins (0ms spawn, 64 MB cached)\n");
+    out.push_str(
+        "- Code & files: `rg --counts -F -e pat1 -e pat2`, `fd -e py .`, `outline <file> --match <sym>`, `slice a:1-80 b:20-90`, `diff`.\n",
+    );
+    out.push_str(
+        "- Pipes & filters: `awk`, `jq`, `cut`, `tr`, `wc`, `sort`, `head`, `tail` (built-in `ls` omits `total` header lines).\n\n",
+    );
+    out.push_str("## 2-Step Web Docs (`fetch`)\n");
+    out.push_str("- Step 1: `fetch <url>` caches clean markdown/text for 1 hour.\n");
+    out.push_str(
+        "- Step 2: drill into cached pages without re-fetching via `--query`, `--find`, `--section`, or `--lines A-B`.\n\n",
+    );
+    out.push_str("## Output Budgets\n");
+    out.push_str(
+        "- Pass `compact: true` for builds, tests, logs, and diffs; set `max_output_bytes` (e.g. `4000`–`8000`) on large reads.\n",
+    );
+    out.push_str(
+        "- Narrow reads with `outline --match`, `slice file:a-b`, or `rg --counts` before reading full files.\n\n",
+    );
+    out.push_str("## Parser Limits & Fallback\n");
+    if antigravity {
+        out.push_str(&format!(
+            "- Subagents & `/swarm` workers: enable MCP via `define_subagent(..., EnableMCPTools: true)` or `TypeName: \"self\"`, and invoke `call_mcp_tool` (`ServerName: \"fastsh\"`). Without MCP tools, {FASTSH_CLI_FALLBACK}.\n"
+        ));
+    }
+    let native = if antigravity { "`run_command`" } else { "the native shell" };
+    out.push_str(&format!(
+        "- Subset POSIX parser (no `if`/`for`/`while`/`case` loops, shell functions, or PowerShell cmdlets like `Get-ChildItem`): use `{batch_tool}` (`cmds`) instead of loops. On `shell parse error` or `unsupported flag`, fall back to {native} or bypass a shadowed built-in with `FASTSH_NO_BUILTIN=<tool>`.\n"
+    ));
+    if include_allow_shell {
+        out.push_str(
+            "- Include `# allow-shell` when shell loops/PowerShell cmdlets, interactive TTYs, host-only shell environment variables, long-running (>30s) tasks, or immediate fallback after `shell parse error` are needed while enforcement hooks are active.\n",
+        );
+    }
+    out
+}
+
 fn render_rule_content(
     always_on_frontmatter: bool,
     naming: RuleNaming,
     include_allow_shell: bool,
 ) -> String {
+    if naming == RuleNaming::Antigravity {
+        return render_antigravity_always_on_rule(always_on_frontmatter, include_allow_shell);
+    }
     let mut out = String::new();
     if always_on_frontmatter {
         out.push_str(
@@ -652,11 +783,7 @@ fn render_rule_content(
         );
     }
     let (tools_list, batch_name, native_list) = match naming {
-        RuleNaming::AntigravityCallMcp => (
-            "`call_mcp_tool` with `ServerName: \"fastsh\"` and `ToolName: \"run\" | \"run_batch\" | \"session\"`",
-            "`call_mcp_tool(ServerName=\"fastsh\", ToolName=\"run_batch\")`",
-            "PowerShell (`run_command`)",
-        ),
+        RuleNaming::Antigravity => unreachable!("rendered by render_antigravity_always_on_rule"),
         RuleNaming::DoubleUnderscore => (
             "`mcp__fastsh__run`, `mcp__fastsh__run_batch`, `mcp__fastsh__session`",
             "`mcp__fastsh__run_batch`",
@@ -673,7 +800,8 @@ fn render_rule_content(
             "PowerShell or Bash",
         ),
     };
-    out.push_str("# fastsh Usage (Windows)\n");
+    out.push_str(RULE_CONTENT_HEADING);
+    out.push('\n');
     out.push_str(&format!(
         "- Use `fastsh` MCP ({tools_list}) instead of {native_list} for searches, reads, listings, counts, git, builds, tests and web docs (`fetch <url>`).\n"
     ));
@@ -684,11 +812,6 @@ fn render_rule_content(
         "- Use `compact: true` for builds/tests and `max_output_bytes` for large reads.\n\
          - Subset POSIX parser: no if/for/while/case, functions or cmdlets like `Get-ChildItem`. Use `xargs` or batch. `ls` omits `total` header lines. On `shell parse error` or `unsupported flag`, use the native shell or `FASTSH_NO_BUILTIN=<tool>`.\n",
     );
-    if naming == RuleNaming::AntigravityCallMcp {
-        out.push_str(
-            "- Antigravity subagents and `/swarm` workers: enable MCP via `define_subagent(..., EnableMCPTools: true)` or `TypeName: \"self\"`, and invoke `call_mcp_tool` (`ServerName: \"fastsh\"`). If a subagent or worker has no MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`, or invoke via `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\"`) instead of writing raw PowerShell.\n",
-        );
-    }
     if include_allow_shell {
         out.push_str(
             "- Add `# allow-shell` for native syntax, TTYs, host-only variables, tasks over 30s or parser fallback.\n",
@@ -884,6 +1007,7 @@ pub enum HookHost {
     Antigravity,
     ClaudeCode,
     Zcode,
+    AtomCode,
 }
 
 impl HookHost {
@@ -892,8 +1016,9 @@ impl HookHost {
             "antigravity" | "agy" => Ok(Self::Antigravity),
             "claude-code" | "claude" => Ok(Self::ClaudeCode),
             "zcode" | "zcode-cli" => Ok(Self::Zcode),
+            "atomcode" | "atom-code" => Ok(Self::AtomCode),
             other => Err(format!(
-                "unsupported hook host '{other}' (expected antigravity, claude-code, or zcode)"
+                "unsupported hook host '{other}' (expected antigravity, claude-code, zcode, or atomcode)"
             )),
         }
     }
@@ -903,6 +1028,7 @@ fn allow_json(host: HookHost) -> String {
     match host {
         HookHost::Antigravity => r#"{"decision":"ask"}"#.to_string(),
         HookHost::ClaudeCode | HookHost::Zcode => "{}".to_string(),
+        HookHost::AtomCode => r#"{"action":"allow"}"#.to_string(),
     }
 }
 
@@ -910,7 +1036,9 @@ fn deny_json(host: HookHost) -> String {
     match host {
         HookHost::Antigravity => serde_json::to_string(&json!({
             "decision": "deny",
-            "reason": "Blocked by fastsh hook: use call_mcp_tool with ServerName \"fastsh\" (run, run_batch, or session) instead of built-in run_command. In subagents or /swarm workers without MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`, or invoke via `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\"`). Include `# allow-shell` for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`."
+            "reason": format!(
+                "Blocked by fastsh hook: use fastsh MCP instead of built-in `run_command`: {ANTIGRAVITY_TOOL_ROUTE}. In subagents or /swarm workers without MCP tools, {FASTSH_CLI_FALLBACK}. Include `# allow-shell` for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`."
+            )
         }))
         .unwrap_or_else(|_| r#"{"decision":"deny","reason":"Use fastsh MCP instead of run_command."}"#.to_string()),
         HookHost::ClaudeCode => serde_json::to_string(&json!({
@@ -929,6 +1057,11 @@ fn deny_json(host: HookHost) -> String {
             }
         }))
         .unwrap_or_else(|_| "{}".to_string()),
+        HookHost::AtomCode => serde_json::to_string(&json!({
+            "action": "block",
+            "reason": "Blocked by fastsh hook: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in bash. Include `# allow-shell` for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."
+        }))
+        .unwrap_or_else(|_| r#"{"action":"block","reason":"Use fastsh MCP instead of bash."}"#.to_string()),
     }
 }
 
@@ -946,6 +1079,7 @@ fn is_hook_host_configured(host: HookHost, homes: &HomePaths) -> bool {
         HookHost::Antigravity => "antigravity",
         HookHost::ClaudeCode => "claude-code",
         HookHost::Zcode => "zcode",
+        HookHost::AtomCode => "atomcode",
     };
     detect_targets(homes)
         .into_iter()
@@ -1059,6 +1193,26 @@ fn is_clean_fastsh_cli_rhs(rhs: &str) -> bool {
         if matches!(b, b'\r' | b'\n' | 0) {
             return false;
         }
+        // The same command may reach Bash (`\` escapes) or PowerShell (`\` is literal, `` ` ``
+        // escapes). Only accept backslash sequences that leave both parsers in the same quote
+        // state: `\\` is a literal backslash for both, while `\"` / `\'` toggle quoting in one
+        // shell but not the other (e.g. `fastsh run \" ; whoami # "` runs `whoami` in Bash).
+        if b == b'\\' && quote != Quote::Single {
+            match bytes.get(i + 1) {
+                Some(b'\\') => {
+                    i += 2;
+                    continue;
+                }
+                Some(b'"') => return false,
+                Some(b'\'') if quote == Quote::None => return false,
+                // Any other byte is processed normally next (never skipped), so `\;` still
+                // fails closed below: PowerShell would treat it as a separator.
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            }
+        }
         match quote {
             Quote::None => match b {
                 b'\'' => quote = Quote::Single,
@@ -1083,10 +1237,9 @@ fn is_clean_fastsh_cli_rhs(rhs: &str) -> bool {
                 b'`' => return false,
                 b'$' if bytes.get(i + 1) == Some(&b'(') => return false,
                 b'"' => {
+                    // `""` is an escaped quote in PowerShell and close+reopen in Bash: both
+                    // stay inside the string. (`\"` was rejected above.)
                     if bytes.get(i + 1) == Some(&b'"') {
-                        if i > 0 && bytes[i - 1] == b'\\' {
-                            return false;
-                        }
                         i += 2;
                         continue;
                     }
@@ -1225,7 +1378,7 @@ fn evaluate_pre_tool_use_hook_with_homes(
                 let is_shell_tool = match host {
                     HookHost::ClaudeCode => matches!(n, "Bash" | "PowerShell"),
                     HookHost::Zcode => n == "Bash",
-                    HookHost::Antigravity => unreachable!(),
+                    HookHost::Antigravity | HookHost::AtomCode => unreachable!(),
                 };
                 if !is_shell_tool {
                     return allow_json(host);
@@ -1240,6 +1393,40 @@ fn evaluate_pre_tool_use_hook_with_homes(
                 .and_then(|a| {
                     a.get("run_in_background")
                         .or_else(|| a.get("runInBackground"))
+                })
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            (name, cmd, daemon)
+        }
+        HookHost::AtomCode => {
+            let name = val
+                .get("tool_name")
+                .or_else(|| val.get("toolName"))
+                .or_else(|| val.get("tool"))
+                .and_then(|v| v.as_str());
+            if let Some(n) = name {
+                if !n.eq_ignore_ascii_case("bash") {
+                    return allow_json(host);
+                }
+            }
+            let args = val
+                .get("tool_input")
+                .or_else(|| val.get("toolInput"))
+                .or_else(|| val.get("toolArgs"))
+                .or_else(|| val.get("input"));
+            let cmd = args
+                .and_then(|a| {
+                    a.get("command")
+                        .or_else(|| a.get("cmd"))
+                        .or_else(|| a.get("CommandLine"))
+                })
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let daemon = args
+                .and_then(|a| {
+                    a.get("run_in_background")
+                        .or_else(|| a.get("runInBackground"))
+                        .or_else(|| a.get("background"))
                 })
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
@@ -1264,6 +1451,7 @@ pub fn evaluate_pre_tool_use_hook(host: HookHost, stdin_json: &str) -> String {
 pub fn hook_fallback_json(host_raw: &str) -> String {
     match HookHost::parse(host_raw) {
         Ok(HookHost::Antigravity) => allow_json(HookHost::Antigravity),
+        Ok(HookHost::AtomCode) => allow_json(HookHost::AtomCode),
         _ => "{}".to_string(),
     }
 }
@@ -1301,13 +1489,32 @@ pub fn run_hook_infallible(host_raw: &str) -> String {
     run_hook_infallible_with(host_raw, || run_hook(host_raw))
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AgentStatus {
     pub id: &'static str,
     pub name: &'static str,
     pub detected: bool,
     pub configured: bool,
     pub default_preset: Option<&'static str>,
+}
+
+// A disabled entry is still present for uninstall, but must not turn on rules
+// or enforcement. Read the flag before install as well, including dry runs.
+fn atomcode_mcp_disabled(t: &AgentTarget) -> bool {
+    let ConfigKindSpec::JsonServers {
+        path,
+        shape: JsonServerShape::AtomCode,
+        ..
+    } = t.kind
+    else {
+        return false;
+    };
+    let Ok(root) = read_json_object_or_empty(&t.config_path) else {
+        return false;
+    };
+    json_get_path(&root, path)
+        .and_then(|servers| servers.get("fastsh"))
+        .is_some_and(|entry| entry.get("disabled") == Some(&Value::Bool(true)))
 }
 
 fn is_target_configured(t: &AgentTarget) -> bool {
@@ -1427,6 +1634,15 @@ fn detect_rule_targets(
                         detected,
                     });
                 }
+                RuleFormat::SkillFile { naming } => {
+                    rules.push(RuleTarget::Standalone {
+                        agent: spec.id,
+                        path,
+                        content: render_skill_content(naming, include_allow_shell),
+                        marker: None,
+                        detected,
+                    });
+                }
             }
         }
     }
@@ -1467,11 +1683,13 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool
         match hook.kind {
             AgentHookKind::JsonAntigravity
             | AgentHookKind::JsonClaudeCode
-            | AgentHookKind::JsonZcode => {
+            | AgentHookKind::JsonZcode
+            | AgentHookKind::JsonAtomCode => {
                 let kind = match hook.kind {
                     AgentHookKind::JsonAntigravity => JsonHookKind::Antigravity,
                     AgentHookKind::JsonClaudeCode => JsonHookKind::ClaudeCode,
                     AgentHookKind::JsonZcode => JsonHookKind::Zcode,
+                    AgentHookKind::JsonAtomCode => JsonHookKind::AtomCode,
                     _ => unreachable!(),
                 };
                 hooks.push(HookTarget::Json {
@@ -1515,11 +1733,105 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool
     hooks
 }
 
-#[allow(dead_code)]
-pub fn run_install(dry_run: bool, root: Option<&str>) -> Result<String, String> {
-    run_install_opts(dry_run, root, false, false, None, None)
+/// Where the configured `fastsh` executable comes from (Issue #121).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum InstallBinaryMode {
+    /// Copy to `%LOCALAPPDATA%\fastsh\fastsh.exe` and create a Start Menu shortcut, unless the
+    /// source is a `fastsh*.exe` inside a Scoop / winget / MSIX layout: that binary is used in
+    /// place without copying or creating a shortcut.
+    #[default]
+    Default,
+    /// `--no-copy`: use the running executable in place (no copy, no Start Menu shortcut).
+    InPlace,
+    /// `--binary <PATH>`: configure agents to invoke this existing executable (no copy, no shortcut).
+    Explicit(PathBuf),
 }
 
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = raw
+        .strip_prefix(r"\\?\")
+        .filter(|s| Path::new(s).is_absolute())
+    {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Resolves an in-place binary lexically. On Windows `std::path::absolute` uses
+/// `GetFullPathNameW`: it cleans `.`/`..` and drive-relative paths without following
+/// junctions, so Scoop's `apps\fastsh\current` junction stays in the configured path.
+fn resolve_in_place_binary(path: &Path, flag: &str) -> Result<PathBuf, String> {
+    let cleaned = std::path::absolute(strip_verbatim_prefix(path))
+        .map_err(|e| format!("{flag} cannot resolve '{}': {e}", path.display()))?;
+    if !cleaned.is_absolute() || !cleaned.is_file() {
+        return Err(format!(
+            "{flag} '{}' does not point to an existing file",
+            cleaned.display()
+        ));
+    }
+    validate_in_place_exe_name(&cleaned, flag)?;
+    Ok(cleaned)
+}
+
+fn resolve_explicit_binary_path(raw: &str, user_profile: &Path, cwd: &Path) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--binary path cannot be empty".to_string());
+    }
+    let expanded = if trimmed == "~" {
+        user_profile.to_path_buf()
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix(r"~\"))
+    {
+        user_profile.join(rest)
+    } else {
+        crate::shell::normalize_windows_path(trimmed)
+    };
+    resolve_in_place_binary(&cwd.join(expanded), "--binary")
+}
+
+/// `fastsh*.exe` (case-insensitive): keeps a custom binary recognizable as fastsh's own on
+/// reinstall and uninstall, independently of its directory.
+fn is_fastsh_exe_name(path: &Path) -> bool {
+    path.file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|n| n.ends_with(".exe") && n.contains("fastsh"))
+}
+
+fn validate_in_place_exe_name(path: &Path, flag: &str) -> Result<(), String> {
+    if is_fastsh_exe_name(path) {
+        return Ok(());
+    }
+    Err(format!(
+        "{flag} '{}' must be an .exe whose file name contains \"fastsh\" (e.g. fastsh.exe): \
+         PreToolUse hooks and `fastsh uninstall` identify fastsh entries by that name",
+        path.display()
+    ))
+}
+
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    match (
+        crate::shell::canonicalize_clean(a),
+        crate::shell::canonicalize_clean(b),
+    ) {
+        (Ok(a), Ok(b)) => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
+        _ => false,
+    }
+}
+
+#[allow(dead_code)]
+pub fn run_install(dry_run: bool, root: Option<&str>) -> Result<String, String> {
+    run_install_opts(dry_run, root, false, false, None, None, false, None)
+}
+
+/// CLI entry point for `fastsh install`. `no_copy` (`--no-copy`) and `binary` (`--binary <PATH>`)
+/// are mutually exclusive.
+#[allow(clippy::too_many_arguments)]
 pub fn run_install_opts(
     dry_run: bool,
     root: Option<&str>,
@@ -1527,7 +1839,12 @@ pub fn run_install_opts(
     no_hooks: bool,
     only: Option<&[String]>,
     profile: Option<&str>,
+    no_copy: bool,
+    binary: Option<&str>,
 ) -> Result<String, String> {
+    if no_copy && binary.is_some() {
+        return Err("--no-copy and --binary cannot be used together".to_string());
+    }
     let mut homes = HomePaths::from_env()?;
     if let Some(raw_profile) = profile {
         let valid = validate_dsh_profile_name(raw_profile)
@@ -1535,6 +1852,14 @@ pub fn run_install_opts(
         homes.dsh_profile = Some(valid);
     }
     let current_exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let binary_mode = if let Some(raw_bin) = binary {
+        let cwd = std::env::current_dir().map_err(|e| format!("current_dir failed: {e}"))?;
+        InstallBinaryMode::Explicit(resolve_explicit_binary_path(raw_bin, &homes.user_profile, &cwd)?)
+    } else if no_copy {
+        InstallBinaryMode::InPlace
+    } else {
+        InstallBinaryMode::Default
+    };
     let resolved_root = match root {
         Some(r) => Some(
             crate::shell::resolve_root_dir(r)
@@ -1544,7 +1869,7 @@ pub fn run_install_opts(
         ),
         None => None,
     };
-    run_install_filtered(
+    run_install_with_mode(
         &homes,
         &current_exe,
         dry_run,
@@ -1552,6 +1877,7 @@ pub fn run_install_opts(
         with_rules,
         no_hooks,
         only,
+        &binary_mode,
     )
 }
 
@@ -1598,6 +1924,30 @@ pub fn run_install_filtered(
     no_hooks: bool,
     only: Option<&[String]>,
 ) -> Result<String, String> {
+    run_install_with_mode(
+        homes,
+        source_exe,
+        dry_run,
+        root,
+        with_rules,
+        no_hooks,
+        only,
+        &InstallBinaryMode::Default,
+    )
+}
+
+/// [`run_install_filtered`] with an explicit [`InstallBinaryMode`] (`--no-copy` / `--binary`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_install_with_mode(
+    homes: &HomePaths,
+    source_exe: &Path,
+    dry_run: bool,
+    root: Option<&str>,
+    with_rules: bool,
+    no_hooks: bool,
+    only: Option<&[String]>,
+    binary_mode: &InstallBinaryMode,
+) -> Result<String, String> {
     if let Some(ids) = only {
         if let Some(bad) = ids.iter().find(|id| crate::agents::find_agent(id).is_none()) {
             return Err(format!(
@@ -1608,15 +1958,7 @@ pub fn run_install_filtered(
     }
     let allowed = |id: &str| only.is_none_or(|ids| ids.iter().any(|x| x == id));
     let start = Instant::now();
-    let target_exe = homes.local_appdata.join("fastsh").join("fastsh.exe");
-
-    let same_exe = match (
-        crate::shell::canonicalize_clean(source_exe),
-        crate::shell::canonicalize_clean(&target_exe),
-    ) {
-        (Ok(a), Ok(b)) => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
-        _ => false,
-    };
+    let appdata_exe = homes.local_appdata.join("fastsh").join("fastsh.exe");
 
     let mut out = String::new();
     if dry_run {
@@ -1626,46 +1968,109 @@ pub fn run_install_filtered(
     }
     out.push_str("==============\n");
 
-    if same_exe {
-        out.push_str(&format!("Binary: {} (already installed here)\n", target_exe.display()));
-    } else if dry_run {
+    let verb = if dry_run { "would use" } else { "using" };
+    let (effective_exe, in_place_reason): (PathBuf, Option<String>) = match binary_mode {
+        InstallBinaryMode::Explicit(explicit_path) => {
+            let cleaned = resolve_in_place_binary(explicit_path, "--binary")?;
+            out.push_str(&format!("Binary: {verb} --binary -> {}\n", cleaned.display()));
+            (cleaned, Some("--binary".to_string()))
+        }
+        InstallBinaryMode::InPlace => {
+            let cleaned = resolve_in_place_binary(source_exe, "--no-copy")?;
+            out.push_str(&format!(
+                "Binary: {verb} in place -> {} (--no-copy)\n",
+                cleaned.display()
+            ));
+            (cleaned, Some("--no-copy".to_string()))
+        }
+        InstallBinaryMode::Default => {
+            // A renamed managed binary falls back to the standard copy (named fastsh.exe).
+            let managed = crate::update::detect_managed_install_kind(source_exe)
+                .filter(|_| is_fastsh_exe_name(source_exe));
+            if let Some(managed) = managed {
+                let label = managed.label();
+                let cleaned = resolve_in_place_binary(source_exe, label)?;
+                let note = if dry_run { "no copy" } else { "skipped %LOCALAPPDATA% copy" };
+                out.push_str(&format!(
+                    "Binary: {verb} managed binary in place -> {} ({label}; {note})\n",
+                    cleaned.display()
+                ));
+                (cleaned, Some(format!("managed by {label}")))
+            } else {
+                if same_file_path(source_exe, &appdata_exe) {
+                    out.push_str(&format!(
+                        "Binary: {} (already installed here)\n",
+                        appdata_exe.display()
+                    ));
+                } else if dry_run {
+                    out.push_str(&format!(
+                        "Binary: would copy {} -> {}\n",
+                        source_exe.display(),
+                        appdata_exe.display()
+                    ));
+                } else {
+                    let retained_old = install_binary(source_exe, &appdata_exe)?;
+                    out.push_str(&format!("Binary: installed -> {}\n", appdata_exe.display()));
+                    if let Some(old_path) = retained_old {
+                        out.push_str(&format!(
+                            "Note: locked previous binary retained as {} (reload MCP servers; the next install/update cleans it up)\n",
+                            old_path.display()
+                        ));
+                    }
+                }
+                (appdata_exe.clone(), None)
+            }
+        }
+    };
+
+    // An in-place binary leaves any earlier %LOCALAPPDATA% copy behind: say so once.
+    // A hard link to that copy is the same file, not an "older copy".
+    if in_place_reason.is_some()
+        && appdata_exe.is_file()
+        && !same_file_path(&effective_exe, &appdata_exe)
+        && !matches!(
+            (file_identity(&effective_exe), file_identity(&appdata_exe)),
+            (Some(a), Some(b)) if a == b
+        )
+    {
         out.push_str(&format!(
-            "Binary: would copy {} -> {}\n",
-            source_exe.display(),
-            target_exe.display()
+            "Note: an older copy still exists at {} (updated configs will no longer use it)\n",
+            appdata_exe.display()
         ));
-    } else {
-        install_binary(source_exe, &target_exe)?;
-        out.push_str(&format!("Binary: installed -> {}\n", target_exe.display()));
     }
 
     // Path written into agent configs, hooks, and the shortcut: the physical file when an MSIX
     // package (e.g. Claude Desktop) virtualized the install, so agents outside it can start it.
-    let config_exe = msix_physical_path(homes, &target_exe).unwrap_or_else(|| target_exe.clone());
-    if config_exe != target_exe {
+    let config_exe =
+        msix_physical_path(homes, &effective_exe).unwrap_or_else(|| effective_exe.clone());
+    if config_exe != effective_exe {
         out.push_str(&format!(
             "Packaged app: {} is virtualized; agents will use {}\n",
-            target_exe.display(),
+            effective_exe.display(),
             config_exe.display()
         ));
     }
 
-    let shortcut_path = start_menu_shortcut_path(homes);
-    if dry_run {
-        out.push_str(&format!(
-            "Start Menu: would create {}\n\n",
-            shortcut_path.display()
-        ));
+    if let Some(reason) = in_place_reason {
+        out.push_str(&format!("Start Menu: skipped ({reason})\n\n"));
     } else {
-        match create_start_menu_shortcut(&shortcut_path, &config_exe) {
-            Ok(()) => out.push_str(&format!(
-                "Start Menu: created -> {} (searchable in Windows Start)\n\n",
+        let shortcut_path = start_menu_shortcut_path(homes);
+        if dry_run {
+            out.push_str(&format!(
+                "Start Menu: would create {}\n\n",
                 shortcut_path.display()
-            )),
-            Err(e) => out.push_str(&format!(
-                "Start Menu: warning ({}): {e}\n\n",
-                shortcut_path.display()
-            )),
+            ));
+        } else {
+            match create_start_menu_shortcut(&shortcut_path, &config_exe) {
+                Ok(()) => out.push_str(&format!(
+                    "Start Menu: created -> {} (searchable in Windows Start)\n\n",
+                    shortcut_path.display()
+                )),
+                Err(e) => out.push_str(&format!(
+                    "Start Menu: warning ({}): {e}\n\n",
+                    shortcut_path.display()
+                )),
+            }
         }
     }
 
@@ -1675,13 +2080,13 @@ pub fn run_install_filtered(
         args.push(r.to_string());
     }
 
-    let targets = detect_targets(homes);
+    let mut targets = detect_targets(homes);
     let mut detected_count = 0usize;
-    let mut succeeded_count = 0usize;
+    let mut updated_or_planned = 0usize;
     let mut failed_count = 0usize;
     out.push_str("Agents:\n");
 
-    for t in &targets {
+    for t in &mut targets {
         if !allowed(t.id) {
             out.push_str(&format!("  - {:<15} skipped (not in --only)\n", t.name));
             continue;
@@ -1691,7 +2096,14 @@ pub fn run_install_filtered(
             continue;
         }
         detected_count += 1;
+        if atomcode_mcp_disabled(t) {
+            // Also exclude this target from install's dry-run rule/hook previews.
+            t.detected = false;
+            out.push_str(&format!("  - {:<15} skipped (fastsh MCP disabled)\n", t.name));
+            continue;
+        }
         if dry_run {
+            updated_or_planned += 1;
             out.push_str(&format!(
                 "  ✔ {:<15} would update {}\n",
                 t.name,
@@ -1721,7 +2133,7 @@ pub fn run_install_filtered(
         };
         match res {
             Ok(backed_up) => {
-                succeeded_count += 1;
+                updated_or_planned += 1;
                 let bak_note = if backed_up { " (backup saved)" } else { "" };
                 out.push_str(&format!(
                     "  ✔ {:<15} updated {}{}\n",
@@ -1744,11 +2156,11 @@ pub fn run_install_filtered(
 
     if detected_count == 0 {
         out.push_str("\nNo supported AI agent config directories detected.\n");
-    } else if dry_run || succeeded_count > 0 {
+    } else if updated_or_planned > 0 {
         out.push_str("\nRestart your AI agent (or reload MCP servers) to activate `fastsh`.\n");
         if !with_rules {
             out.push_str(
-                "Tip: Run `fastsh install --with-rules` so supported agents (including Codex CLI) prefer `fastsh` over their built-in shell.\n",
+                "Tip: Repeat this install command with `--with-rules` so supported agents (including Codex CLI) prefer `fastsh` over their built-in shell and their hooks use the same executable.\n",
             );
         }
     }
@@ -1821,6 +2233,27 @@ pub fn run_install_filtered(
                     _ => {}
                 }
             }
+            // The `/fastsh` skill replaces the pre-2.0 IDE workflow: drop the stale copy on
+            // upgrade so Antigravity does not load two diverging instruction sets.
+            let agy_rules_written = rules.iter().any(|r| {
+                matches!(r, RuleTarget::Standalone { agent: "antigravity", detected: true, .. })
+            });
+            let legacy = legacy_antigravity_workflow_path(homes);
+            if agy_rules_written && is_fastsh_legacy_workflow(&legacy) {
+                if dry_run {
+                    out.push_str(&format!("  ✔ would remove legacy {}\n", legacy.display()));
+                } else {
+                    match fs::remove_file(&legacy) {
+                        Ok(()) => {
+                            out.push_str(&format!("  ✔ removed legacy {}\n", legacy.display()))
+                        }
+                        Err(e) => out.push_str(&format!(
+                            "  ✗ failed to remove legacy {}: {e}\n",
+                            legacy.display()
+                        )),
+                    }
+                }
+            }
         }
 
         let mut hook_targets = detect_hook_targets(homes, &targets, dry_run);
@@ -1837,6 +2270,15 @@ pub fn run_install_filtered(
                 match h {
                     HookTarget::Json { path, kind, detected: true, .. } => {
                         if dry_run {
+                            if *kind == JsonHookKind::AtomCode {
+                                let check = read_json_object_or_empty(path).and_then(|mut root| {
+                                    atomcode_hooks_for_update(&mut root).map(|_| ())
+                                });
+                                if let Err(e) = check {
+                                    out.push_str(&format!("  - would skip {}: {e}\n", path.display()));
+                                    continue;
+                                }
+                            }
                             out.push_str(&format!("  ✔ would update {}\n", path.display()));
                         } else {
                             match upsert_json_hook(path, *kind, &config_exe) {
@@ -1906,7 +2348,7 @@ pub fn run_install_filtered(
     }
     let ms = start.elapsed().as_millis();
     out.push_str(&format!("[{ms}ms · install]"));
-    if !dry_run && detected_count > 0 && succeeded_count == 0 {
+    if !dry_run && failed_count > 0 && updated_or_planned == 0 {
         return Err(format!(
             "{out}\ninstall failed: all {failed_count} detected target(s) failed to update"
         ));
@@ -1940,6 +2382,33 @@ fn file_identity(path: &Path) -> Option<(u32, u64)> {
     use std::os::unix::fs::MetadataExt;
     let md = fs::metadata(path).ok()?;
     Some((md.dev() as u32, md.ino()))
+}
+
+/// Pre-2.0 Antigravity IDE workflow written by older fastsh releases; replaced by the
+/// `~/.gemini/config/skills/fastsh/SKILL.md` skill.
+fn legacy_antigravity_workflow_path(homes: &HomePaths) -> PathBuf {
+    homes
+        .user_profile
+        .join(".gemini")
+        .join("antigravity")
+        .join("global_workflows")
+        .join("fastsh.md")
+}
+
+fn antigravity_skill_dir(homes: &HomePaths) -> PathBuf {
+    homes
+        .user_profile
+        .join(".gemini")
+        .join("config")
+        .join("skills")
+        .join("fastsh")
+}
+
+/// True only for a workflow fastsh generated (it starts with the rendered rule heading), so a
+/// user's own `global_workflows/fastsh.md` is never deleted.
+fn is_fastsh_legacy_workflow(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .is_ok_and(|raw| strip_bom(&raw).trim_start().starts_with(RULE_CONTENT_HEADING))
 }
 
 /// Physical location of `path` when this process runs inside an MSIX app's file-system
@@ -2001,7 +2470,7 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
                     }
                 }
             } else {
-                let has_entry = is_target_configured(t);
+                let has_entry = is_target_configured(t) || atomcode_mcp_disabled(t);
                 if has_entry {
                     out.push_str(&format!(
                         "  ✔ {:<15} would remove fastsh from {}\n",
@@ -2046,7 +2515,7 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
         }
     }
 
-    let active_rules: Vec<RuleTarget> = detect_rule_targets(homes, &targets, true, true)
+    let mut active_rules: Vec<RuleTarget> = detect_rule_targets(homes, &targets, true, true)
         .into_iter()
         .filter(|r| match r {
             RuleTarget::Standalone { path, marker, .. } => {
@@ -2055,6 +2524,17 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
             RuleTarget::MarkedBlock { path, .. } => has_marked_block(path, RULE_BLOCK_START),
         })
         .collect();
+    let legacy_agy_workflow = legacy_antigravity_workflow_path(homes);
+    if is_fastsh_legacy_workflow(&legacy_agy_workflow) {
+        active_rules.push(RuleTarget::Standalone {
+            agent: "antigravity",
+            path: legacy_agy_workflow,
+            content: String::new(),
+            marker: None,
+            detected: true,
+        });
+    }
+    let agy_skill_dir = antigravity_skill_dir(homes);
     if !active_rules.is_empty() {
         out.push_str("\nAgent Rules:\n");
         for rule in active_rules {
@@ -2064,7 +2544,13 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
                         out.push_str(&format!("  ✔ would remove {}\n", path.display()));
                     } else {
                         match remove_standalone_file(&path, marker) {
-                            Ok(true) => out.push_str(&format!("  ✔ removed {}\n", path.display())),
+                            Ok(true) => {
+                                out.push_str(&format!("  ✔ removed {}\n", path.display()));
+                                // Drop `skills/fastsh/` only when empty (user files stay).
+                                if path.parent() == Some(agy_skill_dir.as_path()) {
+                                    let _ = fs::remove_dir(&agy_skill_dir);
+                                }
+                            }
                             Ok(false) => {}
                             Err(e) => {
                                 let warn = format!("{}: {e}", path.display());
@@ -2232,7 +2718,10 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
     Ok(out)
 }
 
-fn install_binary(source_exe: &Path, target_exe: &Path) -> Result<(), String> {
+/// Copies `source_exe` over `target_exe` via a rotate-and-rename swap. Returns the path of the
+/// previous binary when it is still locked (e.g. a running MCP server) and had to be kept as
+/// `fastsh.exe.old.<pid>`.
+fn install_binary(source_exe: &Path, target_exe: &Path) -> Result<Option<PathBuf>, String> {
     if let Some(parent) = target_exe.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
@@ -2267,7 +2756,7 @@ fn install_binary(source_exe: &Path, target_exe: &Path) -> Result<(), String> {
         let _ = fs::remove_file(&old_exe);
     }
     crate::update::cleanup_stale_exe_artifacts(target_exe);
-    Ok(())
+    Ok((moved_old && old_exe.exists()).then_some(old_exe))
 }
 
 fn start_menu_shortcut_path(homes: &HomePaths) -> PathBuf {
@@ -2557,6 +3046,7 @@ enum JsonHookKind {
     Antigravity,
     ClaudeCode,
     Zcode,
+    AtomCode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3221,10 +3711,22 @@ fn json_servers_has_fastsh(raw: &str, path: &[&str], shape: JsonServerShape) -> 
     };
     match shape {
         JsonServerShape::Standard | JsonServerShape::CopilotLocal => true,
+        JsonServerShape::AtomCode => {
+            matches!(entry.get("disabled"), None | Some(Value::Bool(false)))
+                && entry
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                && entry.get("args").is_none_or(|v| {
+                    v.as_array().is_some_and(|args| args.iter().all(Value::is_string))
+                })
+        }
         JsonServerShape::TypedStdio | JsonServerShape::StandardEnabled => {
             entry.get("enabled").and_then(|b| b.as_bool()) != Some(false)
         }
-        JsonServerShape::LocalArgv => entry.get("disabled").and_then(|b| b.as_bool()) != Some(true),
+        JsonServerShape::LocalArgv | JsonServerShape::AntigravityEager => {
+            entry.get("disabled").and_then(|b| b.as_bool()) != Some(true)
+        }
     }
 }
 
@@ -3260,7 +3762,7 @@ fn upsert_json_servers(
         .cloned()
         .unwrap_or_default();
     match shape {
-        JsonServerShape::Standard => {
+        JsonServerShape::Standard | JsonServerShape::AtomCode => {
             entry.insert(
                 "command".to_string(),
                 Value::String(command.to_string_lossy().into_owned()),
@@ -3323,6 +3825,32 @@ fn upsert_json_servers(
             if !entry.get("tools").is_some_and(Value::is_array) {
                 entry.insert("tools".to_string(), json!(["*"]));
             }
+        }
+        JsonServerShape::AntigravityEager => {
+            entry.insert(
+                "command".to_string(),
+                Value::String(command.to_string_lossy().into_owned()),
+            );
+            entry.insert(
+                "args".to_string(),
+                Value::Array(args.iter().cloned().map(Value::String).collect()),
+            );
+            if entry.get("disabled").and_then(|b| b.as_bool()) == Some(true) {
+                entry.remove("disabled");
+            }
+            // Add `eager` defaults only for tools the user has not configured; keep every
+            // existing per-tool setting (including `"eager": false`) and unrelated tools.
+            let mut tools = entry
+                .get("tools")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            for tool_name in ["run", "run_batch", "session"] {
+                tools
+                    .entry(tool_name.to_string())
+                    .or_insert_with(|| json!({ "eager": true }));
+            }
+            entry.insert("tools".to_string(), Value::Object(tools));
         }
     }
     let fastsh_val = Value::Object(entry);
@@ -3409,31 +3937,159 @@ fn antigravity_hook_command(target_exe: &Path) -> String {
 }
 
 fn claude_code_hook_command(target_exe: &Path) -> String {
-    let fwd = target_exe.to_string_lossy().replace('\\', "/");
+    // Claude Code passes the command through a shell. Double quotes still expand
+    // dollar expressions and backticks, both legal in Windows file names.
+    let fwd = target_exe
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace('$', "\\$")
+        .replace('`', "\\`");
     format!("\"{fwd}\" hook claude-code")
 }
 
-fn is_fastsh_json_hook_item(kind: JsonHookKind, h: &Value) -> bool {
-    let cmd = h
-        .get("command")
-        .and_then(|c| c.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !cmd.contains("fastsh") {
+/// Final component of a hook's executable spelling, splitting on both separators so a
+/// native Windows path is read the same way on every host.
+fn hook_exe_basename(exe: &str) -> &str {
+    exe.rsplit(['/', '\\']).next().unwrap_or(exe)
+}
+
+/// `fastsh` (bare, PATH lookup) or a `*fastsh*.exe` file name ([`is_fastsh_exe_name`]).
+fn is_fastsh_hook_binary(exe: &str) -> bool {
+    let name = hook_exe_basename(exe);
+    name.eq_ignore_ascii_case("fastsh") || is_fastsh_exe_name(Path::new(name))
+}
+
+// AtomCode 5.2.10 passes the whole command to cmd.exe with literal backslash-
+// escaped double quotes. Use a direct invocation when possible. For other paths
+// keep the resolved (possibly MSIX) location and pass no path metacharacters to
+// cmd or PowerShell. Only the path is constructed, never evaluated as code.
+const ATOMCODE_PS_PREFIX: &str = r"%systemroot%\system32\windowspowershell\v1.0\powershell.exe -noprofile -noninteractive -command . ('";
+
+fn atomcode_plain_path_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '_' | '-' | '.')
+}
+
+fn atomcode_hook_command(target_exe: &Path) -> String {
+    let path = target_exe.to_string_lossy().replace('\\', "/");
+    if path.chars().all(atomcode_plain_path_char) {
+        return format!("{path} hook atomcode");
+    }
+    let mut command = ATOMCODE_PS_PREFIX.to_owned();
+    for c in path.chars() {
+        if atomcode_plain_path_char(c) || c == ' ' {
+            command.push(c);
+        } else {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                command.push_str(&format!("'+[char]{unit}+'"));
+            }
+        }
+    }
+    command.push_str("') hook atomcode");
+    command
+}
+
+// Match the whole invocation, including the old quoted form and manual aliases.
+// A hook ID or a mention of fastsh in another program's arguments is not ownership.
+fn is_atomcode_hook_command(cmd: &str) -> bool {
+    let cmd = cmd.trim();
+    if cmd.contains(['\r', '\n']) {
         return false;
     }
-    match kind {
-        JsonHookKind::Antigravity => true,
-        JsonHookKind::ClaudeCode => cmd.contains("hook claude-code"),
-        JsonHookKind::Zcode => {
-            cmd.contains("hook zcode")
-                || h.get("args")
-                    .and_then(|a| a.as_array())
-                    .is_some_and(|arr| {
-                        let strs: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
-                        strs.windows(2).any(|w| w[0] == "hook" && w[1] == "zcode")
-                    })
+    if let Some(path) = cmd.strip_prefix(ATOMCODE_PS_PREFIX) {
+        // Custom `--binary` / `--no-copy` names (`FastSH-x64.exe`) are ours too (Issue #121).
+        return path
+            .strip_suffix("') hook atomcode")
+            .and_then(decode_atomcode_ps_path)
+            .is_some_and(|p| is_fastsh_hook_binary(&p));
+    }
+    let (exe, args) = match cmd.chars().next() {
+        Some(q @ ('"' | '\'')) => {
+            let Some((exe, rest)) = cmd[1..].split_once(q) else {
+                return false;
+            };
+            if !rest.starts_with([' ', '\t']) {
+                return false;
+            }
+            (exe, rest)
         }
+        _ => {
+            let Some((exe, rest)) = cmd.split_once([' ', '\t']) else {
+                return false;
+            };
+            if exe.contains(['&', '|', '<', '>', '^', ';', '"', '\'', '(', ')']) {
+                return false;
+            }
+            (exe, rest)
+        }
+    };
+    if !is_fastsh_hook_binary(exe) {
+        return false;
+    }
+    let mut args = args.split_ascii_whitespace();
+    args.next() == Some("hook")
+        && matches!(args.next(), Some("atomcode" | "atom-code"))
+        && args.next().is_none()
+}
+
+/// Decodes the path literal of [`atomcode_hook_command`]'s PowerShell form: plain path
+/// characters interleaved with `'+[char]<utf16 unit>+'` escapes. Anything else is not ours.
+fn decode_atomcode_ps_path(encoded: &str) -> Option<String> {
+    let literal = |s: &str| s.chars().all(|c| atomcode_plain_path_char(c) || c == ' ');
+    let mut parts = encoded.split("'+[char]");
+    let first = parts.next().filter(|s| literal(s))?;
+    let mut units: Vec<u16> = first.encode_utf16().collect();
+    for part in parts {
+        let (unit, tail) = part.split_once("+'")?;
+        if unit.is_empty() || !unit.bytes().all(|b| b.is_ascii_digit()) || !literal(tail) {
+            return None;
+        }
+        units.push(unit.parse::<u16>().ok()?);
+        units.extend(tail.encode_utf16());
+    }
+    String::from_utf16(&units).ok()
+}
+
+fn is_fastsh_json_hook_item(kind: JsonHookKind, h: &Value) -> bool {
+    let Some(cmd) = h.get("command").and_then(Value::as_str) else {
+        return false;
+    };
+    // Match the executable and the complete hook invocation, never just a parent
+    // directory named fastsh or a mention in another tool's arguments.
+    let suffix = match kind {
+        // Identified by its `fastsh-enforce` key, never by command text.
+        JsonHookKind::Antigravity => return false,
+        JsonHookKind::AtomCode => {
+            return h.get("event").is_none_or(|event| {
+                event.as_str().is_some_and(|s| {
+                    s.eq_ignore_ascii_case("pre_tool_use") || s.eq_ignore_ascii_case("PreToolUse")
+                })
+            }) && h.get("matcher").is_none_or(|matcher| {
+                matcher.as_str().is_some_and(|s| s.eq_ignore_ascii_case("bash"))
+            }) && is_atomcode_hook_command(&cmd.to_ascii_lowercase());
+        }
+        JsonHookKind::ClaudeCode => " hook claude-code",
+        JsonHookKind::Zcode if h.get("args").is_some() => {
+            return h["args"] == json!(["hook", "zcode"]) && is_fastsh_hook_binary(cmd.trim());
+        }
+        JsonHookKind::Zcode => " hook zcode",
+    };
+    let lower = cmd.trim().to_ascii_lowercase();
+    let Some(exe) = lower.strip_suffix(suffix).map(str::trim_end) else {
+        return false;
+    };
+    if let Some(quoted) = exe.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        if quoted.contains('"') {
+            return false;
+        }
+        // Only our forward-slash shell commands use backslashes as escapes.
+        // In native paths a backslash before '$' can be a directory boundary.
+        if kind == JsonHookKind::ClaudeCode && quoted.contains('/') {
+            is_fastsh_hook_binary(&quoted.replace("\\$", "$").replace("\\`", "`"))
+        } else {
+            is_fastsh_hook_binary(quoted)
+        }
+    } else {
+        !exe.contains(char::is_whitespace) && is_fastsh_hook_binary(exe)
     }
 }
 
@@ -3450,12 +4106,28 @@ fn json_hook_has_fastsh(path: &Path, kind: JsonHookKind) -> bool {
     };
     let arr_path: &[&str] = match kind {
         JsonHookKind::Antigravity => return val.get("fastsh-enforce").is_some(),
+        JsonHookKind::AtomCode => {
+            return json_get_path(&val, &["hooks"])
+                .and_then(|v| v.as_object())
+                .is_some_and(|map| map.values().any(|v| is_fastsh_json_hook_item(kind, v)));
+        }
         JsonHookKind::ClaudeCode => &["hooks", "PreToolUse"],
         JsonHookKind::Zcode => &["hooks", "events", "PreToolUse"],
     };
     json_get_path(&val, arr_path)
         .and_then(|p| p.as_array())
         .is_some_and(|arr| arr.iter().any(|e| is_fastsh_json_hook_entry(kind, e)))
+}
+
+fn atomcode_hooks_for_update(root: &mut Value) -> Result<&mut Map<String, Value>, String> {
+    let hooks = json_ensure_obj_path(root, &["hooks"])?;
+    if hooks
+        .get("fastsh-enforce")
+        .is_some_and(|v| !is_fastsh_json_hook_item(JsonHookKind::AtomCode, v))
+    {
+        return Err("preserved user-owned hooks.fastsh-enforce in hooks.json".into());
+    }
+    Ok(hooks)
 }
 
 fn upsert_json_hook(path: &Path, kind: JsonHookKind, target_exe: &Path) -> Result<bool, String> {
@@ -3475,6 +4147,20 @@ fn upsert_json_hook(path: &Path, kind: JsonHookKind, target_exe: &Path) -> Resul
                         "timeout": 5
                     }]
                 }]
+            }),
+        );
+        return write_json_pretty(path, &root_val);
+    }
+    if kind == JsonHookKind::AtomCode {
+        let hooks_obj = atomcode_hooks_for_update(&mut root_val)?;
+        hooks_obj.retain(|_, v| !is_fastsh_json_hook_item(kind, v));
+        hooks_obj.insert(
+            "fastsh-enforce".to_string(),
+            json!({
+                "event": "pre_tool_use",
+                "matcher": "bash",
+                "command": atomcode_hook_command(target_exe),
+                "timeout_ms": 5000
             }),
         );
         return write_json_pretty(path, &root_val);
@@ -3503,7 +4189,7 @@ fn upsert_json_hook(path: &Path, kind: JsonHookKind, target_exe: &Path) -> Resul
                 }),
             )
         }
-        JsonHookKind::Antigravity => unreachable!(),
+        JsonHookKind::Antigravity | JsonHookKind::AtomCode => unreachable!(),
     };
 
     let parent_obj = json_ensure_obj_path(&mut root_val, parent_path)?;
@@ -3516,28 +4202,19 @@ fn upsert_json_hook(path: &Path, kind: JsonHookKind, target_exe: &Path) -> Resul
     let default_matcher = match kind {
         JsonHookKind::ClaudeCode => "Bash|PowerShell",
         JsonHookKind::Zcode => "Bash",
-        JsonHookKind::Antigravity => unreachable!(),
+        JsonHookKind::Antigravity | JsonHookKind::AtomCode => unreachable!(),
     };
 
-    if let Some(existing) = pre_arr.iter_mut().find(|e| is_fastsh_json_hook_entry(kind, e)) {
-        let mut sole_fastsh = false;
-        if let Some(hooks) = existing.get_mut("hooks").and_then(|v| v.as_array_mut()) {
-            let mut updated_first = false;
-            hooks.retain_mut(|item| {
-                if is_fastsh_json_hook_item(kind, item) {
-                    if !updated_first {
-                        *item = hook_item.clone();
-                        updated_first = true;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    true
-                }
-            });
-            sole_fastsh = hooks.len() == 1;
+    // Older installs (or a path change) can leave several fastsh PreToolUse groups. Keep a single
+    // fastsh command per matcher while preserving other hooks and custom matcher scopes.
+    let mut seen: std::collections::HashSet<Option<String>> = std::collections::HashSet::new();
+    pre_arr.retain_mut(|existing| {
+        if !is_fastsh_json_hook_entry(kind, existing) {
+            return true;
         }
+        let sole_fastsh = existing["hooks"]
+            .as_array()
+            .is_some_and(|hooks| hooks.iter().all(|item| is_fastsh_json_hook_item(kind, item)));
         // Upgrade a fastsh-only Claude Code `"Bash"` entry to `"Bash|PowerShell"` without altering
         // any shared user hook's matcher.
         if kind == JsonHookKind::ClaudeCode
@@ -3548,7 +4225,25 @@ fn upsert_json_hook(path: &Path, kind: JsonHookKind, target_exe: &Path) -> Resul
                 obj.insert("matcher".to_string(), json!(default_matcher));
             }
         }
-    } else {
+        let matcher = existing.get("matcher").and_then(Value::as_str).map(str::to_owned);
+        let mut keep = seen.insert(matcher);
+        let Some(hooks) = existing.get_mut("hooks").and_then(Value::as_array_mut) else {
+            return true;
+        };
+        hooks.retain_mut(|item| {
+            if !is_fastsh_json_hook_item(kind, item) {
+                return true;
+            }
+            if !keep {
+                return false;
+            }
+            *item = hook_item.clone();
+            keep = false;
+            true
+        });
+        !hooks.is_empty()
+    });
+    if seen.is_empty() {
         pre_arr.push(json!({
             "matcher": default_matcher,
             "hooks": [hook_item]
@@ -3572,11 +4267,28 @@ fn remove_json_hook(path: &Path, kind: JsonHookKind) -> Result<bool, String> {
         let _ = write_json_pretty(path, &root_val)?;
         return Ok(true);
     }
+    if kind == JsonHookKind::AtomCode {
+        let Some(hooks_obj) = json_get_obj_path_mut(&mut root_val, &["hooks"]) else {
+            return Ok(false);
+        };
+        let before = hooks_obj.len();
+        hooks_obj.retain(|_, v| !is_fastsh_json_hook_item(kind, v));
+        if hooks_obj.len() == before {
+            return Ok(false);
+        }
+        if hooks_obj.is_empty() {
+            if let Some(obj) = root_val.as_object_mut() {
+                obj.remove("hooks");
+            }
+        }
+        let _ = write_json_pretty(path, &root_val)?;
+        return Ok(true);
+    }
 
     let parent_path: &[&str] = match kind {
         JsonHookKind::ClaudeCode => &["hooks"],
         JsonHookKind::Zcode => &["hooks", "events"],
-        JsonHookKind::Antigravity => unreachable!(),
+        JsonHookKind::Antigravity | JsonHookKind::AtomCode => unreachable!(),
     };
     let Some(parent_obj) = json_get_obj_path_mut(&mut root_val, parent_path) else {
         return Ok(false);
@@ -4839,6 +5551,7 @@ mod tests {
                 codebuddy_home: up.join(".codebuddy"),
                 qoder_home: up.join(".qoder"),
                 strata_home: up.join(".strata"),
+                atomcode_home: up.join(".atomcode"),
                 dsh_profile: None,
             },
         )
@@ -4981,16 +5694,19 @@ mod tests {
 
         let claude_rule = homes.user_profile.join(".claude").join("rules").join("fastsh.md");
         let agy_config_rule = agy_dir.join("rules").join("fastsh.md");
-        let agy_rule = agy_ide_dir.join("global_workflows").join("fastsh.md");
+        let agy_skill_dir = agy_dir.join("skills").join("fastsh");
+        let agy_skill = agy_skill_dir.join("SKILL.md");
         assert!(claude_rule.is_file());
         assert!(agy_config_rule.is_file());
-        assert!(agy_rule.is_file());
+        assert!(agy_skill.is_file());
+        assert!(!agy_ide_dir.join("global_workflows").join("fastsh.md").exists());
 
         let uout = run_uninstall_with_paths(&homes, false).unwrap();
         assert!(uout.contains("removed"));
         assert!(!claude_rule.exists());
         assert!(!agy_config_rule.exists());
-        assert!(!agy_rule.exists());
+        assert!(!agy_skill.exists());
+        assert!(!agy_skill_dir.exists());
         let codex_after = fs::read_to_string(&codex_cfg).unwrap();
         assert!(codex_after.contains("desc = \"\"\""));
         assert!(!codex_after.contains("[mcp_servers.fastsh.env]"));
@@ -5236,7 +5952,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_dotted_keys_claude_shared_matcher_and_no_phantom_agy_config() {
+    fn codex_dotted_keys_claude_shared_matcher_and_agy_unified_config() {
         let (base, homes) = temp_homes("dotted_and_hooks");
         let codex_dir = homes.user_profile.join(".codex");
         fs::create_dir_all(&codex_dir).unwrap();
@@ -5257,20 +5973,23 @@ mod tests {
         )
         .unwrap();
 
-        // Antigravity IDE-only machine (no ~/.gemini/config/mcp_config.json)
+        // A legacy ~/.gemini/antigravity/mcp_config.json keeps being updated alongside the
+        // Antigravity 2.0 unified ~/.gemini/config/mcp_config.json.
         let agy_ide_dir = homes.user_profile.join(".gemini").join("antigravity");
         fs::create_dir_all(&agy_ide_dir).unwrap();
-        fs::write(agy_ide_dir.join("mcp_config.json"), "{}").unwrap();
+        let agy_ide_cfg = agy_ide_dir.join("mcp_config.json");
+        fs::write(&agy_ide_cfg, "{}").unwrap();
 
         let src_exe = std::env::current_exe().unwrap();
         run_install_with_opts(&homes, &src_exe, false, None, true, false).unwrap();
-        // Second install after --with-rules created ~/.gemini/config/{rules,hooks.json}
         run_install_with_opts(&homes, &src_exe, false, None, true, false).unwrap();
 
-        assert!(
-            !homes.user_profile.join(".gemini").join("config").join("mcp_config.json").exists(),
-            "IDE-only install must not create phantom ~/.gemini/config/mcp_config.json"
-        );
+        let agy_cfg = homes.user_profile.join(".gemini").join("config").join("mcp_config.json");
+        assert!(agy_cfg.is_file(), "Antigravity 2.0 must use ~/.gemini/config/mcp_config.json");
+        for cfg in [&agy_cfg, &agy_ide_cfg] {
+            let v: Value = serde_json::from_str(&fs::read_to_string(cfg).unwrap()).unwrap();
+            assert_eq!(v["mcpServers"]["fastsh"]["tools"]["run"]["eager"], true, "{v}");
+        }
 
         let codex_after_inst = fs::read_to_string(&codex_cfg).unwrap();
         assert!(!codex_after_inst.contains("root-old.exe"));
@@ -6189,6 +6908,8 @@ model:
             ("agy", r#"{"decision":"ask"}"#),
             ("claude-code", "{}"),
             ("zcode", "{}"),
+            ("atomcode", r#"{"action":"allow"}"#),
+            ("atom-code", r#"{"action":"allow"}"#),
         ] {
             let out = run_hook_infallible_with(host, || {
                 run_hook_from_reader(host, &mut std::io::empty())
@@ -6209,7 +6930,14 @@ model:
         // Fallback helper + Err/panic recovery
         assert_eq!(hook_fallback_json("antigravity"), r#"{"decision":"ask"}"#);
         assert_eq!(hook_fallback_json("claude-code"), "{}");
+        assert_eq!(hook_fallback_json("atom-code"), r#"{"action":"allow"}"#);
         assert_eq!(hook_fallback_json("unknown-host"), "{}");
+        assert_eq!(
+            run_hook_infallible_with("atomcode", || -> Result<String, String> {
+                panic!("simulated hook panic")
+            }),
+            r#"{"action":"allow"}"#
+        );
 
         assert_eq!(
             run_hook_infallible_with("antigravity", || Err("simulated hook error".into())),
@@ -6698,26 +7426,69 @@ model:
         assert_eq!(validate_dsh_profile_name("a\\b"), None);
         assert_eq!(validate_dsh_profile_name(""), None);
         assert_eq!(validate_dsh_profile_name("desktop"), Some("desktop".to_string()));
-        assert!(run_install_opts(true, None, false, true, None, Some("../evil")).is_err());
+        assert!(
+            run_install_opts(true, None, false, true, None, Some("../evil"), false, None).is_err()
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
     fn antigravity_rule_and_hook_support_subagents_and_fastsh_cli_fallback() {
-        let agy_rule = render_rule_content(true, RuleNaming::AntigravityCallMcp, true);
+        let agy_rule = render_rule_content(true, RuleNaming::Antigravity, true);
+        assert!(agy_rule.starts_with("---\ntrigger: always_on\n"), "{agy_rule}");
+        // Eager names AND the call_mcp_tool fallback: hosts that ignore `eager` keep working.
+        for name in ["mcp_fastsh_run", "mcp_fastsh_run_batch", "mcp_fastsh_session"] {
+            assert!(agy_rule.contains(name), "{name}: {agy_rule}");
+        }
         assert!(agy_rule.contains("call_mcp_tool"), "{agy_rule}");
         assert!(agy_rule.contains("ServerName: \"fastsh\""), "{agy_rule}");
+        assert!(agy_rule.contains("ToolName: \"run\""), "{agy_rule}");
         assert!(agy_rule.contains("EnableMCPTools: true"), "{agy_rule}");
         assert!(agy_rule.contains("fastsh run"), "{agy_rule}");
         assert!(agy_rule.contains("fastsh batch"), "{agy_rule}");
         assert!(agy_rule.contains("--stdin"), "{agy_rule}");
+        assert!(agy_rule.contains("/fastsh"), "{agy_rule}");
+        assert!(agy_rule.contains("# allow-shell"), "{agy_rule}");
+        assert!(agy_rule.contains("executable path in the fastsh MCP configuration"), "{agy_rule}");
+        assert!(!agy_rule.contains("LOCALAPPDATA"), "{agy_rule}");
+        assert!(agy_rule.len() < 2000, "always_on rule must stay lean (len={})", agy_rule.len());
 
-        // Antigravity IDE workflow (always_on_frontmatter=false) also uses AntigravityCallMcp naming!
-        let agy_workflow = render_rule_content(false, RuleNaming::AntigravityCallMcp, true);
-        assert!(!agy_workflow.contains("trigger: always_on"), "{agy_workflow}");
-        assert!(agy_workflow.contains("call_mcp_tool"), "{agy_workflow}");
-        assert!(agy_workflow.contains("EnableMCPTools: true"), "{agy_workflow}");
+        let agy_rule_no_hooks = render_rule_content(false, RuleNaming::Antigravity, false);
+        assert!(!agy_rule_no_hooks.contains("trigger: always_on"), "{agy_rule_no_hooks}");
+        assert!(!agy_rule_no_hooks.contains("# allow-shell"), "{agy_rule_no_hooks}");
+        assert!(agy_rule_no_hooks.contains("call_mcp_tool"), "{agy_rule_no_hooks}");
+
+        let agy_skill = render_skill_content(RuleNaming::Antigravity, true);
+        assert!(agy_skill.starts_with("---\nname: fastsh\ndescription:"), "{agy_skill}");
+        for needle in [
+            "mcp_fastsh_run",
+            "mcp_fastsh_run_batch",
+            "mcp_fastsh_session",
+            "call_mcp_tool",
+            "mcp_fastsh_run_batch",
+            "ToolName: \"run\" | \"run_batch\" | \"session\"",
+            "EnableMCPTools: true",
+            "jobs:",
+            "$OUT_a",
+            "outline",
+            "slice",
+            "rg --counts",
+            "fetch <url>",
+            "--query",
+            "compact: true",
+            "max_output_bytes",
+            "# allow-shell",
+            "executable path in the fastsh MCP configuration",
+        ] {
+            assert!(agy_skill.contains(needle), "{needle}: {agy_skill}");
+        }
+        assert!(!agy_skill.contains("LOCALAPPDATA"), "{agy_skill}");
+        let agy_skill_no_hooks = render_skill_content(RuleNaming::Antigravity, false);
+        assert!(!agy_skill_no_hooks.contains("# allow-shell"), "{agy_skill_no_hooks}");
+        let cc_skill = render_skill_content(RuleNaming::DoubleUnderscore, false);
+        assert!(cc_skill.contains("mcp__fastsh__run_batch"), "{cc_skill}");
+        assert!(!cc_skill.contains("call_mcp_tool"), "{cc_skill}");
 
         let claude_rule = render_rule_content(false, RuleNaming::DoubleUnderscore, true);
         assert!(!claude_rule.contains("EnableMCPTools"), "{claude_rule}");
@@ -6732,9 +7503,12 @@ model:
 
         let deny = deny_json(HookHost::Antigravity);
         assert!(deny.contains("call_mcp_tool"), "{deny}");
+        assert!(deny.contains("mcp_fastsh_run_batch"), "{deny}");
         assert!(deny.contains("fastsh run"), "{deny}");
         assert!(deny.contains("fastsh batch"), "{deny}");
         assert!(deny.contains("--stdin"), "{deny}");
+        assert!(deny.contains("executable path in the fastsh MCP configuration"), "{deny}");
+        assert!(!deny.contains("LOCALAPPDATA"), "{deny}");
 
         assert!(should_allow_native_shell_for_host(
             HookHost::Antigravity,
@@ -7373,6 +8147,929 @@ model:
         let rules_after = fs::read_to_string(&strata_agents_md).unwrap();
         assert!(rules_after.contains("# User Strata notes"));
         assert!(!rules_after.contains(RULE_BLOCK_START));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_and_uninstall_atomcode_mcp_rules_and_hooks_issue107() {
+        let (base, homes) = temp_homes("atomcode_install");
+        let exe = std::env::current_exe().unwrap();
+        let mcp_cfg = homes.atomcode_home.join("mcp.json");
+        let rules_md = homes.atomcode_home.join("ATOMCODE.md");
+        let hooks_json = homes.atomcode_home.join("hooks.json");
+
+        // 1. Absent ~/.atomcode must not be detected or created.
+        let only_atomcode = ["atomcode".to_string()];
+        let out_absent = run_install_filtered(
+            &homes,
+            &exe,
+            false,
+            None,
+            true,
+            false,
+            Some(&only_atomcode),
+        )
+        .unwrap();
+        assert!(!mcp_cfg.exists(), "out: {out_absent}");
+        assert!(!rules_md.exists());
+        assert!(!hooks_json.exists());
+
+        // 2. Seed existing AtomCode directory, user MCP server, ATOMCODE.md, and map-based hooks.json.
+        fs::create_dir_all(&homes.atomcode_home).unwrap();
+        let orig_mcp = r#"{"mcpServers":{"other":{"command":"other.exe","args":[]}}}"#;
+        let orig_rules = "# User AtomCode notes\nKeep existing user preferences.\n";
+        let orig_hooks = r#"{"hooks":{"user-guard":{"event":"pre_tool_use","matcher":"edit","command":"echo hi"}}}"#;
+        fs::write(&mcp_cfg, orig_mcp).unwrap();
+        fs::write(&rules_md, orig_rules).unwrap();
+        fs::write(&hooks_json, orig_hooks).unwrap();
+
+        // 3. Dry run reports AtomCode MCP, ATOMCODE.md, and hooks.json without mutating files.
+        let dry_out = run_install_filtered(
+            &homes,
+            &exe,
+            true,
+            None,
+            true,
+            false,
+            Some(&only_atomcode),
+        )
+        .unwrap();
+        assert!(dry_out.contains("AtomCode"), "dry_out: {dry_out}");
+        assert!(dry_out.contains("mcp.json"), "dry_out: {dry_out}");
+        assert!(dry_out.contains("ATOMCODE.md"), "dry_out: {dry_out}");
+        assert!(dry_out.contains("hooks.json"), "dry_out: {dry_out}");
+        assert_eq!(fs::read_to_string(&mcp_cfg).unwrap(), orig_mcp);
+        assert_eq!(fs::read_to_string(&rules_md).unwrap(), orig_rules);
+        assert_eq!(fs::read_to_string(&hooks_json).unwrap(), orig_hooks);
+
+        // 4. Install with --no-hooks: writes Standard MCP shape (no `type`), marked rules without `# allow-shell`, and leaves hooks.json untouched.
+        let out_no_hooks = run_install_filtered(
+            &homes,
+            &exe,
+            false,
+            None,
+            true,
+            true,
+            Some(&only_atomcode),
+        )
+        .unwrap();
+        assert!(out_no_hooks.contains("AtomCode"), "out: {out_no_hooks}");
+        let mcp_val: Value = serde_json::from_str(&fs::read_to_string(&mcp_cfg).unwrap()).unwrap();
+        assert_eq!(mcp_val["mcpServers"]["other"]["command"], "other.exe");
+        assert!(mcp_val["mcpServers"]["fastsh"]["command"].is_string());
+        assert_eq!(mcp_val["mcpServers"]["fastsh"]["args"], json!(["mcp"]));
+        assert!(mcp_val["mcpServers"]["fastsh"].get("type").is_none());
+        assert!(homes.atomcode_home.join("mcp.json.fastsh.bak").is_file());
+
+        let rules_no_hooks = fs::read_to_string(&rules_md).unwrap();
+        assert!(rules_no_hooks.contains("# User AtomCode notes"));
+        assert!(rules_no_hooks.contains("mcp__fastsh__run"));
+        assert!(rules_no_hooks.contains("mcp__fastsh__run_batch"));
+        assert!(rules_no_hooks.contains("mcp__fastsh__session"));
+        assert!(!rules_no_hooks.contains("# allow-shell"));
+        assert_eq!(fs::read_to_string(&hooks_json).unwrap(), orig_hooks);
+
+        // 5. Install with hooks enabled: updates ATOMCODE.md with `# allow-shell` and adds `hooks.fastsh-enforce` preserving `user-guard`.
+        let out_hooks = run_install_filtered(
+            &homes,
+            &exe,
+            false,
+            None,
+            true,
+            false,
+            Some(&only_atomcode),
+        )
+        .unwrap();
+        assert!(out_hooks.contains("AtomCode"), "out: {out_hooks}");
+        assert!(fs::read_to_string(&rules_md)
+            .unwrap()
+            .contains("# allow-shell"));
+        let hooks_val: Value =
+            serde_json::from_str(&fs::read_to_string(&hooks_json).unwrap()).unwrap();
+        assert_eq!(hooks_val["hooks"]["user-guard"]["matcher"], "edit");
+        let enforce = &hooks_val["hooks"]["fastsh-enforce"];
+        assert_eq!(enforce["event"], "pre_tool_use");
+        assert_eq!(enforce["matcher"], "bash");
+        assert_eq!(enforce["timeout_ms"], 5000);
+        assert!(enforce["command"]
+            .as_str()
+            .is_some_and(|c| c.contains("hook atomcode")));
+        assert!(homes.atomcode_home.join("hooks.json.fastsh.bak").is_file());
+        assert!(json_hook_has_fastsh(&hooks_json, JsonHookKind::AtomCode));
+
+        // 6. Second install is idempotent.
+        run_install_filtered(
+            &homes,
+            &exe,
+            false,
+            None,
+            true,
+            false,
+            Some(&only_atomcode),
+        )
+        .unwrap();
+        let hooks_after_second: Value =
+            serde_json::from_str(&fs::read_to_string(&hooks_json).unwrap()).unwrap();
+        assert_eq!(hooks_after_second, hooks_val);
+
+        // 7. Uninstall removes only fastsh entries and preserves user MCP server, ATOMCODE.md notes, and user-guard hook.
+        run_uninstall_with_paths(&homes, false).unwrap();
+        let mcp_after: Value = serde_json::from_str(&fs::read_to_string(&mcp_cfg).unwrap()).unwrap();
+        assert!(mcp_after["mcpServers"].get("fastsh").is_none());
+        assert_eq!(mcp_after["mcpServers"]["other"]["command"], "other.exe");
+        let rules_after = fs::read_to_string(&rules_md).unwrap();
+        assert!(rules_after.contains("# User AtomCode notes"));
+        assert!(!rules_after.contains(RULE_BLOCK_START));
+        let hooks_after: Value =
+            serde_json::from_str(&fs::read_to_string(&hooks_json).unwrap()).unwrap();
+        assert!(hooks_after["hooks"].get("fastsh-enforce").is_none());
+        assert_eq!(hooks_after["hooks"]["user-guard"]["matcher"], "edit");
+        assert!(!json_hook_has_fastsh(&hooks_json, JsonHookKind::AtomCode));
+
+        // 8. When hooks.json contains only fastsh-enforce, remove_json_hook removes empty `"hooks"` map cleanly.
+        let solo_hooks = homes.atomcode_home.join("hooks-solo.json");
+        let installed = homes.local_appdata.join("fastsh").join("fastsh.exe");
+        assert!(!upsert_json_hook(&solo_hooks, JsonHookKind::AtomCode, &installed).unwrap());
+        assert!(json_hook_has_fastsh(&solo_hooks, JsonHookKind::AtomCode));
+        assert!(remove_json_hook(&solo_hooks, JsonHookKind::AtomCode).unwrap());
+        let solo_after: Value =
+            serde_json::from_str(&fs::read_to_string(&solo_hooks).unwrap()).unwrap();
+        assert_eq!(solo_after, json!({}));
+        assert!(!json_hook_has_fastsh(&solo_hooks, JsonHookKind::AtomCode));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn atomcode_pre_tool_use_hook_blocks_bash_and_allows_bypasses_issue107() {
+        assert_eq!(HookHost::parse("atomcode"), Ok(HookHost::AtomCode));
+        assert_eq!(HookHost::parse("atom-code"), Ok(HookHost::AtomCode));
+        assert_eq!(hook_fallback_json("atomcode"), r#"{"action":"allow"}"#);
+
+        let (base, homes) = temp_homes("atomcode_hook");
+        let exe = std::env::current_exe().unwrap();
+
+        // Fail open when AtomCode MCP is not configured.
+        assert_eq!(
+            evaluate_pre_tool_use_hook_with_homes(
+                HookHost::AtomCode,
+                r#"{"tool_name":"bash","tool_input":{"command":"git status"}}"#,
+                Some(&homes),
+            ),
+            r#"{"action":"allow"}"#
+        );
+
+        // Configure AtomCode MCP.
+        fs::create_dir_all(&homes.atomcode_home).unwrap();
+        let only_atomcode = ["atomcode".to_string()];
+        run_install_filtered(
+            &homes,
+            &exe,
+            false,
+            None,
+            false,
+            true,
+            Some(&only_atomcode),
+        )
+        .unwrap();
+
+        // Blocks bash across supported payload field aliases.
+        for payload in [
+            r#"{"tool_name":"bash","tool_input":{"command":"git status"}}"#,
+            r#"{"toolName":"Bash","toolInput":{"command":"rg foo src"}}"#,
+            r#"{"tool":"bash","input":{"cmd":"ls -la"}}"#,
+            r#"{"tool":"BASH","toolArgs":{"CommandLine":"dir /s"}}"#,
+            // No tool name but a command: the hook is registered with `matcher: "bash"`, so treat it as bash.
+            r#"{"tool_input":{"command":"git status"}}"#,
+        ] {
+            let out = evaluate_pre_tool_use_hook_with_homes(
+                HookHost::AtomCode,
+                payload,
+                Some(&homes),
+            );
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["action"], "block", "payload: {payload}");
+            assert!(
+                v["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("mcp__fastsh__run")),
+                "out: {out}"
+            );
+        }
+
+        // Allows `# allow-shell`, background execution, non-bash tools, MCP fastsh tools, and empty/malformed stdin.
+        for payload in [
+            r#"{"tool_name":"bash","tool_input":{"command":"git status # allow-shell"}}"#,
+            r#"{"tool_name":"bash","tool_input":{"command":"npm run dev","run_in_background":true}}"#,
+            r#"{"tool_name":"bash","tool_input":{"command":"npm run dev","background":true}}"#,
+            r#"{"tool_name":"bash","tool_input":{"command":"   "}}"#,
+            r#"{"tool_name":"bash","tool_input":"git status"}"#,
+            "{}",
+            r#"{"tool_name":"read_file","tool_input":{"path":"README.md"}}"#,
+            r#"{"tool_name":"mcp__fastsh__run","tool_input":{"cmd":"ls"}}"#,
+            "",
+            "not valid json",
+        ] {
+            assert_eq!(
+                evaluate_pre_tool_use_hook_with_homes(
+                    HookHost::AtomCode,
+                    payload,
+                    Some(&homes),
+                ),
+                r#"{"action":"allow"}"#,
+                "payload: {payload}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn atomcode_commands_handle_windows_paths_and_match_only_the_guard() {
+        let owned = |cmd: &str| {
+            is_fastsh_json_hook_item(JsonHookKind::AtomCode, &json!({"command": cmd}))
+        };
+        let plain = atomcode_hook_command(Path::new(r"C:\tools\fastsh.exe"));
+        assert_eq!(plain, "C:/tools/fastsh.exe hook atomcode");
+        assert!(owned(&plain));
+        for dir in ["User Name", "A & B (test) %TEMP% !^", "O'Brien", "測試 🚀"] {
+            let path = format!(r"C:\{dir}\Packages\Agent\LocalCache\Local\fastsh\fastsh.exe");
+            let command = atomcode_hook_command(Path::new(&path));
+            assert!(command.starts_with(ATOMCODE_PS_PREFIX), "{command}");
+            assert!(command.contains("/Packages/Agent/LocalCache/Local/fastsh/fastsh.exe"));
+            assert!(!command.contains(['"', '&', '!', '^']));
+            assert!(!command.contains("%TEMP%"));
+            assert!(owned(&command), "{command}");
+            assert!(!owned(&format!("{command} && echo hi")));
+        }
+        // Custom `--binary` / `--no-copy` names (`*fastsh*.exe`) are recognized too (Issue #121),
+        // in both the direct and the PowerShell-escaped forms.
+        let custom = atomcode_hook_command(Path::new(r"D:\My Apps (x64)\FastSH-x64.EXE"));
+        assert!(custom.starts_with(ATOMCODE_PS_PREFIX), "{custom}");
+        assert!(owned(&custom), "{custom}");
+        let custom_plain = atomcode_hook_command(Path::new(r"D:\tools\fastsh-dev.exe"));
+        assert_eq!(custom_plain, "D:/tools/fastsh-dev.exe hook atomcode");
+        assert!(owned(&custom_plain));
+        assert!(!owned(&atomcode_hook_command(Path::new(r"D:\My Apps (x64)\fsh.exe"))));
+        assert!(!owned(&atomcode_hook_command(Path::new(r"D:\fastsh (x64)\fsh.exe"))));
+        for cmd in [
+            r#""C:\Old Tools\fastsh.exe" hook atomcode"#,
+            "fastsh.exe  hook  atomcode",
+            "FASTSH\thook\tatom-code",
+            " 'C:/bin/fastsh.exe' hook atom-code ",
+            "fastsh-audit.exe hook atomcode",
+        ] {
+            assert!(owned(cmd), "{cmd}");
+        }
+        for cmd in [
+            "echo fastsh hook atomcode",
+            "fsh-audit.exe hook atomcode",
+            "fastsh-audit.cmd hook atomcode",
+            "C:/fastsh/audit.exe hook atomcode",
+            "fastsh.exe hook atomcode-log",
+            "fastsh.exe hook atomcode && echo hi",
+            "fastsh.exe hook atomcode --custom",
+            "echo&c:/tools/fastsh.exe hook atomcode",
+            r#""C:/tools/fastsh.exe"hook atomcode"#,
+            r#""C:/tools/fastsh.exe hook atomcode"#,
+        ] {
+            assert!(!owned(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn atomcode_hook_conflicts_preserve_user_commands_and_existing_backup() {
+        let (base, homes) = temp_homes("atomcode_conflict");
+        fs::create_dir_all(&homes.atomcode_home).unwrap();
+        let path = homes.atomcode_home.join("hooks.json");
+        let bak = homes.atomcode_home.join("hooks.json.fastsh.bak");
+        let exe = Path::new("C:/My Tools/fastsh.exe");
+        let kind = JsonHookKind::AtomCode;
+        let mut user = json!({"hooks": {
+            "fastsh-enforce": {"command":"node my-policy.js"},
+            "notice": {"command":"echo fastsh hook atomcode"},
+            "audit": {"command":"\"C:/tools/fastsh-audit.exe\" hook atomcode-log"},
+            "custom": {"event":"post_tool_use","command":"fastsh hook atomcode"},
+            "other-tool": {"matcher":"edit","command":"fastsh hook atomcode"}
+        }});
+        let original = user.to_string();
+        fs::write(&path, &original).unwrap();
+        let dry = run_install_filtered(
+            &homes,
+            exe,
+            true,
+            None,
+            true,
+            false,
+            Some(&["atomcode".to_string()]),
+        )
+        .unwrap();
+        assert!(dry.contains("would skip") && dry.contains("user-owned"), "{dry}");
+        assert!(!json_hook_has_fastsh(&path, kind));
+        assert!(!remove_json_hook(&path, kind).unwrap());
+        let err = upsert_json_hook(&path, kind, exe).unwrap_err();
+        assert!(err.contains("user-owned"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(!bak.exists());
+
+        // A user-owned key must survive even when another entry really is ours.
+        fs::write(&bak, "original backup").unwrap();
+        let mut mixed = user.clone();
+        mixed["hooks"]["alias"] = json!({"command": "fastsh.exe  hook  atom-code"});
+        fs::write(&path, mixed.to_string()).unwrap();
+        assert!(json_hook_has_fastsh(&path, kind));
+        assert!(upsert_json_hook(&path, kind, exe).is_err());
+        assert_eq!(read_json_object_or_empty(&path).unwrap(), mixed);
+        assert!(remove_json_hook(&path, kind).unwrap());
+        assert_eq!(read_json_object_or_empty(&path).unwrap(), user);
+
+        user["hooks"].as_object_mut().unwrap().remove("fastsh-enforce");
+        fs::write(&path, user.to_string()).unwrap();
+        upsert_json_hook(&path, kind, exe).unwrap();
+        assert!(json_hook_has_fastsh(&path, kind));
+        assert!(remove_json_hook(&path, kind).unwrap());
+        assert_eq!(read_json_object_or_empty(&path).unwrap(), user);
+        assert_eq!(fs::read_to_string(&bak).unwrap(), "original backup");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn atomcode_disabled_or_invalid_mcp_never_enforces_bash() {
+        let (base, homes) = temp_homes("atomcode_disabled");
+        fs::create_dir_all(&homes.atomcode_home).unwrap();
+        let config = homes.atomcode_home.join("mcp.json");
+        let rules = homes.atomcode_home.join("ATOMCODE.md");
+        let hooks = homes.atomcode_home.join("hooks.json");
+        let exe = std::env::current_exe().unwrap();
+        let only = ["atomcode".to_string()];
+        let install = |dry| {
+            run_install_filtered(&homes, &exe, dry, None, true, false, Some(&only)).unwrap()
+        };
+        let action = || {
+            let out = evaluate_pre_tool_use_hook_with_homes(
+                HookHost::AtomCode,
+                r#"{"tool_name":"bash","tool_input":{"command":"git status"}}"#,
+                Some(&homes),
+            );
+            serde_json::from_str::<Value>(&out).unwrap()["action"].clone()
+        };
+        let set = |entry: Value| {
+            fs::write(&config, json!({"mcpServers":{"fastsh":entry}}).to_string()).unwrap();
+        };
+        let disabled = json!({"command":"fastsh.exe","args":["mcp"],"disabled":true});
+        set(disabled.clone());
+        let before = fs::read(&config).unwrap();
+        for dry in [true, false] {
+            let out = install(dry);
+            assert!(out.contains("fastsh MCP disabled"), "{out}");
+            assert!(!out.contains("Restart your AI agent"));
+            assert!(!out.contains("hooks.json") && !out.contains("ATOMCODE.md"));
+            assert_eq!(fs::read(&config).unwrap(), before);
+            assert!(!homes.atomcode_home.join("mcp.json.fastsh.bak").exists());
+            assert!(!rules.exists() && !hooks.exists());
+            assert_eq!(action(), "allow");
+        }
+        set(json!({"command":"fastsh.exe","args":["mcp"],"disabled":false}));
+        install(false);
+        assert!(rules.exists() && hooks.exists());
+        assert_eq!(action(), "block");
+        for invalid in [
+            disabled,
+            Value::Null,
+            json!("bad"),
+            json!({}),
+            json!({"command":" "}),
+            json!({"command":"fastsh.exe","args":[false]}),
+            json!({"command":"fastsh.exe","disabled":"true"}),
+        ] {
+            set(invalid.clone());
+            assert!(!is_hook_host_configured(HookHost::AtomCode, &homes), "{invalid}");
+            assert_eq!(action(), "allow", "{invalid}");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn atomcode_hooks_json_dedupes_aliases_and_rejects_non_object_hooks_issue107() {
+        let (base, homes) = temp_homes("atomcode_hooks_edge");
+        let exe = homes.local_appdata.join("fastsh").join("fastsh.exe");
+        fs::create_dir_all(&homes.atomcode_home).unwrap();
+        let hooks_json = homes.atomcode_home.join("hooks.json");
+        let hooks_bak = homes.atomcode_home.join("hooks.json.fastsh.bak");
+
+        // A hand-written fastsh entry under another key (spelled with the `atom-code` alias)
+        // is folded into `fastsh-enforce` so the guard never runs twice; user hooks survive.
+        fs::write(
+            &hooks_json,
+            r#"{"hooks":{"my-fastsh":{"event":"pre_tool_use","matcher":"bash","command":"\"C:/tools/fastsh.exe\" hook atom-code"},"user-guard":{"event":"pre_tool_use","matcher":"edit","command":"echo hi"}}}"#,
+        )
+        .unwrap();
+        assert!(json_hook_has_fastsh(&hooks_json, JsonHookKind::AtomCode));
+        upsert_json_hook(&hooks_json, JsonHookKind::AtomCode, &exe).unwrap();
+        let v: Value = serde_json::from_str(&fs::read_to_string(&hooks_json).unwrap()).unwrap();
+        let map = v["hooks"].as_object().unwrap();
+        assert!(!map.contains_key("my-fastsh"), "{v}");
+        assert!(map.contains_key("fastsh-enforce"), "{v}");
+        assert_eq!(map["user-guard"]["matcher"], "edit");
+        assert_eq!(map.len(), 2, "{v}");
+
+        // Uninstall also removes alias-spelled fastsh entries and drops the emptied `hooks` map.
+        fs::write(
+            &hooks_json,
+            r#"{"hooks":{"my-fastsh":{"command":"C:/tools/fastsh.exe hook atom-code"}}}"#,
+        )
+        .unwrap();
+        assert!(remove_json_hook(&hooks_json, JsonHookKind::AtomCode).unwrap());
+        let v: Value = serde_json::from_str(&fs::read_to_string(&hooks_json).unwrap()).unwrap();
+        assert_eq!(v, json!({}));
+
+        // Non-object `hooks`: install errors without touching the file or writing a backup;
+        // detection and uninstall treat it as "no fastsh hook".
+        for bad in [r#"{"hooks":[]}"#, r#"{"hooks":null}"#, r#"{"hooks":"x"}"#] {
+            fs::write(&hooks_json, bad).unwrap();
+            let _ = fs::remove_file(&hooks_bak);
+            assert!(
+                upsert_json_hook(&hooks_json, JsonHookKind::AtomCode, &exe).is_err(),
+                "bad: {bad}"
+            );
+            assert_eq!(fs::read_to_string(&hooks_json).unwrap(), bad);
+            assert!(!hooks_bak.exists(), "bad: {bad}");
+            assert!(!json_hook_has_fastsh(&hooks_json, JsonHookKind::AtomCode));
+            assert!(!remove_json_hook(&hooks_json, JsonHookKind::AtomCode).unwrap());
+            assert_eq!(fs::read_to_string(&hooks_json).unwrap(), bad);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pretooluse_rejects_backslash_quote_desync_in_and_out_of_quotes() {
+        // Bash treats `\"` / `\'` as literal quotes while PowerShell does not (and vice versa
+        // for `\` itself): any sequence that desyncs the two quote states must fail closed.
+        for cmd in [
+            r#"fastsh run "x\"y" ; whoami # ""#,
+            r#"fastsh run "x\\\"y" ; whoami # ""#,
+            r#"fastsh run \" ; whoami # ""#,
+            r#"fastsh run a\" ; whoami # ""#,
+            r#"fastsh run \' ; whoami # '"#,
+            r#"fastsh run \; whoami"#,
+            r#"fastsh run "c:\repo\" ; whoami ; """#,
+            r#"fastsh run \\\" ; whoami # ""#,
+        ] {
+            assert!(!is_clean_fastsh_cli_rhs(cmd), "expected DENY: {cmd}");
+            for host in [HookHost::Antigravity, HookHost::ClaudeCode, HookHost::Zcode] {
+                assert!(
+                    !should_allow_native_shell_for_host(host, cmd, false),
+                    "expected DENY on {host:?}: {cmd}"
+                );
+            }
+        }
+        for cmd in [
+            r#"fastsh run "c:\users\foo""#,
+            r#"fastsh run "c:\users\foo\\""#,
+            r#"fastsh run c:\users\foo"#,
+            r#"fastsh run c:\\users\\foo"#,
+            r#"fastsh run \\"quoted ; text""#,
+            r#"fastsh run 'it''s \ fine'"#,
+            r#"fastsh run "a""b""#,
+        ] {
+            assert!(is_clean_fastsh_cli_rhs(cmd), "expected ALLOW: {cmd}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_binary_resolution_and_name_validation_issue121() {
+        let (base, homes) = temp_homes("issue121_resolve");
+        let scoop_cur = base.join("scoop").join("apps").join("fastsh").join("current");
+        fs::create_dir_all(&scoop_cur).unwrap();
+        let scoop_exe = scoop_cur.join("fastsh.exe");
+        fs::write(&scoop_exe, b"fake").unwrap();
+        // `.`/`..` are cleaned lexically: the `current` junction name is preserved.
+        let rel = resolve_explicit_binary_path(
+            r".\current\..\current\fastsh.exe",
+            &homes.user_profile,
+            scoop_cur.parent().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rel, scoop_exe);
+
+        let home_bin_dir = homes.user_profile.join("mytools");
+        fs::create_dir_all(&home_bin_dir).unwrap();
+        let home_bin = home_bin_dir.join("FastSH-x64.EXE");
+        fs::write(&home_bin, b"fake").unwrap();
+        for raw in [r"~\mytools\FastSH-x64.EXE", "~/mytools/FastSH-x64.EXE"] {
+            assert_eq!(
+                resolve_explicit_binary_path(raw, &homes.user_profile, &base).unwrap(),
+                home_bin,
+                "{raw}"
+            );
+        }
+        for bad in ["", "   "] {
+            assert!(resolve_explicit_binary_path(bad, &homes.user_profile, &base).is_err());
+        }
+        let dir_err = resolve_explicit_binary_path(
+            scoop_cur.to_str().unwrap(),
+            &homes.user_profile,
+            &base,
+        )
+        .unwrap_err();
+        assert!(dir_err.contains("existing file"), "{dir_err}");
+        assert!(resolve_explicit_binary_path(
+            base.join("missing-fastsh.exe").to_str().unwrap(),
+            &homes.user_profile,
+            &base
+        )
+        .is_err());
+        let renamed = base.join("fsh.exe");
+        fs::write(&renamed, b"fake").unwrap();
+        let not_exe = base.join("fastsh.cmd");
+        fs::write(&not_exe, b"@echo off").unwrap();
+        for bad in [&renamed, &not_exe] {
+            let err = resolve_explicit_binary_path(bad.to_str().unwrap(), &homes.user_profile, &base)
+                .unwrap_err();
+            assert!(err.contains("must be an .exe"), "{err}");
+        }
+        assert!(is_fastsh_exe_name(Path::new(r"C:\x\FASTSH.EXE")));
+        assert!(is_fastsh_exe_name(Path::new("my-fastsh-dev.exe")));
+        assert!(!is_fastsh_exe_name(Path::new(r"C:\fastsh\other.exe")));
+        assert!(!is_fastsh_exe_name(Path::new("fastsh")));
+
+        let err = run_install_opts(true, None, false, true, None, None, true, Some("x.exe")).unwrap_err();
+        assert!(err.contains("cannot be used together"), "{err}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hook_ownership_matches_custom_names_and_dedupes_issue121() {
+        let (base, _) = temp_homes("issue121_hook_ownership");
+        let settings = base.join("settings.json");
+        let new_exe = base.join("My Apps").join("FastSH-x64.EXE");
+        for kind in [JsonHookKind::ClaudeCode, JsonHookKind::Zcode] {
+            let user_hook = match kind {
+                JsonHookKind::ClaudeCode => json!({
+                    "type": "command", "command": r#""D:/fastsh/other.exe" hook claude-code"#
+                }),
+                JsonHookKind::Zcode => json!({
+                    "type": "process", "command": r"D:\fastsh\other.exe", "args": ["hook", "zcode"]
+                }),
+                _ => unreachable!(),
+            };
+            fs::write(&settings, "{}").unwrap();
+            upsert_json_hook(&settings, kind, Path::new("fastsh.exe")).unwrap();
+            let mut root = read_json_object_or_empty(&settings).unwrap();
+            let pointer = if kind == JsonHookKind::ClaudeCode {
+                "/hooks/PreToolUse"
+            } else {
+                "/hooks/events/PreToolUse"
+            };
+            // Simulate an older install that left a duplicate group plus a user hook.
+            let entries = root.pointer_mut(pointer).unwrap().as_array_mut().unwrap();
+            entries.push(entries[0].clone());
+            entries[0]["hooks"].as_array_mut().unwrap().insert(0, user_hook.clone());
+            fs::write(&settings, root.to_string()).unwrap();
+            for _ in 0..2 {
+                upsert_json_hook(&settings, kind, &new_exe).unwrap();
+                let root = read_json_object_or_empty(&settings).unwrap();
+                let entries = root.pointer(pointer).unwrap().as_array().unwrap();
+                assert_eq!(entries.len(), 1, "{root}");
+                let hooks = entries[0]["hooks"].as_array().unwrap();
+                assert_eq!(hooks.len(), 2, "{root}");
+                assert_eq!(hooks[0], user_hook);
+                assert!(hooks[1]["command"].as_str().unwrap().contains("FastSH-x64.EXE"));
+            }
+            assert!(json_hook_has_fastsh(&settings, kind));
+            assert!(remove_json_hook(&settings, kind).unwrap());
+            let root = read_json_object_or_empty(&settings).unwrap();
+            assert_eq!(root.pointer(pointer).unwrap()[0]["hooks"], json!([user_hook]));
+            assert!(!json_hook_has_fastsh(&settings, kind));
+        }
+
+        // Claude Code commands pass through a shell: `$` and backticks are escaped and still
+        // recognized; a native backslash before `$` is a directory boundary, not an escape.
+        assert_eq!(
+            claude_code_hook_command(Path::new("D:/My $Tools/`bin`/fastsh.exe")),
+            r#""D:/My \$Tools/\`bin\`/fastsh.exe" hook claude-code"#
+        );
+        let item = |cmd: &str| json!({ "command": cmd });
+        let escaped = claude_code_hook_command(Path::new("D:/bin/fastsh$dev.exe"));
+        assert!(is_fastsh_json_hook_item(JsonHookKind::ClaudeCode, &item(&escaped)));
+        for not_ours in [
+            r#""D:\fastsh\$other.exe" hook claude-code"#,
+            r#""D:/fastsh/other.exe" hook claude-code"#,
+            "echo fastsh.exe hook claude-code",
+            r#""D:/fastsh.exe" hook claude-code --extra"#,
+        ] {
+            assert!(
+                !is_fastsh_json_hook_item(JsonHookKind::ClaudeCode, &item(not_ours)),
+                "{not_ours}"
+            );
+        }
+        assert!(is_fastsh_json_hook_item(
+            JsonHookKind::ClaudeCode,
+            &item("fastsh hook claude-code")
+        ));
+        assert!(!is_fastsh_json_hook_item(
+            JsonHookKind::Antigravity,
+            &item("fastsh hook antigravity")
+        ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_no_copy_explicit_binary_and_managed_paths_issue121() {
+        let (base, homes) = temp_homes("issue121_inplace");
+        let appdata_dir = homes.local_appdata.join("fastsh");
+        let appdata_exe = appdata_dir.join("fastsh.exe");
+        let shortcut = start_menu_shortcut_path(&homes);
+
+        let zcode_dir = homes.user_profile.join(".zcode").join("cli");
+        fs::create_dir_all(&zcode_dir).unwrap();
+        let zcode_cfg = zcode_dir.join("config.json");
+        fs::write(&zcode_cfg, "{}").unwrap();
+        let claude_cfg = homes.claude_json_dir.join(".claude.json");
+        fs::write(&claude_cfg, "{}").unwrap();
+        fs::create_dir_all(&homes.claude_config_dir).unwrap();
+        let claude_settings = homes.claude_config_dir.join("settings.json");
+        fs::write(&claude_settings, "{}").unwrap();
+        let only = ["zcode".to_string(), "claude-code".to_string()];
+        let install = |src: &Path, dry: bool, mode: &InstallBinaryMode| {
+            run_install_with_mode(&homes, src, dry, None, true, false, Some(&only), mode)
+        };
+        let read = |p: &Path| -> Value { serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap() };
+
+        // 1. `--no-copy`: no %LOCALAPPDATA% copy, no shortcut; MCP + hooks use the exe in place.
+        let custom_dir = base.join("custom-bin");
+        fs::create_dir_all(&custom_dir).unwrap();
+        let custom_exe = custom_dir.join("fastsh.exe");
+        fs::write(&custom_exe, b"fake-fastsh").unwrap();
+        let dry = install(&custom_exe, true, &InstallBinaryMode::InPlace).unwrap();
+        assert!(dry.contains("would use in place"), "{dry}");
+        assert!(dry.contains("Start Menu: skipped (--no-copy)"), "{dry}");
+        let out = install(&custom_exe, false, &InstallBinaryMode::InPlace).unwrap();
+        assert!(out.contains("using in place"), "{out}");
+        assert!(!appdata_dir.exists() && !shortcut.exists());
+        let custom_str = custom_exe.to_string_lossy().into_owned();
+        let z = read(&zcode_cfg);
+        assert_eq!(z["mcp"]["servers"]["fastsh"]["command"].as_str(), Some(custom_str.as_str()));
+        assert_eq!(
+            z["hooks"]["events"]["PreToolUse"][0]["hooks"][0]["command"].as_str(),
+            Some(custom_str.as_str())
+        );
+        assert_eq!(
+            read(&claude_cfg)["mcpServers"]["fastsh"]["command"].as_str(),
+            Some(custom_str.as_str())
+        );
+        let cc_hook = read(&claude_settings)["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(cc_hook.contains(&custom_str.replace('\\', "/")), "{cc_hook}");
+        run_uninstall_with_paths(&homes, false).unwrap();
+        let z = read(&zcode_cfg);
+        assert!(z["mcp"]["servers"].get("fastsh").is_none());
+        assert!(z.get("hooks").is_none(), "{z}");
+
+        // 2. `--binary <path>` with a custom `fastsh*.exe` name.
+        let home_bin = homes.user_profile.join("FastSH-x64.EXE");
+        fs::write(&home_bin, b"fake-home-fastsh").unwrap();
+        let out = install(&custom_exe, false, &InstallBinaryMode::Explicit(home_bin.clone())).unwrap();
+        assert!(out.contains("using --binary ->"), "{out}");
+        assert!(out.contains("Start Menu: skipped (--binary)"), "{out}");
+        assert!(!appdata_dir.exists() && !shortcut.exists());
+        let z = read(&zcode_cfg);
+        assert_eq!(
+            z["mcp"]["servers"]["fastsh"]["command"].as_str(),
+            Some(home_bin.to_string_lossy().as_ref())
+        );
+        // Reinstall and uninstall both recognize the custom name (no duplicate / residue).
+        install(&custom_exe, false, &InstallBinaryMode::Explicit(home_bin.clone())).unwrap();
+        let cc = read(&claude_settings);
+        assert_eq!(cc["hooks"]["PreToolUse"].as_array().unwrap().len(), 1, "{cc}");
+        assert_eq!(cc["hooks"]["PreToolUse"][0]["hooks"].as_array().unwrap().len(), 1, "{cc}");
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(!json_hook_has_fastsh(&claude_settings, JsonHookKind::ClaudeCode));
+        assert!(!json_hook_has_fastsh(&zcode_cfg, JsonHookKind::Zcode));
+
+        // 3. A `fastsh.exe` in a Scoop layout is used in place by default; an older
+        //    %LOCALAPPDATA% copy is reported, never overwritten.
+        let scoop_cur = base.join("scoop").join("apps").join("fastsh").join("current");
+        fs::create_dir_all(&scoop_cur).unwrap();
+        let scoop_exe = scoop_cur.join("fastsh.exe");
+        fs::write(&scoop_exe, b"fake-scoop-fastsh").unwrap();
+        fs::create_dir_all(&appdata_dir).unwrap();
+        fs::write(&appdata_exe, b"older-appdata-copy").unwrap();
+        let out = install(&scoop_exe, false, &InstallBinaryMode::Default).unwrap();
+        assert!(out.contains("using managed binary in place") && out.contains("Scoop"), "{out}");
+        assert!(out.contains("Start Menu: skipped (managed by Scoop)"), "{out}");
+        assert!(out.contains("older copy still exists"), "{out}");
+        assert_eq!(fs::read(&appdata_exe).unwrap(), b"older-appdata-copy");
+        assert!(!shortcut.exists());
+        assert_eq!(
+            read(&zcode_cfg)["mcp"]["servers"]["fastsh"]["command"].as_str(),
+            Some(scoop_exe.to_string_lossy().as_ref())
+        );
+        run_uninstall_with_paths(&homes, false).unwrap();
+
+        // 4. Bad names fail closed in every in-place mode; a renamed managed binary copies.
+        let renamed = custom_dir.join("fsh.exe");
+        fs::write(&renamed, b"fake-renamed").unwrap();
+        let err = install(&custom_exe, true, &InstallBinaryMode::Explicit(renamed.clone())).unwrap_err();
+        assert!(err.contains("--binary") && err.contains("must be an .exe"), "{err}");
+        let err = install(&renamed, true, &InstallBinaryMode::InPlace).unwrap_err();
+        assert!(err.contains("--no-copy"), "{err}");
+        let scoop_renamed = scoop_cur.join("fsh.exe");
+        fs::write(&scoop_renamed, b"fake-renamed-scoop").unwrap();
+        let dry = install(&scoop_renamed, true, &InstallBinaryMode::Default).unwrap();
+        assert!(dry.contains("would copy"), "{dry}");
+
+        // 5. A hard link to the %LOCALAPPDATA% copy is the same file, not an "older copy".
+        let linked = custom_dir.join("fastsh-linked.exe");
+        fs::hard_link(&appdata_exe, &linked).unwrap();
+        let dry = install(&linked, true, &InstallBinaryMode::InPlace).unwrap();
+        assert!(!dry.contains("older copy still exists"), "{dry}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_binary_reports_only_retained_locked_old_copy_issue121() {
+        let (base, _) = temp_homes("issue121_install_binary");
+        let src = base.join("src-fastsh.exe");
+        let dst = base.join("dst").join("fastsh.exe");
+        fs::write(&src, b"v1").unwrap();
+        assert_eq!(install_binary(&src, &dst).unwrap(), None);
+        fs::write(&src, b"v2").unwrap();
+        assert_eq!(install_binary(&src, &dst).unwrap(), None, "unlocked old copy is removed");
+        assert_eq!(fs::read(&dst).unwrap(), b"v2");
+        let leftovers: Vec<_> = fs::read_dir(dst.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(leftovers.len(), 1, "{leftovers:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn antigravity_dual_detects_unified_config_and_legacy_target() {
+        let (base, homes) = temp_homes("agy_dual_unified");
+        let unified = homes.user_profile.join(".gemini").join("config").join("mcp_config.json");
+        let agy_targets = |h: &HomePaths| -> Vec<AgentTarget> {
+            detect_targets(h).into_iter().filter(|t| t.id == "antigravity").collect()
+        };
+
+        // Nothing but a Gemini CLI home: not Antigravity, and install creates nothing.
+        let gemini_dir = homes.user_profile.join(".gemini");
+        fs::create_dir_all(&gemini_dir).unwrap();
+        fs::write(gemini_dir.join("settings.json"), r#"{"theme":"Default"}"#).unwrap();
+        let t = agy_targets(&homes);
+        assert_eq!(t.len(), 1);
+        assert!(!t[0].detected);
+        assert_eq!(t[0].config_path, unified);
+
+        // App, CLI, or IDE directory alone selects the unified config.
+        for dir in ["antigravity", "antigravity-cli", "antigravity-ide"] {
+            let d = gemini_dir.join(dir);
+            fs::create_dir_all(&d).unwrap();
+            let t = agy_targets(&homes);
+            assert_eq!(t.len(), 1, "{dir}");
+            assert!(t[0].detected, "{dir}");
+            assert_eq!(t[0].name, "Antigravity");
+            assert_eq!(t[0].config_path, unified, "{dir}");
+            fs::remove_dir_all(&d).unwrap();
+        }
+
+        // An existing legacy ~/.gemini/antigravity/mcp_config.json is a second target.
+        let legacy = gemini_dir.join("antigravity").join("mcp_config.json");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, "{}").unwrap();
+        let t = agy_targets(&homes);
+        assert_eq!(t.len(), 2);
+        assert_eq!(t[0].config_path, unified);
+        assert_eq!(t[1].name, "Antigravity IDE");
+        assert_eq!(t[1].config_path, legacy);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn antigravity_eager_preserves_jsonc_and_user_tools_and_clears_disabled() {
+        let (base, homes) = temp_homes("agy_eager_jsonc");
+        let cfg_dir = homes.user_profile.join(".gemini").join("config");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("mcp_config.json");
+        let initial = concat!(
+            "{\n",
+            "  // Keep user comment\n",
+            "  \"mcpServers\": {\n",
+            "    \"fastsh\": {\n",
+            "      \"command\": \"old.exe\",\n",
+            "      \"args\": [\"mcp\"],\n",
+            "      \"disabled\": true,\n",
+            "      \"tools\": {\n",
+            "        \"run\": { \"eager\": false, \"background\": true },\n",
+            "        \"custom_tool\": { \"eager\": true }\n",
+            "      }\n",
+            "    },\n",
+            "    \"other\": { \"command\": \"other.exe\" }\n",
+            "  }\n",
+            "}\n"
+        );
+        fs::write(&cfg_path, initial).unwrap();
+        assert!(!json_servers_has_fastsh(
+            initial,
+            &["mcpServers"],
+            JsonServerShape::AntigravityEager
+        ));
+        upsert_json_servers(
+            &cfg_path,
+            &["mcpServers"],
+            JsonServerShape::AntigravityEager,
+            None,
+            Path::new(r"C:\fastsh\fastsh.exe"),
+            &["mcp".into()],
+        )
+        .unwrap();
+        let after = fs::read_to_string(&cfg_path).unwrap();
+        assert!(after.contains("// Keep user comment"), "{after}");
+        assert!(json_servers_has_fastsh(&after, &["mcpServers"], JsonServerShape::AntigravityEager));
+        let val = parse_json_str(&after).unwrap();
+        let f = &val["mcpServers"]["fastsh"];
+        assert!(f.get("disabled").is_none());
+        assert_eq!(f["command"], r"C:\fastsh\fastsh.exe");
+        assert_eq!(f["tools"]["run"], json!({ "eager": false, "background": true }));
+        assert_eq!(f["tools"]["custom_tool"]["eager"], true);
+        assert_eq!(f["tools"]["run_batch"]["eager"], true);
+        assert_eq!(f["tools"]["session"]["eager"], true);
+        assert_eq!(val["mcpServers"]["other"]["command"], "other.exe");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn antigravity_with_rules_upgrade_writes_skill_and_drops_legacy_workflow() {
+        let (base, homes) = temp_homes("agy_skill_upgrade");
+        let agy_cfg_dir = homes.user_profile.join(".gemini").join("config");
+        fs::create_dir_all(&agy_cfg_dir).unwrap();
+        fs::write(agy_cfg_dir.join("mcp_config.json"), "{}").unwrap();
+        let wf_dir = homes.user_profile.join(".gemini").join("antigravity").join("global_workflows");
+        fs::create_dir_all(&wf_dir).unwrap();
+        let legacy_wf = wf_dir.join("fastsh.md");
+        let legacy_body = "# fastsh Usage (Windows)\n- old call_mcp_tool guidance\n";
+        let exe = std::env::current_exe().unwrap();
+        let only = ["antigravity".to_string()];
+
+        // A user-owned workflow with the same name is never touched.
+        fs::write(&legacy_wf, "# My own fastsh notes\n").unwrap();
+        run_install_filtered(&homes, &exe, false, None, true, false, Some(&only)).unwrap();
+        assert_eq!(fs::read_to_string(&legacy_wf).unwrap(), "# My own fastsh notes\n");
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(legacy_wf.is_file());
+
+        // Plain install (no --with-rules) keeps the old workflow; --with-rules dry-run reports it.
+        fs::write(agy_cfg_dir.join("mcp_config.json"), "{}").unwrap();
+        fs::write(&legacy_wf, legacy_body).unwrap();
+        run_install_filtered(&homes, &exe, false, None, false, false, Some(&only)).unwrap();
+        assert!(legacy_wf.is_file());
+        let dry = run_install_filtered(&homes, &exe, true, None, true, false, Some(&only)).unwrap();
+        assert!(dry.contains("would remove legacy"), "{dry}");
+        assert!(legacy_wf.is_file());
+
+        // --with-rules upgrade writes the skill and removes the stale fastsh-generated workflow.
+        let out = run_install_filtered(&homes, &exe, false, None, true, false, Some(&only)).unwrap();
+        let skill_dir = agy_cfg_dir.join("skills").join("fastsh");
+        let skill = skill_dir.join("SKILL.md");
+        assert!(skill.is_file(), "{out}");
+        assert!(out.contains("SKILL.md") && out.contains("removed legacy"), "{out}");
+        assert!(!legacy_wf.exists());
+        let skill_txt = fs::read_to_string(&skill).unwrap();
+        assert!(skill_txt.starts_with("---\nname: fastsh\n"), "{skill_txt}");
+        assert!(skill_txt.contains("call_mcp_tool") && skill_txt.contains("mcp_fastsh_run_batch"));
+        let cfg: Value = serde_json::from_str(
+            &fs::read_to_string(agy_cfg_dir.join("mcp_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cfg["mcpServers"]["fastsh"]["tools"]["session"]["eager"], true);
+
+        // Uninstall: a legacy copy that reappeared is removed; skills/fastsh/ goes only when empty.
+        fs::write(&legacy_wf, legacy_body).unwrap();
+        let dry_un = run_uninstall_with_paths(&homes, true).unwrap();
+        assert!(dry_un.contains("SKILL.md") && dry_un.contains("global_workflows"), "{dry_un}");
+        assert!(skill.is_file() && legacy_wf.is_file());
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(!skill.exists() && !skill_dir.exists() && !legacy_wf.exists());
+        assert!(agy_cfg_dir.join("skills").exists());
+
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(&skill, "---\nname: fastsh\n---\n").unwrap();
+        let note = skill_dir.join("notes.txt");
+        fs::write(&note, "keep me").unwrap();
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(!skill.exists() && skill_dir.is_dir() && note.is_file());
 
         let _ = fs::remove_dir_all(&base);
     }

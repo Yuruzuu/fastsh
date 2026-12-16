@@ -95,6 +95,12 @@ enum Commands {
         /// Target a specific profile for profile-based agents such as DSH (overrides DSH_PROFILE)
         #[arg(long)]
         profile: Option<String>,
+        /// Use the current executable in-place instead of copying to %LOCALAPPDATA%\fastsh\fastsh.exe
+        #[arg(long, conflicts_with = "binary")]
+        no_copy: bool,
+        /// Register an explicit existing fastsh executable path instead of copying to %LOCALAPPDATA%\fastsh\fastsh.exe
+        #[arg(long, value_name = "PATH", conflicts_with = "no_copy")]
+        binary: Option<String>,
     },
     /// Remove fastsh from detected AI coding agent configs
     Uninstall {
@@ -102,9 +108,9 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Evaluate a PreToolUse hook payload from stdin for antigravity, claude-code, or zcode
+    /// Evaluate a PreToolUse hook payload from stdin for antigravity, claude-code, zcode, or atomcode
     Hook {
-        /// Target agent host: antigravity, claude-code, or zcode
+        /// Target agent host: antigravity, claude-code, zcode, or atomcode
         host: String,
     },
     /// Start MCP stdio server
@@ -196,6 +202,8 @@ struct BatchJobArg {
     after: Option<Vec<String>>,
     #[schemars(skip)]
     after_any: Option<Vec<String>>,
+    /// Best-effort share of the batch cap (bytes)
+    reserve_output_bytes: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -431,7 +439,8 @@ impl FastshMcp {
         )
         .await
         {
-            Ok(out) => {
+            Ok(mut out) => {
+                metrics::attach_replaceable_hint(&mut out, &args.cmd);
                 let measured =
                     output::format_capped_run_measured_for_cmd(&out, Some(&args.cmd), cap, compact);
                 let ev = metrics::build_run_event(
@@ -490,7 +499,7 @@ impl FastshMcp {
         }
     }
 
-    #[tool(description = "Run several commands in one call (same shell as `run`); independent ones run in parallel. Use this instead of separate calls whenever you need more than one lookup. Example: {\"cwd\": \"C:/repo\", \"cmds\": [\"git status -s\", \"rg -c TODO src\"]}. For dependent steps use jobs: [{\"id\": \"a\", \"cmd\": \"rg -l TODO src\"}, {\"cmd\": \"echo \\\"$OUT_a\\\" | wc -l\", \"after\": [\"a\"]}] ($OUT_a is job a's output, $FILE_a a file holding it). Output over the cap is trimmed and saved in full to a file whose path is shown.")]
+    #[tool(description = "Batch lookups in one call. Use cmds for parallel commands or jobs for dependencies, e.g. [{\"id\":\"a\",\"cmd\":\"rg -l TODO src\"},{\"cmd\":\"wc -l < $FILE_a\",\"after\":[\"a\"]}]. $OUT_a holds output, $FILE_a its path. Excess output spills to a file.")]
     async fn run_batch(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -506,6 +515,7 @@ impl FastshMcp {
                     timeout_ms: args.timeout_ms,
                     after: Vec::new(),
                     after_any: Vec::new(),
+                    reserve_output_bytes: None,
                 });
             }
         }
@@ -518,6 +528,7 @@ impl FastshMcp {
                     timeout_ms: j.timeout_ms.or(args.timeout_ms),
                     after: j.after.unwrap_or_default(),
                     after_any: j.after_any.unwrap_or_default(),
+                    reserve_output_bytes: j.reserve_output_bytes,
                 });
             }
         }
@@ -533,7 +544,7 @@ impl FastshMcp {
         let fail_fast = args.fail_fast.unwrap_or(false);
         let client = self.client_for(&ctx);
         let (cancel, _guard) = link_mcp_cancel(&ctx);
-        let batch_out = shell::run_batch_with_opts_cancel(
+        let mut batch_out = shell::run_batch_with_opts_cancel(
             jobs.clone(),
             args.max_concurrency,
             self.root.as_deref(),
@@ -541,6 +552,7 @@ impl FastshMcp {
             Some(cancel),
         )
         .await;
+        metrics::attach_replaceable_hints(&mut batch_out, &jobs);
         let measured = output::format_budgeted_batch_measured(&batch_out, &jobs, budget, compact);
         let ev = metrics::build_batch_event(&client, "batch", &jobs, &batch_out, &measured);
         self.metrics_writer.record(ev);
@@ -556,7 +568,7 @@ impl FastshMcp {
         }
     }
 
-    #[tool(description = "Run a background process such as a dev server, watcher or REPL. action=start with cmd (plus wait_for, a regex or port:N, to return once it is ready) gives an id; then read, write (with input) or kill with that id. Use list to see sessions.")]
+    #[tool(description = "Start a server, watcher or REPL with cmd. Use its id to read, write or kill. List shows sessions. wait_for accepts port:N or a regex (16 KiB lookback).")]
     async fn session(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -928,6 +940,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             )
             .await?;
             let raw_bytes = apply_cli_fetch_digest(&mut out);
+            metrics::attach_replaceable_hint(&mut out, &cmd);
             let mut stdout = std::io::stdout();
             let mut stderr = std::io::stderr();
             let suppress_footer = quiet || env_flag_truthy("FASTSH_QUIET");
@@ -989,6 +1002,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                             timeout_ms,
                             after: Vec::new(),
                             after_any: Vec::new(),
+                            reserve_output_bytes: None,
                         }),
                         StdinBatchItem::Obj {
                             cmd,
@@ -1001,6 +1015,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                             timeout_ms: item_timeout.or(timeout_ms),
                             after: Vec::new(),
                             after_any: Vec::new(),
+                            reserve_output_bytes: None,
                         }),
                     }
                 }
@@ -1013,6 +1028,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                     timeout_ms,
                     after: Vec::new(),
                     after_any: Vec::new(),
+                    reserve_output_bytes: None,
                 });
             }
             if jobs.is_empty() {
@@ -1074,6 +1090,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             no_hooks,
             only,
             profile,
+            no_copy,
+            binary,
         } => match install::run_install_opts(
             dry_run,
             root.as_deref(),
@@ -1081,6 +1099,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             no_hooks,
             only.as_deref(),
             profile.as_deref(),
+            no_copy,
+            binary.as_deref(),
         ) {
             Ok(msg) => println!("{msg}"),
             Err(e) => {
@@ -1114,11 +1134,10 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             let date_range = metrics::DateRange::parse(from.as_deref(), to.as_deref())
                 .map_err(anyhow::Error::msg)?;
             let path = metrics::metrics_path();
-            let events = metrics::read_events_from_path(&path);
             let alerts_since_ms = metrics::read_alerts_cleared_ms(&path);
             let agents = install::inspect_agent_status();
-            let snap = metrics::aggregate_with_date_range(
-                &events,
+            let snap = metrics::aggregate_ledger_windowed(
+                &path,
                 metrics::TimeWindow::parse(&window),
                 date_range,
                 None,
@@ -2032,6 +2051,93 @@ mod tests {
             assert!(!text.contains("truncated at L"), "{client_name} unexpectedly truncated at 8.8KB");
             assert!(text.contains("140: pub fn func_140"));
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_run_batch_reserve_output_bytes_issue109() {
+        let dir = std::env::temp_dir().join(format!(
+            "fastsh-issue109-mcp-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut sample = String::from("func(test)\n");
+        for i in 1..=100 {
+            sample.push_str(&format!(
+                "line{i:03} example data 012345678901234567890123456789\n"
+            ));
+        }
+        std::fs::write(dir.join("sample.txt"), &sample).unwrap();
+
+        let cleanup_batch_spill = |text: &str| {
+            if let Some(idx) = text.find("full batch saved to: ") {
+                let rest = &text[idx + "full batch saved to: ".len()..];
+                let end = rest.find(']').unwrap_or(rest.len());
+                let _ = std::fs::remove_file(rest[..end].trim());
+            }
+        };
+
+        let cwd_str = dir.to_string_lossy().to_string();
+        let msgs = [
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "codex-mcp-client", "version": "1.0"}}
+            })
+            .to_string(),
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string(),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "run_batch",
+                    "arguments": {
+                        "cwd": cwd_str,
+                        "compact": false,
+                        "max_output_bytes": 1500,
+                        "jobs": [
+                            {"cmd": "slice sample.txt:1-12", "reserve_output_bytes": 900},
+                            {"cmd": "slice sample.txt:13-75"}
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        ];
+        let refs: Vec<&str> = msgs.iter().map(String::as_str).collect();
+        let (resps, _) = run_mcp_client_attribution_test("issue109_batch_reserve", &refs).await;
+        let text = resps
+            .iter()
+            .find(|r| r["id"] == 2)
+            .unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        cleanup_batch_spill(text);
+
+        assert!(
+            text.len() <= 1500,
+            "run_batch response exceeded 1500B ({}B):\n{text}",
+            text.len()
+        );
+        assert!(text.contains("1: func(test)"), "{text}");
+        assert!(
+            text.contains("12: line011 example data 012345678901234567890123456789"),
+            "reserved first slice lost its last lines:\n{text}"
+        );
+        let job2_pos = text
+            .find("=== [2] slice sample.txt:13-75\n")
+            .expect("missing job 2 header");
+        assert!(
+            !text[..job2_pos].contains("[truncated"),
+            "reserved job 1 should not truncate:\n{}",
+            &text[..job2_pos]
+        );
+        assert!(
+            text[job2_pos..].contains("13: line012"),
+            "job 2 lost inline preview:\n{}",
+            &text[job2_pos..]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

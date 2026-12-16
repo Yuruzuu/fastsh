@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read};
 #[cfg(windows)]
@@ -31,7 +32,7 @@ use crate::workspace_cache::{
 };
 
 use super::exec::dispatch_subcommand;
-use super::fence::{canonicalize_clean, ExecCtx, PathAccess};
+use super::fence::{canonicalize_clean, is_null_device, ExecCtx, PathAccess};
 use super::fs_ops::{arg_strings, format_path_display, stdin_is_connected, DisplayPrefix};
 use super::ExecStats;
 
@@ -211,11 +212,6 @@ pub(crate) struct WalkConfig<'a> {
 pub(crate) struct WalkedFile {
     pub abs_path: PathBuf,
     pub rel_path: String,
-    pub file_name: String,
-    pub ext_lower: String,
-    pub is_dir: bool,
-    pub is_file: bool,
-    pub is_symlink: bool,
     pub watched: bool,
 }
 
@@ -235,11 +231,6 @@ impl WalkedEntryRef<'_> {
         WalkedFile {
             abs_path: self.abs_path.to_path_buf(),
             rel_path: self.rel_path.as_ref().to_string(),
-            file_name: self.file_name.to_string(),
-            ext_lower: self.ext_lower.to_string(),
-            is_dir: self.is_dir,
-            is_file: self.is_file,
-            is_symlink: self.is_symlink,
             watched: self.watched,
         }
     }
@@ -396,8 +387,13 @@ impl WorkspaceWalk {
 
         let cache = workspace_cache::global();
         let cache_active = !ctx.stats.ephemeral && cache.is_enabled();
+        // Cache eligibility is decoupled from walk filter semantics: with
+        // `no_ignore`, `standard_filters` changes nothing about the walk, so
+        // `grep` (always hidden+no_ignore) shares the `(hidden=true,
+        // no_ignore=true)` tree records with `rg --hidden -u`.
+        let cache_filters_ok = cfg.standard_filters || cfg.no_ignore;
         let mut lead_guard: Option<TreeBuildGuard> = None;
-        if cache_active && cfg.standard_filters && cfg.roots.len() == 1 && cfg.roots[0].is_dir() {
+        if cache_active && cache_filters_ok && cfg.roots.len() == 1 && cfg.roots[0].is_dir() {
             let hot_tree = if ov.is_none() {
                 match cache.get_or_lead_tree(
                     &cfg.roots[0],
@@ -510,7 +506,7 @@ impl WorkspaceWalk {
         let permit = WalkPermit::acquire();
         let apply_default_noise = cfg.standard_filters && !cfg.no_ignore && !root_has_gitignore(cfg.roots);
         let walk_ticket: Option<(Arc<DirWatcher>, u64)> =
-            if cache_active && cfg.standard_filters && cfg.roots.len() == 1 && cfg.roots[0].is_dir() {
+            if cache_active && cache_filters_ok && cfg.roots.len() == 1 && cfg.roots[0].is_dir() {
                 cache.begin_watched_walk(&cfg.roots[0])
             } else {
                 None
@@ -1041,22 +1037,22 @@ impl Sink for SearchSink<'_> {
         if self.only_matching && !self.invert_match {
             let _ = self.matcher.find_iter(line_bytes, |m| {
                 let snip = String::from_utf8_lossy(&line_bytes[m.start()..m.end()]);
-                match (self.prefix_name, self.line_nums) {
-                    (Some(p), true) => self.out.push_str(&format!("{p}:{lnum}:{snip}\n")),
-                    (Some(p), false) => self.out.push_str(&format!("{p}:{snip}\n")),
-                    (None, true) => self.out.push_str(&format!("{lnum}:{snip}\n")),
-                    (None, false) => self.out.push_str(&format!("{snip}\n")),
-                }
+                let _ = match (self.prefix_name, self.line_nums) {
+                    (Some(p), true) => writeln!(self.out, "{p}:{lnum}:{snip}"),
+                    (Some(p), false) => writeln!(self.out, "{p}:{snip}"),
+                    (None, true) => writeln!(self.out, "{lnum}:{snip}"),
+                    (None, false) => writeln!(self.out, "{snip}"),
+                };
                 true
             });
         } else {
             let text = String::from_utf8_lossy(line_bytes);
-            match (self.prefix_name, self.line_nums) {
-                (Some(p), true) => self.out.push_str(&format!("{p}:{lnum}:{text}\n")),
-                (Some(p), false) => self.out.push_str(&format!("{p}:{text}\n")),
-                (None, true) => self.out.push_str(&format!("{lnum}:{text}\n")),
-                (None, false) => self.out.push_str(&format!("{text}\n")),
-            }
+            let _ = match (self.prefix_name, self.line_nums) {
+                (Some(p), true) => writeln!(self.out, "{p}:{lnum}:{text}"),
+                (Some(p), false) => writeln!(self.out, "{p}:{text}"),
+                (None, true) => writeln!(self.out, "{lnum}:{text}"),
+                (None, false) => writeln!(self.out, "{text}"),
+            };
         }
         Ok(true)
     }
@@ -1075,12 +1071,12 @@ impl Sink for SearchSink<'_> {
         let line_bytes = trim_crlf_bytes(ctx.bytes());
         let text = String::from_utf8_lossy(line_bytes);
         let lnum = ctx.line_number().unwrap_or(0);
-        match (self.prefix_name, self.line_nums) {
-            (Some(p), true) => self.out.push_str(&format!("{p}-{lnum}-{text}\n")),
-            (Some(p), false) => self.out.push_str(&format!("{p}-{text}\n")),
-            (None, true) => self.out.push_str(&format!("{lnum}-{text}\n")),
-            (None, false) => self.out.push_str(&format!("{text}\n")),
-        }
+        let _ = match (self.prefix_name, self.line_nums) {
+            (Some(p), true) => writeln!(self.out, "{p}-{lnum}-{text}"),
+            (Some(p), false) => writeln!(self.out, "{p}-{text}"),
+            (None, true) => writeln!(self.out, "{lnum}-{text}"),
+            (None, false) => writeln!(self.out, "{text}"),
+        };
         Ok(true)
     }
 
@@ -1167,6 +1163,120 @@ fn build_searcher(
     b.build()
 }
 
+fn format_count_line(display: &str, count: u64, show_prefix: bool) -> String {
+    if show_prefix {
+        format!("{display}:{count}\n")
+    } else {
+        format!("{count}\n")
+    }
+}
+
+/// Translates a POSIX basic regular expression (GNU `grep` default syntax)
+/// into the extended syntax the Rust regex engine speaks: in BRE, `\(`, `\)`,
+/// `\{`, `\}`, `\|`, `\+`, `\?` are operators while the bare characters are
+/// literals, so the two forms swap. Bracket expressions pass through
+/// verbatim; POSIX classes inside them (`[:alpha:]`, `[=a=]`, `[.-.]`) are
+/// copied whole so their `]` never closes the outer bracket early.
+fn basic_regex_to_rust(pattern: &str) -> String {
+    const OPERATORS: &str = "(){}+?|";
+
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut i = 0usize;
+    // `*` is literal at the start of a BRE (or of a group / alternative).
+    let mut at_expr_start = true;
+    while i < chars.len() {
+        let ch = chars[i];
+        match ch {
+            '\\' => {
+                i += 1;
+                let Some(&escaped) = chars.get(i) else {
+                    out.push_str("\\\\");
+                    break;
+                };
+                i += 1;
+                if !OPERATORS.contains(escaped) {
+                    out.push('\\');
+                }
+                out.push(escaped);
+                // Rust escapes like `\p{Greek}` / `\x{41}` carry braces that are
+                // not interval quantifiers: copy their body verbatim.
+                if matches!(escaped, 'p' | 'P' | 'x' | 'u' | 'U') && chars.get(i) == Some(&'{') {
+                    while let Some(&c) = chars.get(i) {
+                        out.push(c);
+                        i += 1;
+                        if c == '}' {
+                            break;
+                        }
+                    }
+                }
+                at_expr_start = matches!(escaped, '(' | '|');
+            }
+            '[' => {
+                out.push('[');
+                i += 1;
+                if chars.get(i) == Some(&'^') {
+                    out.push('^');
+                    i += 1;
+                }
+                // A leading `]` is a literal member of the class.
+                if chars.get(i) == Some(&']') {
+                    out.push(']');
+                    i += 1;
+                }
+                while let Some(&c) = chars.get(i) {
+                    if c == '[' && matches!(chars.get(i + 1), Some(':' | '=' | '.')) {
+                        let delim = chars[i + 1];
+                        let close = (i + 2..chars.len().saturating_sub(1))
+                            .find(|&j| chars[j] == delim && chars[j + 1] == ']');
+                        if let Some(end) = close {
+                            out.extend(&chars[i..end + 2]);
+                            i = end + 2;
+                            continue;
+                        }
+                    }
+                    if c == '\\' {
+                        // Keep Rust escape semantics inside classes (`[\t\]]`).
+                        out.push('\\');
+                        i += 1;
+                        if let Some(&n) = chars.get(i) {
+                            out.push(n);
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    if c == '[' {
+                        // A literal `[` inside a class must not open a nested set in Rust.
+                        out.push_str("\\[");
+                        i += 1;
+                        continue;
+                    }
+                    out.push(c);
+                    i += 1;
+                    if c == ']' {
+                        break;
+                    }
+                }
+                at_expr_start = false;
+            }
+            '*' if at_expr_start => {
+                out.push_str("\\*");
+                i += 1;
+                at_expr_start = false;
+            }
+            _ => {
+                if OPERATORS.contains(ch) {
+                    out.push('\\');
+                }
+                out.push(ch);
+                i += 1;
+                at_expr_start = ch == '^' && out.len() == 1;
+            }
+        }
+    }
+    out
+}
+
 fn search_exit_code(found: bool, quiet: bool, had_error: bool) -> i32 {
     if had_error && !(quiet && found) {
         2
@@ -1218,9 +1328,16 @@ fn search_one_file(
     fallback_enc: Option<&'static encoding_rs::Encoding>,
     found_any: &AtomicBool,
     abort_flag: &AtomicBool,
+    emit_zero_counts: bool,
 ) -> Result<Option<String>, io::Error> {
     let mut file_out = String::new();
     let prefix_opt = if show_prefix { Some(display) } else { None };
+    // GNU `grep -c` prints `0` / `file:0` for files without matches; `rg -c`
+    // omits them. `-l` and `-q` take precedence over `-c`.
+    let zero_count_line = || -> Option<String> {
+        (emit_zero_counts && count_only && !files_with_matches && !quiet)
+            .then(|| format_count_line(display, 0, show_prefix))
+    };
     let mut sink = SearchSink {
         matcher,
         prefix_name: prefix_opt,
@@ -1267,7 +1384,7 @@ fn search_one_file(
             && !(encoding_mode.bom_sniffing()
                 && (bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF")));
         if can_fast_reject && !matcher.is_match(&bytes).unwrap_or(true) {
-            return Ok(None);
+            return Ok(zero_count_line());
         }
         let s = if use_fb {
             fallback_searcher.unwrap_or(active_searcher)
@@ -1288,15 +1405,14 @@ fn search_one_file(
 
     let count = sink.count;
     let binary_offset = sink.binary_offset;
+    if count == 0 {
+        return Ok(zero_count_line());
+    }
     if count > 0 {
         if files_with_matches {
             file_out = format!("{display}\n");
         } else if count_only {
-            file_out = if show_prefix {
-                format!("{display}:{count}\n")
-            } else {
-                format!("{count}\n")
-            };
+            file_out = format_count_line(display, count, show_prefix);
         } else if !text_mode && is_explicit {
             if let Some(off) = binary_offset {
                 file_out = if show_prefix {
@@ -1334,6 +1450,9 @@ pub(super) fn run_search_sync(
         _ => CaseMode::Sensitive,
     };
     let fixed_strings = parsed.has("fixed_strings");
+    // GNU `grep` defaults to POSIX basic regex syntax (`-G`); `-E`, `-F`,
+    // and `rg` keep extended / literal syntax untouched.
+    let basic_regexp = !is_rg && !fixed_strings && !parsed.has("extended_regexp");
     let word_regexp = parsed.has("word_regexp");
     let invert_match = parsed.has("invert_match");
     let show_line_numbers = match parsed.last_of(&["line_number", "no_line_number"]) {
@@ -1407,7 +1526,20 @@ pub(super) fn run_search_sync(
             .ok_or_else(|| (2, format!("{cmd_name}: missing search pattern")))?;
         patterns.push(pat);
     }
+    let translated_patterns: Vec<String>;
+    let matcher_patterns: &[String] = if basic_regexp {
+        translated_patterns = patterns.iter().map(|p| basic_regex_to_rust(p)).collect();
+        &translated_patterns
+    } else {
+        &patterns
+    };
     let path_args: Vec<String> = pos_iter.collect();
+    // `/dev/null` / `NUL` operands are virtual empty files: never resolved
+    // against cwd/`--root` (which would report `No such file`) and never walked.
+    let (null_operands, real_path_args): (Vec<String>, Vec<String>) = path_args
+        .iter()
+        .cloned()
+        .partition(|p| is_null_device(p));
 
     let path_error_code = if is_rg { 2 } else { 1 };
     if files_mode {
@@ -1437,7 +1569,7 @@ pub(super) fn run_search_sync(
             .resolve_path(cwd, ".", PathAccess::Read)
             .map_err(|m| (path_error_code, m))?]
     } else {
-        path_args
+        real_path_args
             .iter()
             .map(|p| {
                 ctx.resolve_path(cwd, p, PathAccess::Read)
@@ -1460,6 +1592,7 @@ pub(super) fn run_search_sync(
             cwd,
             &roots,
             &patterns,
+            matcher_patterns,
             fixed_strings,
             case_mode,
             word_regexp,
@@ -1472,7 +1605,7 @@ pub(super) fn run_search_sync(
             max_depth,
             &globs,
             &types,
-            has_stdin,
+            has_stdin && path_args.is_empty(),
             stdin,
             ctx,
         );
@@ -1488,7 +1621,7 @@ pub(super) fn run_search_sync(
         builder.word(true);
     }
     let matcher = builder
-        .build_many(&patterns)
+        .build_many(matcher_patterns)
         .map_err(|e| (2, format!("{cmd_name}: invalid pattern: {e}")))?;
 
     let explicit_grep_enc = match encoding_mode {
@@ -1567,7 +1700,8 @@ pub(super) fn run_search_sync(
         return Err((2, "grep: no input paths or stdin provided".to_string()));
     }
 
-    let single_file = roots.len() == 1 && roots[0].is_file();
+    let single_file = roots.len() + null_operands.len() == 1
+        && roots.first().is_none_or(|r| r.is_file());
     let show_prefix = force_heading.unwrap_or(!single_file);
     let line_nums = show_line_numbers.unwrap_or(is_rg);
 
@@ -1686,14 +1820,15 @@ pub(super) fn run_search_sync(
                 fallback_enc,
                 &found_any,
                 &stats.abort_flag,
+                !is_rg,
             ) {
                 Ok(Some(chunk)) => ws.local.push((entry.rel_path.to_string(), chunk)),
                 Ok(None) => {}
                 Err(err) => {
-                    if is_rg {
-                        ws.local_errs
-                            .push(format!("{cmd_name}: {}: {err}\n", entry.rel_path));
-                    }
+                    // GNU grep reports unreadable files too (exit 2 unless a
+                    // match was found under `-q`).
+                    ws.local_errs
+                        .push(format!("{cmd_name}: {}: {err}\n", entry.rel_path));
                 }
             }
         },
@@ -1733,19 +1868,24 @@ pub(super) fn run_search_sync(
             }
         }
     }
-    let code = search_exit_code(
-        found_any.load(Ordering::Relaxed),
-        quiet,
-        is_rg && had_io_error,
-    );
+    // Real I/O errors (missing file, unreadable path) exit 2 for both grep
+    // and rg; `-q` with a match still exits 0.
+    let code = search_exit_code(found_any.load(Ordering::Relaxed), quiet, had_io_error);
     if quiet {
         let err_out = if is_rg { err_out } else { String::new() };
         return Ok((code, String::new(), err_out));
     }
 
     let mut collected = results.into_inner().map_err(|_| (2, "lock poisoned".to_string()))?;
+    // Null-device operands are empty files: only GNU `grep -c` reports them (`NUL:0`).
+    if !is_rg && count_only && !files_with_matches {
+        for raw in &null_operands {
+            collected.push((raw.clone(), format_count_line(raw, 0, show_prefix)));
+        }
+    }
     collected.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut out = String::new();
+    let total_len: usize = collected.iter().map(|(_, chunk)| chunk.len()).sum();
+    let mut out = String::with_capacity(total_len);
     for (_, chunk) in collected {
         out.push_str(&chunk);
     }
@@ -1889,6 +2029,7 @@ pub(super) fn search_cached_tree(
                             fallback_enc,
                             found_any_ref,
                             &ctx.stats.abort_flag,
+                            !is_rg,
                         ) {
                             Ok(Some(chunk_out)) => local.push((display, chunk_out)),
                             Ok(None) => {}
@@ -1926,7 +2067,8 @@ pub(super) fn search_cached_tree(
     }
     let mut matched_pairs = shard_results.into_inner().unwrap_or_default();
     matched_pairs.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut out = String::new();
+    let total_len: usize = matched_pairs.iter().map(|(_, chunk)| chunk.len()).sum();
+    let mut out = String::with_capacity(total_len);
     for (_, chunk) in matched_pairs {
         out.push_str(&chunk);
     }
@@ -1938,6 +2080,7 @@ fn run_rg_counts(
     cwd: &Path,
     roots: &[PathBuf],
     patterns: &[String],
+    matcher_patterns: &[String],
     fixed_strings: bool,
     case_mode: CaseMode,
     word_regexp: bool,
@@ -1987,14 +2130,16 @@ fn run_rg_counts(
     let matchers: Vec<grep_regex::RegexMatcher> = if ac.is_none() {
         patterns
             .iter()
-            .map(|p| {
+            .zip(matcher_patterns)
+            .map(|(original, pattern)| {
                 let mut b = RegexMatcherBuilder::new();
                 b.fixed_strings(fixed_strings);
                 case_mode.apply(&mut b);
                 if word_regexp {
                     b.word(true);
                 }
-                b.build(p).map_err(|e| (2, format!("rg: invalid pattern '{p}': {e}")))
+                b.build(pattern)
+                    .map_err(|e| (2, format!("rg: invalid pattern '{original}': {e}")))
             })
             .collect::<Result<Vec<_>, _>>()?
     } else {
@@ -2379,55 +2524,69 @@ pub(super) fn run_fd_sync(
         globs: &excludes,
         types: &[],
     };
-    let outcome = WorkspaceWalk::collect_files(&walk_cfg, ctx, false, false)?;
+    let ov_base = WorkspaceWalk::override_base(&roots, cwd);
+    let ov = WorkspaceWalk::compile_overrides(ov_base, &excludes)?;
+    // Filter inside the visit closure so rejected entries never allocate an
+    // owned `WalkedFile`; only matches are pushed.
+    let matched: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let outcome = WorkspaceWalk::visit_entries_parallel(
+        &walk_cfg,
+        ctx,
+        ov.as_ref(),
+        false,
+        false,
+        false,
+        Vec::<String>::new,
+        |local, entry, _bytes| {
+            if !types.is_empty() {
+                let matches_t = types.iter().any(|t| match t {
+                    'f' => entry.is_file,
+                    'd' => entry.is_dir,
+                    'l' => entry.is_symlink,
+                    _ => false,
+                });
+                if !matches_t {
+                    return;
+                }
+            }
+            if !exts.is_empty() && (!entry.is_file || !exts.iter().any(|e| e == entry.ext_lower)) {
+                return;
+            }
+            let rel: &str = entry.rel_path.as_ref();
+            let fname_or_rel = if entry.file_name.is_empty() { rel } else { entry.file_name };
+            let target_str = if full_path { rel } else { fname_or_rel };
+            if let Some(ref gp) = glob_ov {
+                if !gp.matched(target_str, false).is_whitelist() {
+                    return;
+                }
+            }
+            if let Some(ref rm) = regex_matcher {
+                if !matches!(rm.is_match(target_str.as_bytes()), Ok(true)) {
+                    return;
+                }
+            }
+            local.push(if absolute_path {
+                entry.abs_path.to_string_lossy().replace('\\', "/")
+            } else {
+                rel.to_string()
+            });
+        },
+        |mut local| {
+            if !local.is_empty() {
+                if let Ok(mut g) = matched.lock() {
+                    g.append(&mut local);
+                }
+            }
+        },
+    )?;
     if outcome.aborted {
         return Ok((124, String::new()));
     }
-
-    let mut list: Vec<String> = Vec::new();
-    for entry in outcome.files {
-        if !types.is_empty() {
-            let matches_t = types.iter().any(|t| match t {
-                'f' => entry.is_file,
-                'd' => entry.is_dir,
-                'l' => entry.is_symlink,
-                _ => false,
-            });
-            if !matches_t {
-                continue;
-            }
-        }
-        if !exts.is_empty() && (!entry.is_file || !exts.contains(&entry.ext_lower)) {
-            continue;
-        }
-        let fname_or_rel = if entry.file_name.is_empty() {
-            entry.rel_path.as_str()
-        } else {
-            entry.file_name.as_str()
-        };
-        let target_str = if full_path {
-            entry.rel_path.as_str()
-        } else {
-            fname_or_rel
-        };
-        if let Some(ref gp) = glob_ov {
-            if !gp.matched(target_str, false).is_whitelist() {
-                continue;
-            }
-        }
-        if let Some(ref rm) = regex_matcher {
-            if !matches!(rm.is_match(target_str.as_bytes()), Ok(true)) {
-                continue;
-            }
-        }
-        list.push(if absolute_path {
-            entry.abs_path.to_string_lossy().replace('\\', "/")
-        } else {
-            entry.rel_path
-        });
-    }
+    let mut list = matched.into_inner().unwrap_or_default();
 
     emit_skipped_hint(&ctx.stats, outcome.skipped_ignored, "-HI");
+    // Sort before truncating so `--max-results N` / `-1` stay deterministic
+    // regardless of parallel walk order.
     list.sort();
     if let Some(limit) = max_results {
         list.truncate(limit);
@@ -2837,3 +2996,186 @@ pub(super) fn run_find_sync(
 
 // Keep unused-import lints quiet on platforms/configs where NoError isn't directly named
 const _: Option<NoError> = None;
+
+#[cfg(test)]
+mod tests {
+    use super::basic_regex_to_rust;
+    use crate::shell::run_command;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("fastsh_search_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn bre_translation_swaps_escaped_and_bare_operators() {
+        let cases = [
+            (r"test(\|foo", r"test\(|foo"),
+            (r"foo\|bar", "foo|bar"),
+            (r"a\{1,3\}", "a{1,3}"),
+            (r"^\(ab\|cd\)\+$", "^(ab|cd)+$"),
+            (r"^ab\{2\}c\?d$", "^ab{2}c?d$"),
+            ("^(a|+){}?$", r"^\(a\|\+\)\{\}\?$"),
+            // A literal `[` inside a bracket does not nest: the trailing `(` stays literal.
+            ("[a[b](", r"[a\[b]\("),
+            ("^[[:alpha:]+|]($", r"^[[:alpha:]+|]\($"),
+            ("[[=e=][.-.]](", r"[[=e=][.-.]]\("),
+            ("^[]][^]]($", r"^[]][^]]\($"),
+            (r"^a\\($", r"^a\\\($"),
+            (r"^\p{Greek}($", r"^\p{Greek}\($"),
+            ("*star", r"\*star"),
+            ("^*star", r"^\*star"),
+            (r"\(*x\)", r"(\*x)"),
+            ("a*b", "a*b"),
+            (r"\.\*", r"\.\*"),
+            ("plain", "plain"),
+        ];
+        for (bre, ere) in cases {
+            assert_eq!(basic_regex_to_rust(bre), ere, "BRE {bre:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn grep_uses_basic_regex_operators_by_default() {
+        for (command, expected) in [
+            (r#"echo "test(1)" | grep "^test(\|^foo""#, "test(1)"),
+            (r"echo bar | grep 'foo\|bar'", "bar"),
+            (r"echo xaaay | grep 'xa\{1,3\}y'", "xaaay"),
+            (r"echo 'xb(' | grep 'x[a[b]('", "xb("),
+            (r"echo cdcd | grep -e '^foo$' -e '^\(ab\|cd\)\+$'", "cdcd"),
+            (r"echo '(a|+){}?' | grep '^(a|+){}?$'", "(a|+){}?"),
+            (r"echo '+(' | grep '^[[:alpha:]+|]($'", "+("),
+            (r"echo 'test(1)' | grep --counts -e '^test('", "^test(\t1"),
+        ] {
+            let result = run_command(command, None, None).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{command}: {}", result.stderr);
+            assert_eq!(result.stdout.trim_end(), expected, "{command}");
+        }
+        // In BRE a bare `|` is literal, so plain `foo|bar` does not alternate.
+        let r = run_command(r"echo bar | grep 'foo|bar'", None, None).await.unwrap();
+        assert_eq!(r.exit_code, 1, "{}", r.stdout);
+    }
+
+    #[tokio::test]
+    async fn grep_extended_fixed_and_rg_patterns_keep_their_syntax() {
+        for (command, expected) in [
+            (r"echo cdcd | grep -E '^(ab|cd)+$'", "cdcd"),
+            (r"echo bar | grep -E 'foo|bar'", "bar"),
+            (r"echo '^a+b$' | grep -F '^a+b$'", "^a+b$"),
+            (r"echo 'a\|b' | grep -F 'a\|b'", r"a\|b"),
+            (r"echo cdcd | rg '^(ab|cd)+$'", "cdcd"),
+            (r"echo bar | rg 'foo|bar'", "bar"),
+        ] {
+            let result = run_command(command, None, None).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{command}: {}", result.stderr);
+            assert_eq!(result.stdout.trim_end(), expected, "{command}");
+        }
+    }
+
+    #[tokio::test]
+    async fn grep_count_reports_zero_match_files_but_rg_omits_them() {
+        let dir = temp_dir("count_zero");
+        std::fs::write(dir.join("a.txt"), "hit\nmiss\nhit\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "nothing\n").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        let r = run_command("grep -c hit a.txt b.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert!(r.stdout.contains("a.txt:2"), "{}", r.stdout);
+        assert!(r.stdout.contains("b.txt:0"), "{}", r.stdout);
+
+        let r_single = run_command("grep -c hit b.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_single.exit_code, 1, "{}", r_single.stderr);
+        assert_eq!(r_single.stdout, "0\n");
+
+        let r_rg = run_command("rg -c hit a.txt b.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_rg.exit_code, 0, "{}", r_rg.stderr);
+        assert!(r_rg.stdout.contains("a.txt:2"), "{}", r_rg.stdout);
+        assert!(!r_rg.stdout.contains("b.txt"), "{}", r_rg.stdout);
+
+        let r_l = run_command("grep -lc hit a.txt b.txt", Some(&cwd), None).await.unwrap();
+        assert!(!r_l.stdout.contains("b.txt"), "-l wins over -c: {}", r_l.stdout);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn grep_and_rg_treat_dev_null_as_empty_file() {
+        let dir = temp_dir("dev_null");
+        std::fs::write(dir.join("f.txt"), "pat\n").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        let r = run_command("grep -c pat f.txt /dev/null", Some(&cwd), None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert!(r.stderr.is_empty(), "{}", r.stderr);
+        assert!(r.stdout.contains("f.txt:1"), "{}", r.stdout);
+        assert!(
+            r.stdout.contains("/dev/null:0") || r.stdout.contains("NUL:0"),
+            "{}",
+            r.stdout
+        );
+
+        let r_prefix = run_command("grep pat f.txt NUL", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_prefix.exit_code, 0, "{}", r_prefix.stderr);
+        assert!(r_prefix.stdout.contains("f.txt:pat"), "{}", r_prefix.stdout);
+
+        for cmd in ["grep pat /dev/null", "rg pat /dev/null", "grep -r pat NUL", "rg -c pat NUL"] {
+            let r = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(r.exit_code, 1, "{cmd}: {}", r.stderr);
+            assert!(r.stderr.is_empty(), "{cmd}: {}", r.stderr);
+            assert!(r.stdout.is_empty(), "{cmd}: {}", r.stdout);
+        }
+        let r_c = run_command("grep -c pat /dev/null", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_c.exit_code, 1);
+        assert_eq!(r_c.stdout, "0\n");
+
+        let r_root = crate::shell::run_command_with_root("grep pat f.txt /dev/null", Some(&cwd), None, Some(&dir))
+            .await
+            .unwrap();
+        assert_eq!(r_root.exit_code, 0, "{}", r_root.stderr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn grep_missing_file_exits_2_like_rg() {
+        let dir = temp_dir("missing");
+        std::fs::write(dir.join("f.txt"), "pat\n").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        for cmd in ["grep pat missing.txt", "rg pat missing.txt", "grep pat f.txt missing.txt"] {
+            let r = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(r.exit_code, 2, "{cmd}: out={} err={}", r.stdout, r.stderr);
+            assert!(r.stderr.contains("missing.txt"), "{cmd}: {}", r.stderr);
+        }
+        let r_q = run_command("grep -q pat f.txt missing.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_q.exit_code, 0, "-q with a match still succeeds: {}", r_q.stderr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fd_max_results_and_filters_survive_in_visit_filtering() {
+        let dir = temp_dir("fd_filter");
+        for name in ["b.rs", "a.rs", "c.txt"] {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("d.rs"), "x").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        let r = run_command("fd -e rs", Some(&cwd), None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        let lines: Vec<&str> = r.stdout.lines().collect();
+        assert_eq!(lines, vec!["a.rs", "b.rs", "sub/d.rs"], "{}", r.stdout);
+
+        let r_max = run_command("fd -e rs --max-results 2", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_max.stdout.lines().collect::<Vec<_>>(), vec!["a.rs", "b.rs"]);
+        let r_one = run_command("fd -1 -e rs", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_one.stdout, "a.rs\n");
+
+        let r_dir = run_command("fd -t d", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_dir.stdout.trim(), "sub", "{}", r_dir.stdout);
+        let r_pat = run_command("fd '^c'", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_pat.stdout.trim(), "c.txt", "{}", r_pat.stdout);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

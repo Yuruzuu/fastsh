@@ -15,10 +15,10 @@ use crate::diff::{self, DiffOp};
 use crate::workspace_cache;
 
 use super::fence::{
-    check_path_within_root_access, raw_implies_dir_target, validate_safe_write_path_components,
-    ExecCtx, PathAccess,
+    canonicalize_clean, check_path_within_root_access, is_null_device, paths_equal_ci,
+    raw_implies_dir_target, validate_safe_write_path_components, ExecCtx, PathAccess,
 };
-use super::fs_ops::{arg_strings, read_text_inputs};
+use super::fs_ops::{arg_strings, cmp_ascii_ci, read_text_inputs};
 
 // ============================================================================
 // Built-in: `sort`
@@ -356,7 +356,7 @@ fn compare_key_val(
     let ord = if spec.human || spec.numeric {
         ka.num.total_cmp(&kb.num)
     } else if spec.ignore_case {
-        sa.to_ascii_lowercase().cmp(&sb.to_ascii_lowercase())
+        cmp_ascii_ci(sa, sb)
     } else {
         sa.cmp(sb)
     };
@@ -449,9 +449,7 @@ pub(super) fn run_sort_sync(
             }
         }
         let tie = if global_spec.ignore_case && !has_explicit_keys {
-            a.line
-                .to_ascii_lowercase()
-                .cmp(&b.line.to_ascii_lowercase())
+            cmp_ascii_ci(&a.line, &b.line)
         } else {
             a.line.cmp(&b.line)
         };
@@ -593,6 +591,9 @@ pub(super) fn run_uniq_sync(
         }
     }
     if let Some(out_raw) = output_file {
+        if is_null_device(&out_raw) {
+            return 0;
+        }
         if raw_implies_dir_target(&out_raw) {
             let _ = stderr.write_line(&format!("uniq: {out_raw}: Is a directory"));
             return 2;
@@ -608,7 +609,50 @@ pub(super) fn run_uniq_sync(
             let _ = stderr.write_line(&format!("uniq: {out_raw}: {e}"));
             return 2;
         }
-        if let Err(e) = write_atomic_safe(&resolved, out.as_bytes(), ctx.root.as_deref(), true) {
+        // #82: `uniq f f` rewrites its own input. `read_text_inputs` decoded it
+        // (possibly lossily), so re-encode in the source encoding and refuse a
+        // lossy round trip instead of silently writing U+FFFD over raw bytes.
+        let in_place_src = input_files
+            .first()
+            .filter(|f| f.as_str() != "-" && !is_null_device(f))
+            .and_then(|f| ctx.resolve_path(cwd, f, PathAccess::Read).ok())
+            .filter(|src| uniq_same_file(src, &resolved));
+        let encoded: std::borrow::Cow<'_, [u8]> = match in_place_src {
+            Some(src) => {
+                let raw_bytes = match std::fs::read(&src) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = stderr.write_line(&format!("uniq: {out_raw}: {e}"));
+                        return 2;
+                    }
+                };
+                let (decoded, src_enc) = crate::encoding::decode_bytes_smart_with_encoding(
+                    &raw_bytes,
+                    ctx.fallback_preference(),
+                    true,
+                );
+                if let Err(msg) =
+                    crate::encoding::verify_lossless_source_roundtrip(&raw_bytes, &decoded, src_enc)
+                {
+                    let _ = stderr.write_line(&format!("uniq: {out_raw}: {msg}"));
+                    return 2;
+                }
+                let text = if decoded.text.contains("\r\n") {
+                    out.replace('\n', "\r\n")
+                } else {
+                    out
+                };
+                match crate::encoding::encode_text_for_source(&text, src_enc) {
+                    Ok(b) => std::borrow::Cow::Owned(b),
+                    Err(msg) => {
+                        let _ = stderr.write_line(&format!("uniq: {out_raw}: {msg}"));
+                        return 2;
+                    }
+                }
+            }
+            None => std::borrow::Cow::Borrowed(out.as_bytes()),
+        };
+        if let Err(e) = write_atomic_safe(&resolved, &encoded, ctx.root.as_deref(), true) {
             let _ = stderr.write_line(&format!("uniq: {out_raw}: {e}"));
             return if e.kind() == std::io::ErrorKind::PermissionDenied { 1 } else { 2 };
         }
@@ -616,6 +660,18 @@ pub(super) fn run_uniq_sync(
         let _ = stdout.write_all(out.as_bytes());
     }
     0
+}
+
+/// True when `a` and `b` name the same file (lexically, or after canonicalizing
+/// existing paths, so `./f` / `F` / `sub/../f` all match).
+fn uniq_same_file(a: &Path, b: &Path) -> bool {
+    if paths_equal_ci(a, b) {
+        return true;
+    }
+    match (canonicalize_clean(a), canonicalize_clean(b)) {
+        (Ok(ca), Ok(cb)) => paths_equal_ci(&ca, &cb),
+        _ => false,
+    }
 }
 
 // ============================================================================
@@ -1292,6 +1348,11 @@ pub(super) fn run_sed_sync(
         }
         let mut code = 0;
         for f in &files {
+            if is_null_device(f) {
+                let _ = stderr.write_line(&format!("sed: couldn't edit {f}: not a regular file"));
+                code = 2;
+                continue;
+            }
             if raw_implies_dir_target(f) {
                 let _ = stderr.write_line(&format!("sed: {f}: Is a directory"));
                 code = 2;
@@ -1662,6 +1723,10 @@ pub(super) fn run_diff_sync(
             }
             return Ok(split_diff_lines(&buf, ctx, strip_cr));
         }
+        if is_null_device(p) {
+            // `/dev/null` / `NUL` is a virtual empty file (`diff -u /dev/null new`).
+            return Ok(split_diff_lines(&[], ctx, strip_cr));
+        }
         let full = match ctx.resolve_path(cwd, p, PathAccess::Read) {
             Ok(resolved) => resolved,
             Err(msg) => {
@@ -1725,4 +1790,122 @@ pub(super) fn run_diff_sync(
     ));
     let _ = stdout.write_all(out.as_bytes());
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fastsh_textops_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn sort_ignore_case_orders_like_lowercase_compare() {
+        let r = crate::shell::run_command("printf 'b\\nA\\na\\nB\\n_\\n' | sort -f", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        let lines: Vec<&str> = r.stdout.lines().collect();
+        assert_eq!(lines.len(), 5, "{}", r.stdout);
+        // `_` (0x5F) sorts before lowercase letters once case is folded.
+        assert_eq!(lines[0], "_", "{}", r.stdout);
+        assert!(lines[1].eq_ignore_ascii_case("a") && lines[2].eq_ignore_ascii_case("a"));
+        assert!(lines[3].eq_ignore_ascii_case("b") && lines[4].eq_ignore_ascii_case("b"));
+    }
+
+    #[tokio::test]
+    async fn diff_treats_dev_null_as_empty_operand() {
+        let dir = temp_dir("diff_null");
+        fs::write(dir.join("new.txt"), "hello\n").unwrap();
+        let cwd_s = dir.to_string_lossy().into_owned();
+        let r = crate::shell::run_command("diff -u /dev/null new.txt", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 1, "{}", r.stderr);
+        assert!(r.stderr.is_empty(), "{}", r.stderr);
+        assert!(r.stdout.contains("--- /dev/null"), "{}", r.stdout);
+        assert!(r.stdout.contains("+hello"), "{}", r.stdout);
+
+        let r_rev = crate::shell::run_command("diff -u new.txt NUL", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r_rev.exit_code, 1, "{}", r_rev.stderr);
+        assert!(r_rev.stdout.contains("-hello"), "{}", r_rev.stdout);
+
+        let r_same = crate::shell::run_command("diff /dev/null NUL", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r_same.exit_code, 0, "{}", r_same.stderr);
+        assert!(r_same.stdout.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn uniq_output_to_dev_null_discards_and_sed_in_place_rejects_it() {
+        let dir = temp_dir("uniq_null");
+        fs::write(dir.join("in.txt"), "a\na\nb\n").unwrap();
+        let cwd_s = dir.to_string_lossy().into_owned();
+        let r = crate::shell::run_command("uniq in.txt /dev/null", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert!(r.stdout.is_empty());
+        assert!(!dir.join("dev").exists());
+
+        let r_sed = crate::shell::run_command("sed -i s/a/b/ /dev/null", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_ne!(r_sed.exit_code, 0);
+        assert!(r_sed.stderr.contains("not a regular file"), "{}", r_sed.stderr);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn uniq_in_place_preserves_encoding_and_refuses_lossy_rewrite() {
+        let dir = temp_dir("uniq_inplace");
+        let cwd_s = dir.to_string_lossy().into_owned();
+
+        // UTF-8 + CRLF round-trips exactly.
+        fs::write(dir.join("s.txt"), "x\r\nx\r\ny\r\n").unwrap();
+        let r = crate::shell::run_command("uniq s.txt s.txt", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert_eq!(fs::read(dir.join("s.txt")).unwrap(), b"x\r\ny\r\n");
+
+        // Same file spelled differently is still detected as in-place.
+        fs::write(dir.join("t.txt"), "q\nq\n").unwrap();
+        let r_alias = crate::shell::run_command("uniq t.txt ./T.TXT", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r_alias.exit_code, 0, "{}", r_alias.stderr);
+        assert_eq!(fs::read(dir.join("t.txt")).unwrap(), b"q\n");
+
+        // Invalid UTF-8 (lone 0xFF) must never be replaced with U+FFFD.
+        let bad: &[u8] = b"a\xff\na\xff\nb\n";
+        fs::write(dir.join("bad.txt"), bad).unwrap();
+        let r_bad = crate::shell::run_command("uniq bad.txt bad.txt", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        let after = fs::read(dir.join("bad.txt")).unwrap();
+        assert!(
+            !after.windows(3).any(|w| w == "\u{fffd}".as_bytes()),
+            "U+FFFD leaked into in-place uniq output: {after:?} (exit {}, err {})",
+            r_bad.exit_code,
+            r_bad.stderr
+        );
+        if r_bad.exit_code != 0 {
+            assert_eq!(after, bad, "refused rewrite must leave the file untouched");
+            assert!(r_bad.stderr.contains("refusing"), "{}", r_bad.stderr);
+        } else {
+            // A lossless legacy code page round-trips the raw byte exactly.
+            assert_eq!(after, b"a\xff\nb\n", "lossless rewrite must keep raw bytes");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -494,12 +494,18 @@ pub fn resolve_executable(
 
     let mut search_dirs: Vec<PathBuf> = Vec::new();
     search_dirs.push(cwd.to_path_buf());
+    // `cwd` is deduplicated out of the PATH walk below, so remember whether it is
+    // also a PATH entry: then it must stay in a global entry's `prefix_dirs`.
+    let mut cwd_in_path = false;
     if let Some(pv) = path_var {
         for seg in std::env::split_paths(pv) {
             if seg.as_os_str().is_empty() {
                 continue;
             }
             let dir = if seg.is_absolute() { seg } else { cwd.join(seg) };
+            if dir == cwd {
+                cwd_in_path = true;
+            }
             if !search_dirs.iter().any(|d| d == &dir) {
                 search_dirs.push(dir);
             }
@@ -527,8 +533,10 @@ pub fn resolve_executable(
         let is_global = resolved.parent() != Some(cwd) && !path_has_relative;
         let store_cwd = if is_global { String::new() } else { cwd_key };
         // Drop caller's `cwd` (index 0) from global `prefix_dirs` so deleting caller1's
-        // directory does not spuriously invalidate global PATH hits for other cwds.
-        if is_global && !prefix_dirs.is_empty() && prefix_dirs[0].0 == cwd {
+        // directory does not spuriously invalidate global PATH hits for other cwds, unless
+        // `cwd` is itself a PATH entry: a later executable dropped there shadows the hit
+        // for every caller and must still invalidate the cached resolution.
+        if is_global && !cwd_in_path && !prefix_dirs.is_empty() && prefix_dirs[0].0 == cwd {
             prefix_dirs.remove(0);
         }
         guard.insert(
@@ -2372,6 +2380,35 @@ mod tests {
         std::fs::write(dir1.join("widget.cmd"), "@echo shadowed\r\n").unwrap();
         let w_shadowed = resolve_executable(OsStr::new("widget"), &base, &env).unwrap();
         assert_eq!(w_shadowed, dir1.join("widget.cmd"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn path_cache_keeps_cwd_prefix_dir_when_cwd_is_a_path_entry() {
+        let base = std::env::temp_dir().join(format!("fastsh_rw_cwdpath_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir1 = base.join("d1");
+        let dir2 = base.join("d2");
+        let other = base.join("other");
+        for d in [&dir1, &dir2, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(dir2.join("cwdpathprobe.cmd"), "@echo d2\r\n").unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(OsString::from("PATH"), std::env::join_paths([&dir1, &dir2]).unwrap());
+        env.insert(OsString::from("PATHEXT"), OsString::from(".CMD;.EXE"));
+
+        // Caller cwd == PATH entry dir1: the dir2 hit is cached as a global entry.
+        let first = resolve_executable(OsStr::new("cwdpathprobe"), &dir1, &env).unwrap();
+        assert_eq!(first, dir2.join("cwdpathprobe.cmd"));
+
+        // A later shim in PATH dir1 shadows dir2 for every caller, including other cwds.
+        thread::sleep(Duration::from_millis(20));
+        std::fs::write(dir1.join("cwdpathprobe.cmd"), "@echo d1\r\n").unwrap();
+        let shadowed = resolve_executable(OsStr::new("cwdpathprobe"), &other, &env).unwrap();
+        assert_eq!(shadowed, dir1.join("cwdpathprobe.cmd"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

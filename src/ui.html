@@ -1309,8 +1309,8 @@
       "alert.hostSpillAgy.detail": "Output exceeded 10,000 B (up to {max} in {project}; ops: {ops}). Use `run_batch` (8.8 KB cap) or `--query`/`--lines` to avoid host file spills.",
       "alert.hostSpillOther.title": "Large >16 KB payloads ({count}x)",
       "alert.hostSpillOther.detail": "Payloads over 16 KB (up to {max} in {project}; ops: {ops}) risk context bloat. Pass `compact: true`, tighter `max_output_bytes`, or narrow with `outline`/`slice`/`fetch --query`.",
-      "alert.externalDrag.title": "High external process ratio ({pct}%)",
-      "alert.externalDrag.detail": "{external} external spawns (heaviest: `{topOp}`). Swap simple searches/reads to built-ins (`rg`, `fd`, `awk`, `jq`, `slice`) where possible.",
+      "alert.replaceable.title": "{n} external runs have built-in equivalents",
+      "alert.replaceable.detail": "{items}. Steer the agent to the built-ins to skip these process spawns ({pct}% of all commands).",
       "alert.configuredIdle.title": "{name} configured — awaiting first call",
       "alert.configuredIdle.detail": "MCP config detected, zero calls recorded yet. Reload MCP or restart that client if you expected live traffic.",
       "cold.kicker": "No Activity Yet",
@@ -1485,8 +1485,8 @@
       "alert.hostSpillAgy.detail": "出力が 10,000 B を超過 (最大 {max} / {project} / ops: {ops})。`run_batch` (8.8 KB 上限) または `--query`/`--lines` で回避してください。",
       "alert.hostSpillOther.title": "16 KB 超の大型ペイロード ({count} 件)",
       "alert.hostSpillOther.detail": "16 KB 超の出力 (最大 {max} / {project} / ops: {ops}) はコンテキスト肥大を招きます。`compact: true`、`max_output_bytes`、または `outline`/`slice`/`fetch --query` で絞ってください。",
-      "alert.externalDrag.title": "外部プロセス比率が高い ({pct}%)",
-      "alert.externalDrag.detail": "外部プロセスを {external} 回起動 (最重: `{topOp}`)。単純な検索・読取はビルトイン (`rg`, `fd`, `awk`, `jq`, `slice`) への切替を検討してください。",
+      "alert.replaceable.title": "{n} 回の外部実行にビルトインの代替があります",
+      "alert.replaceable.detail": "{items}。エージェントにビルトインを使わせると、これらのプロセス起動を省けます（全コマンドの {pct}%）。",
       "alert.configuredIdle.title": "{name} 設定済み — 初回呼び出し待機中",
       "alert.configuredIdle.detail": "MCP 設定は検出済みですが実行記録がまだありません。通信が見られない場合はクライアントを再起動するか MCP を再読込してください。",
       "cold.kicker": "集計データなし",
@@ -1655,8 +1655,8 @@
       "alert.hostSpillAgy.detail": "输出超过 10,000 B (最大 {max} · {project} · ops: {ops})。请使用 `run_batch` (8.8 KB 上限) 或 `--query`/`--lines` 避免宿主文件溢出。",
       "alert.hostSpillOther.title": "超过 16 KB 的大体积输出 ({count} 次)",
       "alert.hostSpillOther.detail": "超过 16 KB 的输出 (最大 {max} · {project} · ops: {ops}) 可能造成上下文膨胀。请开启 `compact: true`、收紧 `max_output_bytes`，或使用 `outline`/`slice`/`fetch --query`。",
-      "alert.externalDrag.title": "外部进程占比较高 ({pct}%)",
-      "alert.externalDrag.detail": "共 {external} 次外部进程调用 (最慢: `{topOp}`)。建议将简单搜索/读取替换为内置命令 (`rg`, `fd`, `awk`, `jq`, `slice`)。",
+      "alert.replaceable.title": "{n} 次外部调用有内置替代",
+      "alert.replaceable.detail": "{items}。让 agent 改用内置命令即可省去这些进程启动（占全部命令的 {pct}%）。",
       "alert.configuredIdle.title": "{name} 已配置 — 等待首次调用",
       "alert.configuredIdle.detail": "已检测到 MCP 配置但尚无调用记录。若预期已有流量，请重载 MCP 或重启该客户端。",
       "cold.kicker": "暂无统计记录",
@@ -2220,7 +2220,7 @@
     if (st.presetExplicit) {
       rate = activeRate();
       label = activePresetLabel();
-      mappedShare = 1;
+      mappedShare = (st.preset === "custom" || totalF <= 0) ? 0 : 1;
     } else {
       const fallbackRate = DEFAULTS.customRate;
       const presetRates = PRESETS.map(p => p.rate);
@@ -2458,7 +2458,7 @@
 
     const alertsTabBtn = $("alertsTabBtn");
     alertsTabBtn.innerHTML = alerts.length > 0
-      ? `<span class="dot ${alerts.some(a => a.severity === "error") ? "dot-err" : "dot-warn"}"></span>${esc(tr("alert.tabWithCount", { n: alerts.length }))}`
+      ? `<span class="dot ${alerts.some(a => a.severity === "error") ? "dot-err" : alerts.some(a => a.severity === "warn") ? "dot-warn" : "dot-muted"}"></span>${esc(tr("alert.tabWithCount", { n: alerts.length }))}`
       : esc(tr("tab.alerts"));
   }
 
@@ -2714,12 +2714,12 @@
         detail: tr("alert.hostSpillOther.detail", vars)
       };
     }
-    if (kind === "external_drag" && p.pct != null) {
+    if (kind === "external_drag" && p.replaceable != null) {
       return {
-        title: tr("alert.externalDrag.title", { pct: p.pct }),
-        detail: tr("alert.externalDrag.detail", {
-          external: fmtInt(p.external ?? 0),
-          topOp: p.top_op || "external tools"
+        title: tr("alert.replaceable.title", { n: fmtInt(p.replaceable) }),
+        detail: tr("alert.replaceable.detail", {
+          items: p.items_fmt || p.top_op || "",
+          pct: p.replaceable_pct ?? 0
         })
       };
     }

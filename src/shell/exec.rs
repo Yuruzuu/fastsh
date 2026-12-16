@@ -38,8 +38,9 @@ use crate::web;
 use crate::workspace_cache;
 
 use super::fence::{
-    blocked_root_err, canonicalize_clean, check_path_within_root_access, is_reparse_or_symlink,
-    normalize_windows_path, resolve_arg_path, resolve_cwd, ExecCtx, PathAccess,
+    blocked_root_err, canonicalize_clean, check_path_within_clean_root,
+    check_path_within_root_access, is_null_device, is_reparse_or_symlink, normalize_windows_path,
+    resolve_arg_path, resolve_cwd, ExecCtx, PathAccess,
 };
 use super::fs_ops::{
     arg_strings, run_cat_sync, run_cp_sync, run_head_or_tail_sync, run_ls_sync, run_mkdir_sync,
@@ -48,14 +49,15 @@ use super::fs_ops::{
     LsCommand, PipeReadAdapter, TailCommand, WcCommand,
 };
 use super::preprocess::{
-    collect_ast_commands, decode_param_payload, eval_arith_expr, find_arith_close,
-    find_cmd_subst_close, find_param_close, is_arith_subst_list, is_param_subst_list,
-    literal_simple_command, literal_word_text, param_glob_strip, parse_param_spec,
-    preprocess_arithmetic, preprocess_command, preprocess_multiple_redirects,
+    check_output_redirect_target_safe, collect_ast_commands, contains_heredoc_redirect,
+    decode_param_payload, eval_arith_expr, find_arith_close, find_cmd_subst_close,
+    find_param_close, is_arith_subst_list, is_param_subst_list, literal_simple_command,
+    literal_word_text, param_glob_strip, parse_param_spec, preprocess_arithmetic,
+    preprocess_command_cow, preprocess_multiple_redirects,
     preprocess_param_expansions, rewrite_dynamic_commands, rewrite_shell_words_into,
     unescape_backtick_body, uppercase_var_names, validate_shell_complexity, AstWalkInfo,
     FetchPipeSpec, MultiRedirOp, MultiRedirSpec, ParamOp, RewriteEntry, RewriteTable,
-    ARITH_EXEC_INTERNAL, DYN_EXEC_INTERNAL, MAX_SHELL_NEST_DEPTH, MULTI_REDIR_INTERNAL,
+    ARITH_EXEC_INTERNAL, HEREDOC_UNSUPPORTED_MSG, DYN_EXEC_INTERNAL, MAX_SHELL_NEST_DEPTH, MULTI_REDIR_INTERNAL,
     PARAM_EXEC_INTERNAL, WORD_EXEC_INTERNAL, WORD_SETVAR_INTERNAL,
 };
 use super::search::{
@@ -1097,11 +1099,15 @@ pub(crate) fn lookup_env_ci<'a>(env: &'a HashMap<OsString, OsString>, key: &str)
         .map(|(_, v)| v)
 }
 
+/// `FASTSH_NO_BUILTIN` opt-out check. Always `false` under `--root`
+/// (`has_root`): the opt-out would hand the command to an external binary
+/// that bypasses every built-in path fence.
 fn is_builtin_opted_out_env(
     spec: &BuiltinSpec,
     env: Option<&HashMap<OsString, OsString>>,
+    has_root: bool,
 ) -> bool {
-    if spec.control_flow {
+    if has_root || spec.control_flow {
         return false;
     }
     let val_opt = match env {
@@ -1111,8 +1117,8 @@ fn is_builtin_opted_out_env(
     val_opt.is_some_and(|v| parse_no_builtin_opt_out(&v, spec.name))
 }
 
-fn is_builtin_opted_out_state(spec: &BuiltinSpec, state: &ShellState) -> bool {
-    if spec.control_flow {
+fn is_builtin_opted_out_state(spec: &BuiltinSpec, state: &ShellState, has_root: bool) -> bool {
+    if has_root || spec.control_flow {
         return false;
     }
     state
@@ -1181,6 +1187,7 @@ fn check_unsupported_flag_for_fallback(name: &str, args: &[String]) -> Option<St
     };
     match PosixArgParser::parse(name, specs, args, opts) {
         Err(msg) if msg.contains("unsupported flag") => Some(msg),
+        Ok(_) if name == "jq" => crate::builtins_code::jq_unsupported_filter_reason(args),
         _ => None,
     }
 }
@@ -1253,7 +1260,7 @@ fn resolve_safe_external_fallback(
 impl ShellCommand for OptOutBuiltinCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.ctx.record_fallback_from_env(context.state.env_vars());
-        if is_builtin_opted_out_state(self.spec, &context.state) {
+        if is_builtin_opted_out_state(self.spec, &context.state, self.ctx.root.is_some()) {
             ExternalWinCommand {
                 command_name: self.spec.name.to_string(),
                 ctx: self.ctx.clone(),
@@ -1449,10 +1456,14 @@ fn text_parts_concat(parts: Vec<EvalTextPart>) -> OsString {
     out
 }
 
-fn expand_unquoted_glob(
+/// Glob-expands one unquoted word. The no-glob fast path stays inline; the
+/// directory walk (and the `--root` checks) run on the blocking pool so the
+/// LocalSet never touches the filesystem (AGENTS.md invariant #6).
+async fn expand_unquoted_glob(
     state: &ShellState,
     text_parts: Vec<EvalTextPart>,
     no_glob: bool,
+    root: Option<&Path>,
 ) -> Result<Vec<OsString>, String> {
     if no_glob
         || !text_parts.iter().any(|p| match p {
@@ -1491,9 +1502,47 @@ fn expand_unquoted_glob(
         }
     }
 
-    let is_abs = Path::new(&current_text).is_absolute();
-    let cwd = state.cwd();
+    let cwd = state.cwd().clone();
     let options = state.shell_options();
+    let root = root.map(Path::to_path_buf);
+    tokio::task::spawn_blocking(move || {
+        glob_expand_blocking(current_text, &cwd, options, root.as_deref())
+    })
+    .await
+    .map_err(|e| format!("glob: expansion task failed: {e}"))?
+}
+
+/// `--root` pre-check for an unquoted glob pattern: no `..` segment, and the
+/// static directory prefix (everything up to the last separator before the
+/// first glob metachar) must resolve inside the root. The separator is kept,
+/// so `/*` checks the drive root and `C:/*` checks `C:/`, never the cwd or the
+/// drive-relative `C:`. `clean_root` must already be canonical.
+fn check_glob_pattern_within_root(
+    pattern_text: &str,
+    cwd: &Path,
+    clean_root: &Path,
+) -> Result<(), String> {
+    if pattern_text.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(format!(
+            "[blocked by --root: glob pattern '{pattern_text}' traverses a parent directory]"
+        ));
+    }
+    let first_glob = pattern_text.find(['*', '?', '[']).unwrap_or(pattern_text.len());
+    let static_part = &pattern_text[..first_glob];
+    let base = match static_part.rfind(['/', '\\']) {
+        Some(idx) => resolve_arg_path(cwd, &static_part[..=idx]),
+        None => cwd.to_path_buf(),
+    };
+    check_path_within_clean_root(clean_root, &base, PathAccess::Read).map(|_| ())
+}
+
+fn glob_expand_blocking(
+    current_text: String,
+    cwd: &Path,
+    options: ShellOptions,
+    root: Option<&Path>,
+) -> Result<Vec<OsString>, String> {
+    let is_abs = Path::new(&current_text).is_absolute();
     let pattern_text = if !options.contains(ShellOptions::GLOBSTAR) && current_text.contains("**") {
         let mut res = current_text.clone();
         while res.contains("**") {
@@ -1514,6 +1563,16 @@ fn expand_unquoted_glob(
             }
         }
     }
+    // Canonical root, computed once for the static-prefix check and the
+    // per-match post-filter (a match can still escape via a junction).
+    let clean_root = match root {
+        Some(r) => {
+            let clean = canonicalize_clean(r).map_err(|_| blocked_root_err())?;
+            check_glob_pattern_within_root(&pattern_text, cwd, &clean)?;
+            Some(clean)
+        }
+        None => None,
+    };
     let pattern = if is_abs {
         pattern_text
     } else {
@@ -1529,7 +1588,15 @@ fn expand_unquoted_glob(
     };
     match glob::glob_with(&pattern, opts) {
         Ok(paths) => {
-            let paths: Vec<PathBuf> = paths.into_iter().filter_map(Result::ok).collect();
+            let paths: Vec<PathBuf> = paths
+                .into_iter()
+                .filter_map(Result::ok)
+                .filter(|p| {
+                    clean_root.as_deref().is_none_or(|cr| {
+                        check_path_within_clean_root(cr, p, PathAccess::Read).is_ok()
+                    })
+                })
+                .collect();
             if paths.is_empty() {
                 if options.contains(ShellOptions::FAILGLOB) {
                     Err(format!("glob: no matches found '{pattern}'"))
@@ -1590,12 +1657,13 @@ fn execute_sub_raw<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    root: Option<&'a Path>,
 ) -> LocalBoxFuture<'a, Result<OsString, String>> {
     Box::pin(async move {
         let mut list = sub;
         let is_arith = is_arith_subst_list(&list);
         uppercase_var_names(&mut list);
-        rewrite_shell_words_into(&mut list, table);
+        rewrite_shell_words_into(&mut list, table, root.is_some());
         rewrite_dynamic_commands(&mut list);
         let (stdout_r, stdout_w) = pipe();
         let out_handle = tokio::task::spawn_blocking(move || {
@@ -1623,6 +1691,7 @@ fn eval_param_sub_snippet<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    root: Option<&'a Path>,
     depth: usize,
 ) -> LocalBoxFuture<'a, Result<String, String>> {
     Box::pin(async move {
@@ -1632,7 +1701,7 @@ fn eval_param_sub_snippet<'a>(
             ));
         }
         validate_shell_complexity(&snippet)?;
-        let p1 = preprocess_command(&snippet);
+        let p1 = preprocess_command_cow(&snippet);
         let p_mr = preprocess_multiple_redirects(&p1, table)?;
         let p2 = preprocess_param_expansions(&p_mr)?;
         let p3 = preprocess_arithmetic(&p2)?;
@@ -1641,6 +1710,28 @@ fn eval_param_sub_snippet<'a>(
         let mut parsed =
             parser::parse(&dummy).map_err(|e| format!("shell parse error: {e}"))?;
         uppercase_var_names(&mut parsed);
+        if let Some(r) = root {
+            // `${...}` bodies reach the shell hex-encoded, so the top-level
+            // --root AST walk never saw the commands inside them: fence them
+            // here before anything runs. The walk canonicalizes paths, so it
+            // runs off the LocalSet (AGENTS.md invariant #6).
+            let walk_list = parsed.clone();
+            let walk_cwd = state.cwd().clone();
+            let walk_root = r.to_path_buf();
+            let walk_table = table.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut info = AstWalkInfo::default();
+                collect_ast_commands(
+                    &walk_list,
+                    &walk_cwd,
+                    Some(&walk_root),
+                    &walk_table,
+                    &mut info,
+                )
+            })
+            .await
+            .map_err(|e| format!("parameter expansion root check failed: {e}"))??;
+        }
         let Some(first_item) = parsed.items.pop() else {
             return Ok(String::new());
         };
@@ -1666,6 +1757,7 @@ fn eval_param_sub_snippet<'a>(
             stdin,
             stderr,
             table,
+            root,
             depth + 1,
         )
         .await?;
@@ -1700,6 +1792,7 @@ fn eval_param_word_str<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    root: Option<&'a Path>,
     depth: usize,
 ) -> LocalBoxFuture<'a, Result<String, String>> {
     Box::pin(async move {
@@ -1796,6 +1889,7 @@ fn eval_param_word_str<'a>(
                     stdin.clone(),
                     stderr.clone(),
                     table,
+                    root,
                     depth + 1,
                 )
                 .await?;
@@ -1814,6 +1908,7 @@ fn eval_param_word_str<'a>(
                     stdin.clone(),
                     stderr.clone(),
                     table,
+                    root,
                     depth + 1,
                 )
                 .await?;
@@ -1834,6 +1929,7 @@ fn eval_param_word_str<'a>(
                     stdin.clone(),
                     stderr.clone(),
                     table,
+                    root,
                     depth + 1,
                 )
                 .await?;
@@ -1865,6 +1961,7 @@ fn eval_param_word_str<'a>(
                     stdin.clone(),
                     stderr.clone(),
                     table,
+                    root,
                     depth + 1,
                 )
                 .await?;
@@ -1930,6 +2027,7 @@ fn eval_param_body<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    root: Option<&'a Path>,
     depth: usize,
 ) -> LocalBoxFuture<'a, Result<OsString, String>> {
     Box::pin(async move {
@@ -1962,6 +2060,7 @@ fn eval_param_body<'a>(
                         stdin,
                         stderr,
                         table,
+                        root,
                         depth + 1,
                     )
                     .await?
@@ -1980,6 +2079,7 @@ fn eval_param_body<'a>(
                         stdin,
                         stderr,
                         table,
+                        root,
                         depth + 1,
                     )
                     .await?;
@@ -2003,6 +2103,7 @@ fn eval_param_body<'a>(
                         stdin,
                         stderr,
                         table,
+                        root,
                         depth + 1,
                     )
                     .await?
@@ -2026,6 +2127,7 @@ fn eval_param_body<'a>(
                             stdin,
                             stderr,
                             table,
+                            root,
                             depth + 1,
                         )
                         .await?
@@ -2044,6 +2146,7 @@ fn eval_param_body<'a>(
                     stdin,
                     stderr,
                     table,
+                    root,
                     depth + 1,
                 )
                 .await?;
@@ -2060,6 +2163,7 @@ fn eval_param_body<'a>(
                     stdin,
                     stderr,
                     table,
+                    root,
                     depth + 1,
                 )
                 .await?;
@@ -2081,6 +2185,7 @@ fn eval_word_parts_inner_bash<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    root: Option<&'a Path>,
     depth: usize,
 ) -> LocalBoxFuture<'a, Result<Vec<OsString>, String>> {
     Box::pin(async move {
@@ -2123,11 +2228,13 @@ fn eval_word_parts_inner_bash<'a>(
                             stdin.clone(),
                             stderr.clone(),
                             table,
+                            root,
                             depth + 1,
                         )
                         .await?
                     } else {
-                        execute_sub_raw(sub, state, stdin.clone(), stderr.clone(), table).await?
+                        execute_sub_raw(sub, state, stdin.clone(), stderr.clone(), table, root)
+                            .await?
                     };
                     Some(val)
                 }
@@ -2142,6 +2249,7 @@ fn eval_word_parts_inner_bash<'a>(
                         stdin.clone(),
                         stderr.clone(),
                         table,
+                        root,
                         depth + 1,
                     )
                     .await?;
@@ -2167,30 +2275,42 @@ fn eval_word_parts_inner_bash<'a>(
                     let (fields, leading_ws, trailing_ws) = split_ifs_fields(&lossy);
                     if fields.is_empty() {
                         if leading_ws && !current_text.is_empty() {
-                            result.extend(expand_unquoted_glob(
-                                state,
-                                std::mem::take(&mut current_text),
-                                no_glob,
-                            )?);
+                            result.extend(
+                                expand_unquoted_glob(
+                                    state,
+                                    std::mem::take(&mut current_text),
+                                    no_glob,
+                                    root,
+                                )
+                                .await?,
+                            );
                         }
                         continue;
                     }
                     if leading_ws && !current_text.is_empty() {
-                        result.extend(expand_unquoted_glob(
-                            state,
-                            std::mem::take(&mut current_text),
-                            no_glob,
-                        )?);
+                        result.extend(
+                            expand_unquoted_glob(
+                                state,
+                                std::mem::take(&mut current_text),
+                                no_glob,
+                                root,
+                            )
+                            .await?,
+                        );
                     }
                     let n = fields.len();
                     for (idx, f) in fields.into_iter().enumerate() {
                         current_text.push(EvalTextPart::Text(f.into()));
                         if idx + 1 < n || trailing_ws {
-                            result.extend(expand_unquoted_glob(
-                                state,
-                                std::mem::take(&mut current_text),
-                                no_glob,
-                            )?);
+                            result.extend(
+                                expand_unquoted_glob(
+                                    state,
+                                    std::mem::take(&mut current_text),
+                                    no_glob,
+                                    root,
+                                )
+                                .await?,
+                            );
                         }
                     }
                 }
@@ -2200,7 +2320,7 @@ fn eval_word_parts_inner_bash<'a>(
             if in_quotes || no_word_split {
                 result.push(text_parts_concat(current_text));
             } else {
-                result.extend(expand_unquoted_glob(state, current_text, no_glob)?);
+                result.extend(expand_unquoted_glob(state, current_text, no_glob, root).await?);
             }
         }
         Ok(result)
@@ -2228,6 +2348,7 @@ fn eval_word_parts_bash<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    root: Option<&'a Path>,
     depth: usize,
 ) -> LocalBoxFuture<'a, Result<Vec<OsString>, String>> {
     Box::pin(async move {
@@ -2248,6 +2369,7 @@ fn eval_word_parts_bash<'a>(
                 stdin.clone(),
                 stderr.clone(),
                 table,
+                root,
                 depth,
             )
             .await?;
@@ -2298,8 +2420,10 @@ async fn open_input_redirect_async(
     root: Option<PathBuf>,
 ) -> Result<ShellPipeReader, String> {
     tokio::task::spawn_blocking(move || {
+        // `resolve_arg_path` maps every null-device spelling to `NUL`, which
+        // is not a path under any root: read it without the root check.
         let resolved = resolve_arg_path(&cwd, &raw_path);
-        if let Some(ref r) = root {
+        if let (Some(r), false) = (root.as_ref(), is_null_device(&raw_path)) {
             check_path_within_root_access(r, &resolved, PathAccess::Read)?;
         }
         File::open(&resolved).map(ShellPipeReader::from_std).map_err(|err| {
@@ -2316,10 +2440,13 @@ async fn open_output_redirect_async(
     is_append: bool,
     root: Option<PathBuf>,
 ) -> Result<(ShellPipeWriter, Option<PathBuf>), String> {
-    if raw_path == "/dev/null" || raw_path.eq_ignore_ascii_case("NUL") {
+    if is_null_device(&raw_path) {
         return Ok((ShellPipeWriter::null(), None));
     }
     tokio::task::spawn_blocking(move || {
+        // Win32 alias / ADS / trailing dot-space targets are refused with or
+        // without --root: they write somewhere other than the named file.
+        check_output_redirect_target_safe(&raw_path)?;
         let norm = normalize_windows_path(&raw_path);
         let resolved = if norm.is_absolute() {
             norm
@@ -2367,6 +2494,7 @@ impl ShellCommand for ParamCommand {
             .boxed_local();
         };
         let table = self.table.clone();
+        let root = self.ctx.root.clone();
         Box::pin(async move {
             let (outer_dq, body) = match decode_param_payload(&hex) {
                 Ok(b) => b,
@@ -2385,6 +2513,7 @@ impl ShellCommand for ParamCommand {
                 context.stdin,
                 context.stderr.clone(),
                 &table,
+                root.as_deref(),
                 0,
             )
             .await
@@ -2430,6 +2559,7 @@ impl ShellCommand for SetVarCommand {
             .boxed_local();
         };
         let table = self.table.clone();
+        let root = self.ctx.root.clone();
         Box::pin(async move {
             let mut eval_state = context.state.clone();
             let mut changes = Vec::new();
@@ -2442,6 +2572,7 @@ impl ShellCommand for SetVarCommand {
                 context.stdin,
                 context.stderr.clone(),
                 &table,
+                root.as_deref(),
                 0,
             ))
             .await;
@@ -2500,6 +2631,7 @@ async fn apply_redirect_specs_async(
                     orig_stdin.clone(),
                     orig_stderr.clone(),
                     table,
+                    ctx.root.as_deref(),
                     0,
                 )
                 .await?;
@@ -2732,6 +2864,7 @@ impl ShellCommand for WordExecCommand {
                     context.stdin.clone(),
                     context.stderr.clone(),
                     &table,
+                    ctx.root.as_deref(),
                     0,
                 )
                 .await
@@ -2790,6 +2923,7 @@ impl ShellCommand for WordExecCommand {
                     context.stdin.clone(),
                     context.stderr.clone(),
                     &table,
+                    ctx.root.as_deref(),
                     0,
                 )
                 .await
@@ -3456,6 +3590,15 @@ fn run_test_sync(
             } else {
                 eval_test_unary(&slice[0], &slice[1], cwd, ctx)
             }
+        }
+        // POSIX 3-arg rule: a binary primary in the middle wins over a
+        // leading `!`, so `test "!" = "!"` compares strings (true).
+        3 if matches!(
+            slice[1].as_str(),
+            "=" | "==" | "!=" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge"
+        ) =>
+        {
+            eval_test_binary(&slice[0], &slice[1], &slice[2])
         }
         3 => {
             if slice[0] == "!" {
@@ -4521,7 +4664,7 @@ async fn try_direct_external(
         return Ok(None);
     }
     if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
-        if spec.control_flow || !is_builtin_opted_out_env(spec, None) {
+        if spec.control_flow || !is_builtin_opted_out_env(spec, None, root.is_some()) {
             return Ok(None);
         }
     }
@@ -4682,6 +4825,146 @@ async fn try_direct_external(
     )))
 }
 
+/// stderr prefix of the built-in jq's "valid jq, but not implemented here"
+/// rejection (exit 3); the direct path retries those on an external `jq`.
+const JQ_UNSUPPORTED_PREFIX: &str = "jq: unsupported in built-in jq:";
+
+/// Runs the external binary a direct-path built-in deferred to and returns
+/// `(exit_code, stdout, stderr)` with the `[fastsh: ... falling back ...]`
+/// notice prefixed to stderr. The blocking child is raced against the client
+/// cancel and the deadline (#24): an abort sets `abort_flag`, signals the
+/// abort event (created here when the built-in tier had none), and gives the
+/// child a short grace to be reaped before reporting 124.
+#[allow(clippy::too_many_arguments)]
+async fn run_direct_external_fallback(
+    lower: &str,
+    exe: PathBuf,
+    args: Vec<String>,
+    reason: &str,
+    cwd: &Path,
+    proc_env: HashMap<OsString, OsString>,
+    ctx: &ExecCtx,
+    start: Instant,
+    timeout_ms: Option<u64>,
+    cancel: Option<&CancelHandle>,
+) -> anyhow::Result<(i32, String, String)> {
+    let stats = &ctx.stats;
+    let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+    let readonly_ext = is_readonly_external(lower, &os_args);
+    let invalidate_root = ctx.root.as_deref().unwrap_or(cwd).to_path_buf();
+    let watch = cancel.is_some() || timeout_ms.is_some();
+    let abort_event = match ctx.abort_event.clone() {
+        Some(ev) => Some(ev),
+        None if watch => runner_win::create_manual_reset_event().ok().map(Arc::new),
+        None => None,
+    };
+    let ext_deadline = timeout_ms.map(|ms| start + Duration::from_millis(ms));
+    let cwd_owned = cwd.to_path_buf();
+    let stats_ext = Arc::clone(stats);
+    let event_ext = abort_event.clone();
+    let mut handle = tokio::task::spawn_blocking(move || {
+        runner_win::run_external::<std::io::Empty>(
+            &exe,
+            &os_args,
+            &cwd_owned,
+            &proc_env,
+            None,
+            ext_deadline,
+            &stats_ext.abort_flag,
+            event_ext.as_deref(),
+        )
+    });
+    let ext_res = if !watch {
+        handle
+            .await
+            .map_err(|e| anyhow::anyhow!("direct external fallback failed: {e}"))?
+    } else {
+        enum ExtRace {
+            Done(Result<Result<runner_win::ExternalResult, String>, tokio::task::JoinError>),
+            Cancelled,
+            TimedOut,
+        }
+        let cancel_fut = async {
+            match cancel {
+                Some(c) => c.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let timeout_fut = async {
+            match ext_deadline {
+                Some(dl) => tokio::time::sleep(dl.saturating_duration_since(Instant::now())).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let outcome = tokio::select! {
+            res = &mut handle => ExtRace::Done(res),
+            _ = cancel_fut => ExtRace::Cancelled,
+            _ = timeout_fut => ExtRace::TimedOut,
+        };
+        match outcome {
+            ExtRace::Done(res) => {
+                res.map_err(|e| anyhow::anyhow!("direct external fallback failed: {e}"))?
+            }
+            aborted @ (ExtRace::Cancelled | ExtRace::TimedOut) => {
+                // Client cancel leaves `timed_out` false; deadline expiry sets
+                // both, matching the built-in race above and the deno path.
+                let is_timeout = matches!(aborted, ExtRace::TimedOut);
+                if is_timeout {
+                    stats.timed_out.store(true, Ordering::Release);
+                }
+                stats.abort_flag.store(true, Ordering::Release);
+                if let Some(ref ev) = abort_event {
+                    runner_win::signal_event(ev);
+                }
+                match tokio::time::timeout(Duration::from_millis(120), &mut handle).await {
+                    Ok(Ok(Ok(mut r))) => {
+                        r.exit_code = 124;
+                        r.timed_out = is_timeout;
+                        Ok(r)
+                    }
+                    Ok(Ok(Err(e))) => Err(e),
+                    Ok(Err(join_err)) => return Err(join_err.into()),
+                    Err(_elapsed) => Ok(runner_win::ExternalResult {
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        exit_code: 124,
+                        reaped_helpers: 0,
+                        timed_out: is_timeout,
+                    }),
+                }
+            }
+        }
+    };
+    if !readonly_ext {
+        workspace_cache::global().invalidate_tree(&invalidate_root);
+    }
+    stats.used_builtin.store(false, Ordering::Relaxed);
+    match ext_res {
+        Ok(ext) => {
+            if ext.reaped_helpers > 0 {
+                stats
+                    .reaped_helpers
+                    .fetch_add(ext.reaped_helpers, Ordering::Relaxed);
+            }
+            if ext.timed_out {
+                stats.timed_out.store(true, Ordering::Relaxed);
+            }
+            let dec_out =
+                crate::encoding::decode_vec_smart(ext.stdout, ctx.fallback_preference(), true);
+            let dec_err =
+                crate::encoding::decode_vec_smart(ext.stderr, ctx.fallback_preference(), true);
+            ctx.record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
+            let ext_err = dec_err.text;
+            Ok((
+                ext.exit_code,
+                dec_out.text,
+                format!("[fastsh: {reason} — falling back to external '{lower}']\n{ext_err}"),
+            ))
+        }
+        Err(msg) => Ok((1, String::new(), format!("{msg}\n"))),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn try_direct_builtin(
     list: &SequentialList,
@@ -4703,7 +4986,7 @@ async fn try_direct_builtin(
     if spec.direct_tier == DirectTier::None
         || (spec.case_sensitive_deno && name != lower)
         || (lower == "pwd" && args.iter().any(|a| a.starts_with('-')))
-        || is_builtin_opted_out_env(spec, None)
+        || is_builtin_opted_out_env(spec, None, root.is_some())
     {
         return Ok(None);
     }
@@ -4762,8 +5045,39 @@ async fn try_direct_builtin(
         HashMap::new()
     };
     sync_live_env_var(&mut direct_env, "FASTSH_FALLBACK_ENCODING");
+    // #112/#135: an invocation the built-in can only reject (unsupported flag,
+    // or a jq construct outside the built-in grammar) goes straight to a safe
+    // external binary when one is on PATH. Specs that receive the process env
+    // already get this inside `dispatch_subcommand`; the rest see an empty env
+    // there and could never resolve the binary. No binary: fall through and
+    // let the built-in report its clear error (jq: exit 3).
+    let mut pre_fallback = None;
+    if !spec.needs_process_env && is_unsupported_flag_fallback_allowed(&lower, &ctx) {
+        if let Some(reason) = check_unsupported_flag_for_fallback(&lower, &args) {
+            let proc_env = runner_win::cached_process_env();
+            if let Some(exe) = resolve_safe_external_fallback(&lower, cwd, &proc_env, &ctx) {
+                pre_fallback = Some(
+                    run_direct_external_fallback(
+                        &lower,
+                        exe,
+                        args.clone(),
+                        &reason,
+                        cwd,
+                        proc_env,
+                        &ctx,
+                        start,
+                        timeout_ms,
+                        cancel,
+                    )
+                    .await?,
+                );
+            }
+        }
+    }
     let (mut exit_code, mut stdout, mut stderr, mut used_external) =
-        if spec.direct_tier == DirectTier::Instant {
+        if let Some((code, out, err)) = pre_fallback {
+            (code, out, err, true)
+        } else if spec.direct_tier == DirectTier::Instant {
             dispatch_subcommand(&lower, &args, cwd, &direct_env, &ctx, None)
         } else {
             let cwd_owned = cwd.to_path_buf();
@@ -4830,76 +5144,22 @@ async fn try_direct_builtin(
                 }
             }
         };
+    let builtin_rejected = ((exit_code == 1 || exit_code == 2)
+        && stderr.contains("unsupported flag"))
+        || (lower == "jq" && exit_code == 3 && stderr.starts_with(JQ_UNSUPPORTED_PREFIX));
     if !used_external
-        && (exit_code == 1 || exit_code == 2)
-        && stderr.contains("unsupported flag")
+        && builtin_rejected
+        && !stats.abort_flag.load(Ordering::Acquire)
         && is_unsupported_flag_fallback_allowed(&lower, &ctx)
     {
         let proc_env = runner_win::cached_process_env();
         if let Some(exe) = resolve_safe_external_fallback(&lower, cwd, &proc_env, &ctx) {
             let reason = stderr.lines().next().unwrap_or("unsupported flag").trim().to_string();
-            let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
-            let readonly_ext = is_readonly_external(&lower, &os_args);
-            let invalidate_root = ctx.root.as_deref().unwrap_or(cwd).to_path_buf();
-            let cwd_owned = cwd.to_path_buf();
-            let ctx_ext = ctx.clone();
-            let lower_owned = lower.clone();
-            let ext_deadline = timeout_ms.map(|ms| start + Duration::from_millis(ms));
-            let ext_res = tokio::task::spawn_blocking(move || {
-                runner_win::run_external::<std::io::Empty>(
-                    &exe,
-                    &os_args,
-                    &cwd_owned,
-                    &proc_env,
-                    None,
-                    ext_deadline,
-                    &ctx_ext.stats.abort_flag,
-                    ctx_ext.abort_event.as_deref(),
-                )
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("direct external fallback failed: {e}"))?;
-            if !readonly_ext {
-                workspace_cache::global().invalidate_tree(&invalidate_root);
-            }
-            stats.used_builtin.store(false, Ordering::Relaxed);
+            (exit_code, stdout, stderr) = run_direct_external_fallback(
+                &lower, exe, args, &reason, cwd, proc_env, &ctx, start, timeout_ms, cancel,
+            )
+            .await?;
             used_external = true;
-            match ext_res {
-                Ok(ext) => {
-                    if ext.reaped_helpers > 0 {
-                        stats
-                            .reaped_helpers
-                            .fetch_add(ext.reaped_helpers, Ordering::Relaxed);
-                    }
-                    if ext.timed_out {
-                        stats.timed_out.store(true, Ordering::Relaxed);
-                    }
-                    exit_code = ext.exit_code;
-                    let dec_out = crate::encoding::decode_vec_smart(
-                        ext.stdout,
-                        ctx.fallback_preference(),
-                        true,
-                    );
-                    let dec_err = crate::encoding::decode_vec_smart(
-                        ext.stderr,
-                        ctx.fallback_preference(),
-                        true,
-                    );
-                    ctx.record_lossy_replacements(
-                        dec_out.invalid_sequences + dec_err.invalid_sequences,
-                    );
-                    stdout = dec_out.text;
-                    let ext_err = dec_err.text;
-                    stderr = format!(
-                        "[fastsh: {reason} — falling back to external '{lower_owned}']\n{ext_err}"
-                    );
-                }
-                Err(msg) => {
-                    exit_code = 1;
-                    stdout = String::new();
-                    stderr = format!("{msg}\n");
-                }
-            }
         }
     }
     if used_external {
@@ -4950,7 +5210,7 @@ pub(super) async fn run_command_with_root_env_and_files_cancel(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_command_with_root_env_and_files_cancel_opts(
+pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
     cmd: &str,
     cwd: Option<&str>,
     timeout_ms: Option<u64>,
@@ -4996,16 +5256,24 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     }
 
     validate_shell_complexity(cmd).map_err(anyhow::Error::msg)?;
-    let normalized_cmd = preprocess_command(cmd);
+    let normalized_cmd = preprocess_command_cow(cmd);
     let rewrite_table = RewriteTable::default();
+    // deno_task_shell has no heredoc grammar (it fails with "Expected redirect
+    // path"); a command that really contains `<<WORD` gets one actionable
+    // message instead of whatever pass trips over the body first (#94).
+    let heredoc_err = |msg: String| {
+        if contains_heredoc_redirect(cmd) {
+            anyhow::Error::msg(HEREDOC_UNSUPPORTED_MSG)
+        } else {
+            anyhow::Error::msg(msg)
+        }
+    };
     let multi_cmd =
-        preprocess_multiple_redirects(&normalized_cmd, &rewrite_table).map_err(anyhow::Error::msg)?;
-    let param_cmd =
-        preprocess_param_expansions(&multi_cmd).map_err(anyhow::Error::msg)?;
-    let arith_cmd =
-        preprocess_arithmetic(&param_cmd).map_err(anyhow::Error::msg)?;
+        preprocess_multiple_redirects(&normalized_cmd, &rewrite_table).map_err(heredoc_err)?;
+    let param_cmd = preprocess_param_expansions(&multi_cmd).map_err(heredoc_err)?;
+    let arith_cmd = preprocess_arithmetic(&param_cmd).map_err(heredoc_err)?;
     let mut list =
-        parser::parse(&arith_cmd).map_err(|e| anyhow::Error::msg(format_shell_parse_error(e)))?;
+        parser::parse(&arith_cmd).map_err(|e| heredoc_err(format_shell_parse_error(e)))?;
 
     let mut ast_info = AstWalkInfo::default();
     if let Some(extra) = extra_env {
@@ -5060,7 +5328,9 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     if has_async {
         rewrite_top_level_exit(&mut list);
     }
-    rewrite_shell_words_into(&mut list, &rewrite_table);
+    // Under --root, unquoted `$VAR` / `$(...)` words go through WordExec so
+    // their glob expansion is root-checked (deno's own globbing is not).
+    rewrite_shell_words_into(&mut list, &rewrite_table, root_owned.is_some());
     rewrite_dynamic_commands(&mut list);
     if has_async {
         append_fg_done_sentinel(&mut list);
@@ -5632,7 +5902,7 @@ pub(crate) fn dispatch_subcommand(
 ) -> (i32, String, String, bool) {
     let lower = cmd_name.to_ascii_lowercase();
     if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
-        if !is_builtin_opted_out_env(spec, Some(env)) {
+        if !is_builtin_opted_out_env(spec, Some(env), ctx.root.is_some()) {
             let fallback_ext = check_unsupported_flag_for_fallback(&lower, args)
                 .filter(|_| resolve_safe_external_fallback(&lower, cwd, env, ctx).is_some());
             if fallback_ext.is_none() {
@@ -5737,5 +6007,74 @@ mod tests {
 
         let (bytes, _) = capped_bytes(16, &[&[0xFF, b'a']]);
         assert_eq!(bytes.as_slice(), [0xFF, b'a'].as_slice());
+    }
+
+    fn plain_ctx(root: Option<PathBuf>) -> ExecCtx {
+        ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        }
+    }
+
+    fn strings(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn test_three_args_binary_operator_beats_leading_bang() {
+        let ctx = plain_ctx(None);
+        let cwd = std::env::temp_dir();
+        let code = |args: &[&str], bracket: bool| run_test_sync(&strings(args), &cwd, &ctx, bracket).0;
+        assert_eq!(code(&["!", "=", "!"], false), 0);
+        assert_eq!(code(&["!", "==", "!"], false), 0);
+        assert_eq!(code(&["!", "!=", "!"], false), 1);
+        assert_eq!(code(&["!", "=", "!", "]"], true), 0);
+        assert_eq!(code(&["!", "-eq", "1"], false), 2, "non-integer lhs is still an error");
+        // Without a binary primary in the middle, `!` keeps negating a unary test.
+        assert_eq!(code(&["!", "-z", "x"], false), 0);
+        assert_eq!(code(&["!", "-n", "x"], false), 1);
+        assert_eq!(code(&["a", "=", "b"], false), 1);
+    }
+
+    #[test]
+    fn glob_root_check_keeps_leading_separator_and_drive() {
+        let dir = std::env::temp_dir().join(format!("fastsh_glob_root_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let root = canonicalize_clean(&dir).unwrap();
+        for escaping in ["/*", "\\*", "/f*", "C:/*", "C:\\*", "../*", "sub/../../*", "sub/..\\x*"] {
+            assert!(
+                check_glob_pattern_within_root(escaping, &root, &root).is_err(),
+                "{escaping} must be blocked under --root"
+            );
+        }
+        for inside in ["*", "*.txt", "sub/*", "sub/*.rs", "./*", "s?b/*"] {
+            assert!(
+                check_glob_pattern_within_root(inside, &root, &root).is_ok(),
+                "{inside} stays inside --root"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glob_expansion_post_filters_matches_outside_root() {
+        let dir = std::env::temp_dir().join(format!("fastsh_glob_filter_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        std::fs::write(dir.join("in").join("a.txt"), b"a").unwrap();
+        std::fs::write(dir.join("b.txt"), b"b").unwrap();
+        let root = canonicalize_clean(&dir.join("in")).unwrap();
+        let outer = canonicalize_clean(&dir).unwrap();
+        let opts = ShellOptions::default();
+        let hits = glob_expand_blocking("*.txt".to_string(), &root, opts, Some(&root)).unwrap();
+        assert_eq!(hits, vec![OsString::from("a.txt")]);
+        // The absolute pattern's static prefix is the parent dir: refused up front.
+        let abs = format!("{}/*.txt", outer.display());
+        assert!(glob_expand_blocking(abs.clone(), &root, opts, Some(&root)).is_err());
+        // Without --root the same pattern still expands normally.
+        let free = glob_expand_blocking(abs, &root, opts, None).unwrap();
+        assert_eq!(free.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

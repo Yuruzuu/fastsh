@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 #[cfg(windows)]
@@ -31,6 +31,16 @@ const ROTATE_KEEP_LINES: usize = 2_000;
 const AGY_SPILL_CUTOFF_BYTES: u64 = 10_000;
 const DEFAULT_HOST_SPILL_CUTOFF_BYTES: u64 = crate::output::DEFAULT_RUN_MAX_OUTPUT_BYTES as u64;
 const LOOP_WINDOW_MS: u64 = 5 * 60 * 1_000;
+/// `external_drag` fires once this many external invocations with a built-in equivalent were seen…
+const REPLACEABLE_MIN_RUNS: u64 = 10;
+/// …and they make up at least this share (%) of all commands in the alert window.
+const REPLACEABLE_MIN_PCT: u64 = 3;
+/// Share (%) of all commands at which the alert escalates from `info` to `warn`.
+const REPLACEABLE_WARN_PCT: u64 = 10;
+/// Share (%) of replaceable invocations one client / project must reach to be named on the alert.
+const REPLACEABLE_DOMINANT_PCT: u64 = 60;
+/// Minimum gap between two identical built-in tips appended to a command's footer.
+const REPLACEABLE_HINT_INTERVAL_MS: u64 = 10 * 60 * 1_000;
 
 fn is_host_spill_risk(client: &str, sent_b: u64) -> bool {
     let cutoff = if normalize_client(client) == "antigravity" {
@@ -73,6 +83,33 @@ pub struct MetricEvent {
     pub slowest_ms: u64,
     #[serde(default)]
     pub slowest_op: Option<String>,
+    /// Record-time classification of the external work. Set on every event with `external > 0`;
+    /// absent on records written before this field existed (those carry no arguments to classify).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ext: Option<ExternalSummary>,
+}
+
+/// External invocations that a fastsh built-in can replace, keyed `"<external verb>:<built-in>"`
+/// (e.g. `"curl:fetch"`). Keys only ever hold allow-listed verbs and built-in names: never
+/// arguments, URLs or paths.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalSummary {
+    #[serde(default, rename = "repl", skip_serializing_if = "BTreeMap::is_empty")]
+    pub replaceable: BTreeMap<String, u32>,
+}
+
+impl ExternalSummary {
+    fn add_cmd(&mut self, cmd: &str) {
+        for key in replaceable_invocations(cmd) {
+            *self.replaceable.entry(key).or_insert(0) += 1;
+        }
+    }
+
+    fn from_cmd(cmd: &str) -> Self {
+        let mut summary = Self::default();
+        summary.add_cmd(cmd);
+        summary
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -617,11 +654,28 @@ pub fn metrics_enabled() -> bool {
     }
     #[cfg(not(test))]
     {
-        !crate::install::env_flag_enabled("FASTSH_NO_METRICS")
+        // The environment is fixed for the process lifetime (nothing calls
+        // set_var), so read it once instead of on every recorded event.
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| !crate::install::env_flag_enabled("FASTSH_NO_METRICS"))
     }
 }
 
+/// Ledger path, resolved once per process. Tests resolve it on every call
+/// (no cache), so per-test env overrides keep working.
 pub fn metrics_path() -> PathBuf {
+    #[cfg(not(test))]
+    {
+        static PATH_CACHE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        PATH_CACHE.get_or_init(metrics_path_uncached).clone()
+    }
+    #[cfg(test)]
+    {
+        metrics_path_uncached()
+    }
+}
+
+fn metrics_path_uncached() -> PathBuf {
     if let Ok(p) = std::env::var("FASTSH_METRICS_PATH") {
         let trimmed = p.trim();
         if !trimmed.is_empty() {
@@ -1083,6 +1137,159 @@ pub fn read_events_from_path(path: &Path) -> Vec<MetricEvent> {
         .collect()
 }
 
+/// Borrowing mirror of `MetricEvent`'s schema: the same fields with the same
+/// scalar types and the same defaults, so it accepts exactly the lines
+/// `MetricEvent` accepts (pinned by a parity test) while borrowing the
+/// unescaped top-level strings instead of allocating owned events. Used to
+/// count and attribute ledger lines that fall outside a snapshot window.
+#[derive(Deserialize)]
+#[allow(dead_code)] // fields exist for schema validation; only ts/client are read
+struct MetricEventShape<'a> {
+    v: u8,
+    ts: u64,
+    #[serde(borrow)]
+    client: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    project: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    tool: std::borrow::Cow<'a, str>,
+    #[serde(default)]
+    ops: Vec<String>,
+    #[serde(borrow)]
+    op_sig: std::borrow::Cow<'a, str>,
+    jobs: u32,
+    builtin: u32,
+    external: u32,
+    failed: u32,
+    timed_out: u32,
+    reaped: u32,
+    dag: bool,
+    web_hits: u32,
+    web_cached: u32,
+    effective_raw_b: u64,
+    web_raw_b: u64,
+    sent_b: u64,
+    spilled: bool,
+    host_spill_risk: bool,
+    ms: u64,
+    slowest_ms: u64,
+    #[serde(default)]
+    slowest_op: Option<String>,
+    #[serde(default)]
+    ext: Option<ExternalSummary>,
+}
+
+/// A windowed ledger read: full-ledger totals plus only the events a
+/// snapshot starting at `min_ts` can include.
+pub struct LedgerWindowRead {
+    pub events: Vec<MetricEvent>,
+    /// Valid events in the whole ledger (what `read_events_from_path().len()` counts).
+    pub total_events: u64,
+    /// Clients seen anywhere in the ledger.
+    pub all_clients: HashSet<String>,
+}
+
+/// Streams the ledger once. Events with `ts >= min_ts` are fully
+/// deserialized; older lines are only validated through `MetricEventShape`
+/// to contribute to the total count and client set. Line acceptance matches
+/// `read_events_from_path` (one exception: a line with invalid UTF-8 is
+/// skipped here, while the whole-file read returns nothing at all).
+pub fn read_events_from_path_window(path: &Path, min_ts: u64) -> LedgerWindowRead {
+    use std::io::{BufRead, BufReader};
+    let mut out = LedgerWindowRead {
+        events: Vec::new(),
+        total_events: 0,
+        all_clients: HashSet::new(),
+    };
+    if !path.exists() && !ledger_lock_path(path).exists() {
+        return out;
+    }
+    let _lock = acquire_ledger_lock(path, false);
+    let Ok(file) = File::open(path) else {
+        return out;
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut raw: Vec<u8> = Vec::with_capacity(512);
+    loop {
+        raw.clear();
+        match reader.read_until(b'\n', &mut raw) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        // Same trim as `read_events_from_path` (`str::lines` + `str::trim`).
+        let Ok(line) = std::str::from_utf8(&raw) else {
+            continue;
+        };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(shape) = serde_json::from_str::<MetricEventShape<'_>>(line) else {
+            continue;
+        };
+        out.total_events += 1;
+        let client: &str = &shape.client;
+        if !out.all_clients.contains(client) {
+            out.all_clients.insert(client.to_owned());
+        }
+        if shape.ts >= min_ts {
+            if let Ok(ev) = serde_json::from_str::<MetricEvent>(line) {
+                out.events.push(ev);
+            }
+        }
+    }
+    out
+}
+
+/// Earliest event timestamp a snapshot for `window` / `date_range` at
+/// `now_ms` can include (mirrors the in-window filter in `aggregate`).
+fn snapshot_min_ts(window: TimeWindow, date_range: DateRange, now_ms: u64) -> u64 {
+    if !date_range.is_empty() {
+        date_range.bounds_ms().0.unwrap_or(0)
+    } else {
+        window_cutoff_ms(window, now_ms)
+    }
+}
+
+fn window_cutoff_ms(window: TimeWindow, now_ms: u64) -> u64 {
+    match window {
+        TimeWindow::H24 => now_ms.saturating_sub(24 * 60 * 60 * 1_000),
+        TimeWindow::D7 => now_ms.saturating_sub(7 * 24 * 60 * 60 * 1_000),
+        TimeWindow::All => 0,
+    }
+}
+
+/// `aggregate_with_date_range` over the ledger at `path`, reading it with a
+/// window so events older than the snapshot can include are counted but
+/// never materialized. Produces the same snapshot as a full read.
+#[allow(clippy::too_many_arguments)]
+pub fn aggregate_ledger_windowed(
+    path: &Path,
+    window: TimeWindow,
+    date_range: DateRange,
+    client_filter: Option<&str>,
+    project_filter: Option<&str>,
+    agents: Vec<AgentStatus>,
+    now_ms: u64,
+    alerts_since_ms: u64,
+) -> DashboardSnapshot {
+    let ledger = read_events_from_path_window(path, snapshot_min_ts(window, date_range, now_ms));
+    aggregate_inner(
+        &ledger.events,
+        LedgerTotals {
+            total_events: ledger.total_events,
+            all_clients: Some(&ledger.all_clients),
+        },
+        window,
+        date_range,
+        client_filter,
+        project_filter,
+        agents,
+        now_ms,
+        alerts_since_ms,
+    )
+}
+
 #[cfg(test)]
 pub fn reset_metrics_at_path(path: &Path) -> Result<(), String> {
     let Some(_lock) = acquire_ledger_lock(path, true) else {
@@ -1127,8 +1334,15 @@ pub use crate::agents::normalize_client;
 #[cfg(test)]
 pub(crate) use crate::agents::resolve_mcp_client_with_env;
 
+/// MCP client attribution: known clientInfo name > runtime env marker >
+/// parent executable (e.g. `agy.exe`, Issue #97; looked up once per process) >
+/// slug / `other`.
 pub fn resolve_mcp_client(raw: &str) -> String {
-    crate::agents::resolve_mcp_client_with_env(raw, std::env::vars())
+    crate::agents::resolve_mcp_client_with_parent_fallback(
+        raw,
+        std::env::vars(),
+        crate::agents::cached_parent_exe_basename().as_deref(),
+    )
 }
 
 fn client_display_name(id: &str) -> String {
@@ -1243,11 +1457,22 @@ fn sanitize_project_with_home(cwd: Option<&str>, user_home: Option<&str>) -> Str
     }
 }
 
-pub fn sanitize_project(cwd: Option<&str>) -> String {
-    let home = std::env::var("USERPROFILE")
+fn user_home_uncached() -> Option<String> {
+    std::env::var("USERPROFILE")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()));
+        .or_else(|| std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()))
+}
+
+pub fn sanitize_project(cwd: Option<&str>) -> String {
+    // Resolved once per process outside tests; tests re-read the env.
+    #[cfg(not(test))]
+    let home: &Option<String> = {
+        static USER_HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        USER_HOME.get_or_init(user_home_uncached)
+    };
+    #[cfg(test)]
+    let home: &Option<String> = &user_home_uncached();
     sanitize_project_with_home(cwd, home.as_deref())
 }
 
@@ -1476,6 +1701,7 @@ fn is_known_op_verb(verb: &str) -> bool {
             | "cmd"
             | "dir"
             | "docker"
+            | "findstr"
             | "gcloud"
             | "helm"
             | "kubectl"
@@ -1810,6 +2036,12 @@ fn wrapper_flag_takes_value(wrapper: &str, flag: &str) -> bool {
 /// `[` / `[[` to `test`, `.` to `source`, and `:` to `:`. Wrapper flag values are skipped
 /// and never recorded.
 fn segment_primary_verb(seg: &str) -> Option<String> {
+    segment_command(seg).map(|(verb, _)| verb)
+}
+
+/// Like [`segment_primary_verb`], but also returns the raw (still quoted) tokens that follow the
+/// verb. A bare wrapper with no command after it (`env FOO=1`) has no arguments.
+fn segment_command(seg: &str) -> Option<(String, Vec<String>)> {
     let mut outer_wrapper: Option<String> = None;
     let mut wrapper: Option<String> = None;
     let mut wrapper_accepts_flags = false;
@@ -1817,7 +2049,8 @@ fn segment_primary_verb(seg: &str) -> Option<String> {
     let mut skip_positional = 0u8;
     let mut in_case_header = 0u8; // 2 = expecting subject word, 1 = expecting `in`
 
-    for tok in split_unquoted_tokens(seg) {
+    let toks = split_unquoted_tokens(seg);
+    for (idx, tok) in toks.iter().enumerate() {
         if skip_value {
             skip_value = false;
             continue;
@@ -1841,7 +2074,7 @@ fn segment_primary_verb(seg: &str) -> Option<String> {
                 in_case_header = 2;
                 continue;
             }
-            if let Some(needs_target) = parse_leading_redirect(&tok) {
+            if let Some(needs_target) = parse_leading_redirect(tok) {
                 skip_value = needs_target;
                 continue;
             }
@@ -1854,7 +2087,7 @@ fn segment_primary_verb(seg: &str) -> Option<String> {
                 continue;
             }
         }
-        if is_segment_skip_tok(&tok) {
+        if is_segment_skip_tok(tok) {
             continue;
         }
         if let Some(w) = wrapper.as_deref() {
@@ -1862,7 +2095,7 @@ fn segment_primary_verb(seg: &str) -> Option<String> {
                 if tok == "--" {
                     wrapper_accepts_flags = false;
                 } else {
-                    skip_value = !tok.contains('=') && wrapper_flag_takes_value(w, &tok);
+                    skip_value = !tok.contains('=') && wrapper_flag_takes_value(w, tok);
                 }
                 continue;
             }
@@ -1877,10 +2110,10 @@ fn segment_primary_verb(seg: &str) -> Option<String> {
             "." => "source".to_string(),
             ":" => ":".to_string(),
             "command" | "exec" | "builtin" => tok.clone(),
-            _ => clean_verb(&tok).unwrap_or_else(|| "cmd".to_string()),
+            _ => clean_verb(tok).unwrap_or_else(|| "cmd".to_string()),
         };
         if !is_command_wrapper(&verb) {
-            return Some(verb);
+            return Some((verb, toks[idx + 1..].to_vec()));
         }
         skip_positional = u8::from(verb == "timeout");
         wrapper_accepts_flags = true;
@@ -1889,7 +2122,531 @@ fn segment_primary_verb(seg: &str) -> Option<String> {
         }
         wrapper = Some(verb);
     }
-    outer_wrapper
+    outer_wrapper.map(|w| (w, Vec::new()))
+}
+
+/// Strips one layer of surrounding shell quotes from a raw token.
+fn unquote_tok(tok: &str) -> &str {
+    let t = tok.trim();
+    for q in ['"', '\''] {
+        if t.len() >= 2 && t.starts_with(q) && t.ends_with(q) {
+            return &t[1..t.len() - 1];
+        }
+    }
+    t
+}
+
+/// Whether `fetch` can reach `raw` exactly like `curl` / `wget` would: an explicit `http(s)` URL
+/// to a public host or loopback, with no embedded credentials. Mirrors `web.rs` SSRF rules
+/// conservatively: private / reserved IPv4, IPv6 literals, shorthand or hex IPv4 forms (`10.1`,
+/// `0x7f.1`), `metadata.*`, and names that only resolve inside a network (`*.local`, single-label
+/// hosts, ...) never count.
+fn is_fetchable_url(raw: &str) -> bool {
+    let lower = unquote_tok(raw).to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') || authority.starts_with('[') {
+        // `user:pw@host` makes curl send Basic auth; IPv6 literals are excluded conservatively.
+        return false;
+    }
+    let host = authority.split(':').next().unwrap_or("").trim_end_matches('.');
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return false;
+    }
+    let last_label = host.rsplit('.').next().unwrap_or("");
+    let numeric_host = last_label.bytes().all(|b| b.is_ascii_digit()) || last_label.starts_with("0x");
+    if numeric_host {
+        // URL parsers read any host ending in a number as IPv4 (`10.1` -> 10.0.0.1): only accept the
+        // canonical dotted-quad form, and only for public or loopback addresses.
+        let Ok(v4) = host.parse::<std::net::Ipv4Addr>() else {
+            return false;
+        };
+        if v4.is_loopback() {
+            return true;
+        }
+        let oct = v4.octets();
+        let reserved = oct[0] == 0
+            || (oct[0] == 100 && (oct[1] & 0xc0) == 64)
+            || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0)
+            || (oct[0] == 198 && (oct[1] & 0xfe) == 18)
+            || oct[0] >= 224;
+        return !(reserved
+            || v4.is_private()
+            || v4.is_link_local()
+            || v4.is_unspecified()
+            || v4.is_broadcast()
+            || v4.is_documentation());
+    }
+    if host == "localhost" {
+        return true;
+    }
+    host.contains('.')
+        && host != "metadata"
+        && !host.starts_with("metadata.")
+        && ![".local", ".internal", ".lan", ".home.arpa", ".localhost"]
+            .iter()
+            .any(|suffix| host.ends_with(suffix))
+}
+
+/// Output targets that only keep the exit status (`-o /dev/null`, `> NUL`): a health check, not a
+/// download `fetch` could stand in for.
+fn is_null_sink(target: &str) -> bool {
+    matches!(
+        unquote_tok(target).to_ascii_lowercase().as_str(),
+        "/dev/null" | "nul" | "nul:" | "$null"
+    )
+}
+
+/// How a `curl` / `wget` option is treated by [`is_plain_download`].
+#[derive(Clone, Copy)]
+enum DownloadFlag {
+    /// Output shaping `fetch` mirrors (`-s`, `-L`, `-q`, ...).
+    Plain,
+    /// Takes a value that does not change the request (`--max-time 10`).
+    Value,
+    /// Takes the output file (`-o FILE`): a null device disqualifies the command.
+    Output,
+}
+
+/// A single plain GET of one fetchable URL whose body is kept: every option is known to
+/// `long_flag` (name without `--`) / `short_flag`, and stdout is not discarded.
+fn is_plain_download(
+    args: &[String],
+    long_flag: impl Fn(&str) -> Option<DownloadFlag>,
+    short_flag: impl Fn(char) -> Option<DownloadFlag>,
+) -> bool {
+    let mut urls = 0usize;
+    let mut pending: Option<DownloadFlag> = None;
+    for raw in args {
+        let a = unquote_tok(raw);
+        if let Some(kind) = pending.take() {
+            if matches!(kind, DownloadFlag::Output) && is_null_sink(a) {
+                return false;
+            }
+            continue;
+        }
+        if let Some(needs_target) = parse_leading_redirect(a) {
+            // Only stdout redirects (`>`, `1>`, `&>`) can drop the body; `2>` and `<` cannot.
+            let drops_stdout = !a.starts_with('2') && a.contains('>');
+            if needs_target {
+                pending = Some(if drops_stdout {
+                    DownloadFlag::Output
+                } else {
+                    DownloadFlag::Value
+                });
+            } else if drops_stdout
+                && is_null_sink(a.trim_start_matches(|c: char| {
+                    c.is_ascii_digit() || matches!(c, '>' | '<' | '&' | '|')
+                }))
+            {
+                return false;
+            }
+            continue;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            let (name, inline_value) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (long, None),
+            };
+            match long_flag(name) {
+                None => return false,
+                Some(DownloadFlag::Plain) => {}
+                Some(kind) => match inline_value {
+                    Some(v) => {
+                        if matches!(kind, DownloadFlag::Output) && is_null_sink(v) {
+                            return false;
+                        }
+                    }
+                    None => pending = Some(kind),
+                },
+            }
+        } else if let Some(short) = a.strip_prefix('-').filter(|s| !s.is_empty()) {
+            for (i, ch) in short.char_indices() {
+                match short_flag(ch) {
+                    None => return false,
+                    Some(DownloadFlag::Plain) => {}
+                    Some(kind) => {
+                        // The value is the rest of the cluster (`-ofile`) or the next token (`-o file`).
+                        let inline = &short[i + ch.len_utf8()..];
+                        if inline.is_empty() {
+                            pending = Some(kind);
+                        } else if matches!(kind, DownloadFlag::Output) && is_null_sink(inline) {
+                            return false;
+                        }
+                        break;
+                    }
+                }
+            }
+        } else if is_fetchable_url(a) {
+            urls += 1;
+        } else {
+            return false;
+        }
+    }
+    // `fetch` takes exactly one URL; a trailing option still waiting for its value is malformed.
+    urls == 1 && pending.is_none()
+}
+
+/// `curl` that only GETs one public URL with output-shaping flags `fetch` can mirror.
+fn curl_is_plain_get(args: &[String]) -> bool {
+    is_plain_download(
+        args,
+        |name| match name {
+            "silent" | "show-error" | "location" | "fail" | "fail-with-body" | "compressed" => {
+                Some(DownloadFlag::Plain)
+            }
+            "max-time" | "connect-timeout" | "retry" => Some(DownloadFlag::Value),
+            "output" => Some(DownloadFlag::Output),
+            _ => None,
+        },
+        |ch| match ch {
+            's' | 'S' | 'L' | 'f' => Some(DownloadFlag::Plain),
+            'm' => Some(DownloadFlag::Value),
+            'o' => Some(DownloadFlag::Output),
+            _ => None,
+        },
+    )
+}
+
+/// `wget` that only downloads one public URL quietly to stdout or a file.
+fn wget_is_plain_get(args: &[String]) -> bool {
+    is_plain_download(
+        args,
+        |name| match name {
+            "quiet" | "no-verbose" => Some(DownloadFlag::Plain),
+            "timeout" => Some(DownloadFlag::Value),
+            "output-document" => Some(DownloadFlag::Output),
+            _ => None,
+        },
+        |ch| match ch {
+            // `n` / `v` cover `-nv`; any other `-n?` letter is unsupported and rejects the command.
+            'q' | 'n' | 'v' => Some(DownloadFlag::Plain),
+            'T' => Some(DownloadFlag::Value),
+            'O' => Some(DownloadFlag::Output),
+            _ => None,
+        },
+    )
+}
+
+/// Built-in replacing a read-only PowerShell one-liner (`powershell -Command "Get-Content a |
+/// Select-String b"`), or `None` for scripts, encoded commands, mutations or unknown cmdlets.
+fn powershell_replacement(args: &[String]) -> Option<&'static str> {
+    let mut script: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let low = unquote_tok(&args[i]).to_ascii_lowercase();
+        match low.as_str() {
+            "-file" | "-f" | "-encodedcommand" | "-enc" | "-e" | "-ec" => return None,
+            "-command" | "-c" => {
+                script = Some(args[i + 1..].join(" "));
+                break;
+            }
+            "-executionpolicy" | "-ep" | "-ex" | "-windowstyle" | "-w" | "-outputformat" | "-of"
+            | "-inputformat" | "-if" | "-version" | "-v" | "-workingdirectory" | "-wd"
+            | "-configurationname" | "-psconsolefile" => i += 2,
+            _ if low.starts_with('-') => i += 1,
+            _ => {
+                script = Some(args[i..].join(" "));
+                break;
+            }
+        }
+    }
+    let script = script?.replace(['"', '\''], " ");
+    // Redirection, script blocks, (sub-)expressions, variables, splatting and escapes can all hide
+    // writes or other commands behind an allowed cmdlet.
+    if script.contains(['>', '{', '}', '(', ')', '$', '@', '`']) {
+        return None;
+    }
+    let (mut search, mut json, mut list, mut read, mut test) = (false, false, false, false, false);
+    // `&&` / `||` (PowerShell 7), `&` calls and newlines start new statements just like `|` and `;`.
+    for stage in script.split(['|', ';', '&', '\n', '\r']) {
+        let mut words = stage.split_whitespace();
+        let Some(first) = words.next() else {
+            continue;
+        };
+        if words.any(is_unsupported_powershell_arg) {
+            return None;
+        }
+        match first.to_ascii_lowercase().as_str() {
+            "select-string" | "sls" => search = true,
+            "convertfrom-json" => json = true,
+            "get-childitem" | "gci" | "ls" | "dir" => list = true,
+            "get-content" | "gc" | "cat" | "type" => read = true,
+            "test-path" => test = true,
+            "select-object" | "select" | "where-object" | "where" | "?" | "sort-object" | "sort"
+            | "measure-object" | "measure" | "out-string" | "format-table" | "ft" | "format-list"
+            | "fl" => {}
+            _ => return None,
+        }
+    }
+    if search {
+        Some("rg")
+    } else if json {
+        Some("jq")
+    } else if list {
+        Some("fd")
+    } else if read {
+        Some("cat")
+    } else if test {
+        Some("test")
+    } else {
+        None
+    }
+}
+
+/// PowerShell arguments a file built-in cannot mirror: `-Wait` (any `-W...` abbreviation, follows
+/// the file forever) and non-filesystem provider paths (`HKLM:\...`, `Env:PATH`, `Cert:\...`).
+/// Any colon preceded by two or more letters counts, which also rejects `-Param:value` forms.
+fn is_unsupported_powershell_arg(word: &str) -> bool {
+    if word.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("-w")) {
+        return true;
+    }
+    let bytes = word.as_bytes();
+    bytes.iter().enumerate().any(|(i, &b)| {
+        b == b':'
+            && bytes[..i]
+                .iter()
+                .rev()
+                .take_while(|c| c.is_ascii_alphabetic())
+                .count()
+                >= 2
+    })
+}
+
+/// `python -m json.tool [FILE]` or a `python -c` one-liner that imports `json` and nothing beyond
+/// `json` / `sys`.
+fn python_is_json_only(args: &[String]) -> bool {
+    let toks: Vec<&str> = args.iter().map(String::as_str).map(unquote_tok).collect();
+    for (i, a) in toks.iter().enumerate() {
+        match *a {
+            "-m" => {
+                return toks.get(i + 1).copied() == Some("json.tool")
+                    && json_tool_reads_only(toks.get(i + 2..).unwrap_or_default());
+            }
+            "-c" => return toks.get(i + 1).copied().is_some_and(python_code_is_json_only),
+            _ if a.starts_with('-') => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// `json.tool` options that only shape output, with at most one input file: a second positional
+/// argument is an output file `json.tool` would write.
+fn json_tool_reads_only(args: &[&str]) -> bool {
+    let mut positional = 0usize;
+    let mut skip_value = false;
+    for a in args {
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
+        if let Some(needs_target) = parse_leading_redirect(a) {
+            skip_value = needs_target;
+            continue;
+        }
+        match *a {
+            "--indent" => skip_value = true,
+            "--tab" | "--no-indent" | "--compact" | "--sort-keys" | "--no-ensure-ascii"
+            | "--json-lines" => {}
+            _ if a.starts_with("--indent=") => {}
+            "-" => positional += 1,
+            _ if a.starts_with('-') => return false,
+            _ => positional += 1,
+        }
+    }
+    positional <= 1
+}
+
+fn python_code_is_json_only(code: &str) -> bool {
+    let code = code.replace(['\t', '\r'], " ");
+    // Compare without whitespace so `open ('a', 'w')` cannot slip past the call ban; `__` covers
+    // `__import__`, `__builtins__` and dunder attribute tricks.
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    if [
+        "__", "exec(", "eval(", "compile(", "open(", "write(", "dump(", "getattr(", "setattr(",
+        "globals(", "vars(", "breakpoint(", "input(", "sys.modules", "sys.path",
+    ]
+    .iter()
+    .any(|bad| compact.contains(bad))
+    {
+        return false;
+    }
+    let mut imports_json = false;
+    let mut import_stmts = 0usize;
+    for stmt in code.split([';', '\n']).map(str::trim) {
+        let modules: Vec<&str> = if let Some(rest) = stmt.strip_prefix("import ") {
+            rest.split(',')
+                .map(|m| m.split(" as ").next().unwrap_or("").trim())
+                .collect()
+        } else if let Some(rest) = stmt.strip_prefix("from ") {
+            vec![rest.split_whitespace().next().unwrap_or("")]
+        } else {
+            continue;
+        };
+        import_stmts += 1;
+        if !modules.iter().all(|m| matches!(*m, "json" | "sys")) {
+            return false;
+        }
+        imports_json |= modules.contains(&"json");
+    }
+    // Every `import` must be one of the statements checked above: `if x: import os` or
+    // `importlib` would otherwise slip through.
+    imports_json && code.matches("import").count() == import_stmts
+}
+
+/// `where NAME...` -> `which`, `where /R DIR PATTERN...` -> `fd`. Output-shaping (`/T`, `/F`),
+/// `$ENV:pattern` / `path:pattern` searches and wildcards outside `/R` have no built-in match.
+fn where_replacement(args: &[String]) -> Option<&'static str> {
+    let mut recursive = false;
+    let mut expect_dir = false;
+    let mut skip_value = false;
+    let mut saw_pattern = false;
+    for raw in args {
+        let a = unquote_tok(raw);
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
+        if let Some(needs_target) = parse_leading_redirect(a) {
+            skip_value = needs_target;
+            continue;
+        }
+        if a.eq_ignore_ascii_case("/r") {
+            recursive = true;
+            expect_dir = true;
+        } else if a.eq_ignore_ascii_case("/q") {
+            continue;
+        } else if a.starts_with(['/', '-']) {
+            return None;
+        } else if expect_dir {
+            expect_dir = false;
+        } else if a.contains([':', '$', '%']) || (!recursive && a.contains(['*', '?'])) {
+            return None;
+        } else {
+            saw_pattern = true;
+        }
+    }
+    saw_pattern.then_some(if recursive { "fd" } else { "which" })
+}
+
+/// `findstr` searches `rg` covers; file-list (`/F:`, `/G:`), directory-list (`/D:`) and help forms
+/// do not map. Switches may start with `/` or `-`; `/C:string` carries the search string itself.
+fn findstr_is_plain_search(args: &[String]) -> bool {
+    let mut saw_operand = false;
+    for raw in args {
+        let low = unquote_tok(raw).to_ascii_lowercase();
+        match low.strip_prefix(['/', '-']) {
+            Some(switch)
+                if switch == "?"
+                    || switch.starts_with("f:")
+                    || switch.starts_with("g:")
+                    || switch.starts_with("d:") =>
+            {
+                return false;
+            }
+            Some(switch) => saw_operand |= switch.starts_with("c:"),
+            None => saw_operand = true,
+        }
+    }
+    saw_operand
+}
+
+/// `"<external verb>:<built-in>"` when an external invocation has a built-in equivalent.
+/// Deliberately conservative: anything that cannot be mirrored exactly (POSTs, headers, scripts,
+/// nested shells) is left alone.
+fn replaceable_builtin(verb: &str, args: &[String]) -> Option<String> {
+    let builtin = match verb {
+        "curl" => curl_is_plain_get(args).then_some("fetch")?,
+        "wget" => wget_is_plain_get(args).then_some("fetch")?,
+        "where" => where_replacement(args)?,
+        "findstr" => findstr_is_plain_search(args).then_some("rg")?,
+        "powershell" | "pwsh" => powershell_replacement(args)?,
+        "python" | "python3" | "py" => python_is_json_only(args).then_some("jq")?,
+        _ => return None,
+    };
+    Some(format!("{verb}:{builtin}"))
+}
+
+/// `command -v X` / `command -p -V X` only asks whether `X` exists; it never runs it. Every option
+/// between `command` and the first operand (or `--`) is checked.
+fn is_existence_probe(seg: &str) -> bool {
+    let toks = split_unquoted_tokens(seg);
+    toks.iter().enumerate().any(|(i, t)| {
+        t == "command"
+            && toks[i + 1..]
+                .iter()
+                .take_while(|flag| flag.starts_with('-') && flag.as_str() != "--")
+                .any(|flag| flag.contains(['v', 'V']))
+    })
+}
+
+/// Every command segment of `cmd` that has a built-in equivalent, as `"<verb>:<built-in>"` keys.
+pub(crate) fn replaceable_invocations(cmd: &str) -> Vec<String> {
+    split_unquoted_commands(cmd)
+        .iter()
+        .filter(|seg| !is_existence_probe(seg))
+        .filter_map(|seg| {
+            let (verb, args) = segment_command(seg)?;
+            replaceable_builtin(&verb, &args)
+        })
+        .collect()
+}
+
+/// Footer tip for a replaceable invocation `key` (`"curl:fetch"`), at most once per key every
+/// [`REPLACEABLE_HINT_INTERVAL_MS`] (tracked in `last_shown`).
+fn replaceable_tip(key: String, now_ms: u64, last_shown: &mut Vec<(String, u64)>) -> Option<String> {
+    match last_shown.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, ts)) if now_ms.saturating_sub(*ts) < REPLACEABLE_HINT_INTERVAL_MS => return None,
+        Some((_, ts)) => *ts = now_ms,
+        None => last_shown.push((key.clone(), now_ms)),
+    }
+    let (verb, builtin) = key.split_once(':')?;
+    let usage = if builtin == "fetch" {
+        "`fetch <url>` (cached, trimmed)".to_string()
+    } else {
+        format!("`{builtin}`")
+    };
+    Some(format!("tip: built-in {usage} instead of `{verb}`"))
+}
+
+static REPLACEABLE_HINT_LAST: Mutex<Vec<(String, u64)>> = parking_lot::const_mutex(Vec::new());
+
+/// Appends a one-line built-in tip to `out`'s footer when `cmd` ran an external command that a
+/// built-in replaces (rate-limited per process).
+pub fn attach_replaceable_hint(out: &mut RunOutput, cmd: &str) {
+    if !out.used_external {
+        return;
+    }
+    // Classify before taking the lock: most external commands (cargo, git, ...) never need it.
+    let Some(key) = replaceable_invocations(cmd).into_iter().next() else {
+        return;
+    };
+    let Some(tip) = replaceable_tip(key, now_unix_ms(), &mut REPLACEABLE_HINT_LAST.lock()) else {
+        return;
+    };
+    out.hint = Some(match out.hint.take().filter(|h| !h.is_empty()) {
+        Some(existing) => format!("{existing} · {tip}"),
+        None => tip,
+    });
+}
+
+/// [`attach_replaceable_hint`] for every successful job of a batch.
+pub fn attach_replaceable_hints(batch: &mut BatchOutput, jobs: &[BatchJob]) {
+    for (job, res) in jobs.iter().zip(batch.results.iter_mut()) {
+        if let Ok(out) = res {
+            attach_replaceable_hint(out, &job.cmd);
+        }
+    }
 }
 
 pub fn hash_op_sig(project: &str, cmd: &str) -> String {
@@ -1979,6 +2736,7 @@ pub fn build_run_event(
         ms: out.elapsed_ms as u64,
         slowest_ms: out.elapsed_ms as u64,
         slowest_op,
+        ext: out.used_external.then(|| ExternalSummary::from_cmd(cmd)),
     }
 }
 
@@ -2008,6 +2766,7 @@ pub fn build_batch_event(
     let mut per_job_raw_sum = 0u64;
     let mut slowest_ms = 0u64;
     let mut slowest_op: Option<String> = None;
+    let mut ext: Option<ExternalSummary> = None;
     let mut first_fail_sig_src: Option<(String, &str)> = None;
 
     for (job, res) in jobs.iter().zip(batch.results.iter()) {
@@ -2021,6 +2780,7 @@ pub fn build_batch_event(
             Ok(o) => {
                 if o.used_external {
                     external += 1;
+                    ext.get_or_insert_with(ExternalSummary::default).add_cmd(&job.cmd);
                 } else {
                     builtin += 1;
                 }
@@ -2097,6 +2857,7 @@ pub fn build_batch_event(
         ms: batch.total_elapsed_ms as u64,
         slowest_ms,
         slowest_op,
+        ext,
     }
 }
 
@@ -2143,6 +2904,7 @@ pub fn build_session_event(
         ms: elapsed_ms,
         slowest_ms: elapsed_ms,
         slowest_op: Some(op),
+        ext: None,
     }
 }
 
@@ -2206,11 +2968,43 @@ pub fn aggregate_with_date_range(
     now_ms: u64,
     alerts_since_ms: u64,
 ) -> DashboardSnapshot {
-    let cutoff = match window {
-        TimeWindow::H24 => now_ms.saturating_sub(24 * 60 * 60 * 1_000),
-        TimeWindow::D7 => now_ms.saturating_sub(7 * 24 * 60 * 60 * 1_000),
-        TimeWindow::All => 0,
-    };
+    aggregate_inner(
+        events,
+        LedgerTotals {
+            total_events: events.len() as u64,
+            all_clients: None,
+        },
+        window,
+        date_range,
+        client_filter,
+        project_filter,
+        agents,
+        now_ms,
+        alerts_since_ms,
+    )
+}
+
+/// Whole-ledger facts a snapshot reports beyond its window. When `events`
+/// is the full ledger these derive from it; a windowed read supplies them.
+struct LedgerTotals<'a> {
+    total_events: u64,
+    /// `None`: derive the seen-client set from `events`.
+    all_clients: Option<&'a HashSet<String>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn aggregate_inner(
+    events: &[MetricEvent],
+    ledger: LedgerTotals<'_>,
+    window: TimeWindow,
+    date_range: DateRange,
+    client_filter: Option<&str>,
+    project_filter: Option<&str>,
+    agents: Vec<AgentStatus>,
+    now_ms: u64,
+    alerts_since_ms: u64,
+) -> DashboardSnapshot {
+    let cutoff = window_cutoff_ms(window, now_ms);
     let range_bounds = date_range.bounds_ms();
 
     let c_filter = client_filter
@@ -2243,8 +3037,13 @@ pub fn aggregate_with_date_range(
     }
     let mut project_set: HashSet<String> = HashSet::new();
     for e in &in_window {
-        client_set.insert(e.client.clone());
-        project_set.insert(e.project.clone());
+        // `contains` first: only first sightings allocate, not every event.
+        if !client_set.contains(&e.client) {
+            client_set.insert(e.client.clone());
+        }
+        if !project_set.contains(&e.project) {
+            project_set.insert(e.project.clone());
+        }
     }
     let mut available_clients: Vec<String> = client_set.into_iter().collect();
     available_clients.sort();
@@ -2348,7 +3147,12 @@ pub fn aggregate_with_date_range(
     }
     let mut client_map: HashMap<String, ClientAcc> = HashMap::new();
     for e in &filtered {
-        let ent = client_map.entry(e.client.clone()).or_default();
+        if !client_map.contains_key(&e.client) {
+            client_map.insert(e.client.clone(), ClientAcc::default());
+        }
+        let Some(ent) = client_map.get_mut(&e.client) else {
+            continue;
+        };
         ent.events += 1;
         ent.commands += e.jobs as u64;
         if e.jobs > 1 {
@@ -2421,7 +3225,12 @@ pub fn aggregate_with_date_range(
     }
     let mut proj_map: HashMap<String, ProjAcc> = HashMap::new();
     for e in &filtered {
-        let ent = proj_map.entry(e.project.clone()).or_default();
+        if !proj_map.contains_key(&e.project) {
+            proj_map.insert(e.project.clone(), ProjAcc::default());
+        }
+        let Some(ent) = proj_map.get_mut(&e.project) else {
+            continue;
+        };
         ent.events += 1;
         ent.commands += e.jobs as u64;
         ent.bytes_saved += e.effective_raw_b.saturating_sub(e.sent_b);
@@ -2474,6 +3283,7 @@ pub fn aggregate_with_date_range(
     };
     let alerts = detect_alerts(
         events,
+        ledger.all_clients,
         &alert_filtered,
         alert_builtin_jobs,
         alert_external_jobs,
@@ -2482,9 +3292,11 @@ pub fn aggregate_with_date_range(
         alerts_since_ms > 0,
     );
 
-    let mut recent: Vec<MetricEvent> = filtered.iter().copied().cloned().collect();
-    recent.sort_by_key(|a| std::cmp::Reverse(a.ts));
-    recent.truncate(50);
+    // Sort references (stable, same order as sorting clones) and clone only the 50 kept.
+    let mut recent_refs: Vec<&MetricEvent> = filtered.clone();
+    recent_refs.sort_by_key(|a| std::cmp::Reverse(a.ts));
+    recent_refs.truncate(50);
+    let recent: Vec<MetricEvent> = recent_refs.into_iter().cloned().collect();
 
     let savings_estimate =
         DEFAULT_SAVINGS_CONFIG.estimate_for(&totals, &agents, &by_client, None);
@@ -2500,7 +3312,7 @@ pub fn aggregate_with_date_range(
         now_ms,
         client_filter: c_filter,
         project_filter: p_filter,
-        total_ledger_events: events.len() as u64,
+        total_ledger_events: ledger.total_events,
         filtered_events: filtered.len() as u64,
         latest_ts,
         available_clients,
@@ -2678,8 +3490,20 @@ fn build_buckets(
     buckets
 }
 
+/// The key holding at least [`REPLACEABLE_DOMINANT_PCT`]% of `total`, if any (ties go to the
+/// alphabetically first key).
+fn dominant_key(counts: &HashMap<&str, u64>, total: u64) -> Option<String> {
+    counts
+        .iter()
+        .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+        .filter(|entry| *entry.1 * 100 >= total * REPLACEABLE_DOMINANT_PCT)
+        .map(|(key, _)| (*key).to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn detect_alerts(
     all_events: &[MetricEvent],
+    all_clients: Option<&HashSet<String>>,
     filtered: &[&MetricEvent],
     builtin_jobs: u64,
     external_jobs: u64,
@@ -2736,7 +3560,7 @@ fn detect_alerts(
                     substantive.join(", ")
                 }
             };
-            let sig_short = &sig[..sig.len().min(6)];
+            let sig_short: String = sig.chars().take(6).collect();
             let mut params = serde_json::Map::new();
             params.insert("streak".to_string(), serde_json::json!(best_streak));
             params.insert("total".to_string(), serde_json::json!(total));
@@ -2802,54 +3626,97 @@ fn detect_alerts(
         alerts.push(build_host_spill_alert(&other_risks, false));
     }
 
-    // 3. External fallback drag (>35% external spawns with >= 10 commands)
-    let total_mode = builtin_jobs + external_jobs;
-    if total_mode >= 10 && external_jobs * 100 / total_mode > 35 {
-        let mut ext_ops: HashMap<&str, u64> = HashMap::new();
-        for e in filtered {
-            if e.external > 0 {
-                let op = match e.slowest_op.as_deref() {
-                    Some(op) if !is_shell_preamble_op(op) && !is_in_process_builtin_op(op) => {
-                        Some(op)
-                    }
-                    // A batch's `ops` merge every job, so re-picking from them would charge the
-                    // slowest (in-process) job's time to a different job: leave it uncounted.
-                    _ if e.jobs > 1 => None,
-                    // Single command (incl. legacy records whose slowest_op is a preamble verb).
-                    slowest => select_primary_op_ref(&e.ops, true).or(slowest),
-                };
-                if let Some(op) = op {
-                    *ext_ops.entry(op).or_insert(0) += e.slowest_ms.max(1);
-                }
-            }
+    // 3. External commands with a built-in equivalent (`curl` GET -> `fetch`, `where` -> `which`, ...).
+    //    Only record-time `ext.repl` counts matter: toolchains (cargo, git, python scripts, ...) never
+    //    fire it, and records written before `ext` existed carry no arguments to classify.
+    let total_jobs = builtin_jobs + external_jobs;
+    let mut repl_counts: HashMap<&str, u64> = HashMap::new();
+    let mut repl_clients: HashMap<&str, u64> = HashMap::new();
+    let mut repl_projects: HashMap<&str, u64> = HashMap::new();
+    let mut replaceable_total = 0u64;
+    for e in filtered {
+        let Some(ext) = e.ext.as_ref() else {
+            continue;
+        };
+        let event_total: u64 = ext.replaceable.values().map(|&n| u64::from(n)).sum();
+        if event_total == 0 {
+            continue;
         }
-        let top_ext = ext_ops
+        for (key, &n) in &ext.replaceable {
+            *repl_counts.entry(key.as_str()).or_insert(0) += u64::from(n);
+        }
+        *repl_clients.entry(e.client.as_str()).or_insert(0) += event_total;
+        *repl_projects.entry(e.project.as_str()).or_insert(0) += event_total;
+        replaceable_total += event_total;
+    }
+    if replaceable_total >= REPLACEABLE_MIN_RUNS
+        && replaceable_total * 100 >= total_jobs * REPLACEABLE_MIN_PCT
+    {
+        let mut ranked: Vec<(&str, &str, u64)> = repl_counts
             .into_iter()
-            .max_by_key(|(_, ms)| *ms)
-            .map(|(op, _)| op.to_string())
-            .unwrap_or_else(|| "external tools".to_string());
-        let ext_pct = (external_jobs * 100) / total_mode;
+            .map(|(key, n)| {
+                let (op, with) = key.split_once(':').unwrap_or((key, ""));
+                (op, with, n)
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| a.0.cmp(b.0))
+                .then_with(|| a.1.cmp(b.1))
+        });
+        ranked.truncate(5);
+        let items_fmt = ranked
+            .iter()
+            .take(3)
+            .map(|(op, with, n)| format!("`{op}` ×{n} → `{with}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let items: Vec<serde_json::Value> = ranked
+            .iter()
+            .map(|(op, with, n)| serde_json::json!({ "op": op, "with": with, "n": n }))
+            .collect();
+        let (top_op, top_with) = ranked
+            .first()
+            .map(|(op, with, _)| (*op, *with))
+            .unwrap_or(("", ""));
+        // One command can chain several replaceable segments, so cap the share at 100%.
+        let repl_pct = (replaceable_total * 100)
+            .checked_div(total_jobs)
+            .unwrap_or(100)
+            .min(100);
+        let ext_pct = (external_jobs * 100).checked_div(total_jobs).unwrap_or(0);
         let mut params = serde_json::Map::new();
         params.insert("pct".to_string(), serde_json::json!(ext_pct));
         params.insert("external".to_string(), serde_json::json!(external_jobs));
-        params.insert("top_op".to_string(), serde_json::json!(top_ext));
+        params.insert("top_op".to_string(), serde_json::json!(top_op));
+        params.insert("top_with".to_string(), serde_json::json!(top_with));
+        params.insert("replaceable".to_string(), serde_json::json!(replaceable_total));
+        params.insert("replaceable_pct".to_string(), serde_json::json!(repl_pct));
+        params.insert("items".to_string(), serde_json::json!(items));
+        params.insert("items_fmt".to_string(), serde_json::json!(items_fmt));
         alerts.push(DiagnosticAlert {
-            severity: "warn",
+            severity: if replaceable_total * 100 >= total_jobs * REPLACEABLE_WARN_PCT {
+                "warn"
+            } else {
+                "info"
+            },
             kind: "external_drag",
-            title: format!("High external process ratio ({ext_pct}%)"),
+            title: format!("{replaceable_total} external runs have built-in equivalents"),
             detail: format!(
-                "{} external spawns (heaviest: `{top_ext}`). Swap simple searches/reads to built-ins (`rg`, `fd`, `awk`, `jq`, `slice`) where possible.",
-                external_jobs
+                "{items_fmt}. Steer the agent to the built-ins to skip these process spawns ({repl_pct}% of all commands)."
             ),
-            client: None,
-            project: None,
+            client: dominant_key(&repl_clients, replaceable_total),
+            project: dominant_key(&repl_projects, replaceable_total),
             params,
         });
     }
 
     // 4. Configured-but-idle agents (never observed in history, unless user cleared alerts)
     if !has_active_filter && !alerts_cleared {
-        let seen_clients: HashSet<&str> = all_events.iter().map(|e| e.client.as_str()).collect();
+        let seen_clients: HashSet<&str> = match all_clients {
+            Some(set) => set.iter().map(String::as_str).collect(),
+            None => all_events.iter().map(|e| e.client.as_str()).collect(),
+        };
         for a in agents {
             if a.configured && !seen_clients.contains(a.id) {
                 let mut params = serde_json::Map::new();
@@ -3245,8 +4112,8 @@ mod tests {
 
         // Fail twice inside different batches + once in `run` with the exact same failing sub-command!
         let batch_jobs_1 = vec![
-            BatchJob { id: None, cmd: "echo ok".into(), cwd: Some("F:\\w\\projA".into()), timeout_ms: None, after: vec![], after_any: vec![] },
-            BatchJob { id: None, cmd: "cargo test --locked".into(), cwd: Some("F:\\w\\projA".into()), timeout_ms: None, after: vec![], after_any: vec![] },
+            BatchJob { id: None, cmd: "echo ok".into(), cwd: Some("F:\\w\\projA".into()), timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
+            BatchJob { id: None, cmd: "cargo test --locked".into(), cwd: Some("F:\\w\\projA".into()), timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
         ];
         let mut e1 = build_batch_event(
             "antigravity",
@@ -3258,8 +4125,8 @@ mod tests {
         e1.ts = base_ts;
 
         let batch_jobs_2 = vec![
-            BatchJob { id: None, cmd: "git status".into(), cwd: Some("F:\\w\\projA".into()), timeout_ms: None, after: vec![], after_any: vec![] },
-            BatchJob { id: None, cmd: "cargo test --locked".into(), cwd: Some("F:\\w\\projA".into()), timeout_ms: None, after: vec![], after_any: vec![] },
+            BatchJob { id: None, cmd: "git status".into(), cwd: Some("F:\\w\\projA".into()), timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
+            BatchJob { id: None, cmd: "cargo test --locked".into(), cwd: Some("F:\\w\\projA".into()), timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
         ];
         let mut e2 = build_batch_event(
             "antigravity",
@@ -3586,8 +4453,8 @@ mod tests {
 
         // Mixed batch where sent_b > web_raw_b still attributes proportional web_trimmed_b
         let mixed_jobs = vec![
-            BatchJob { id: None, cmd: "fetch https://example.com".into(), cwd: Some("F:\\r\\alpha".into()), timeout_ms: None, after: vec![], after_any: vec![] },
-            BatchJob { id: None, cmd: "rg foo".into(), cwd: Some("F:\\r\\alpha".into()), timeout_ms: None, after: vec![], after_any: vec![] },
+            BatchJob { id: None, cmd: "fetch https://example.com".into(), cwd: Some("F:\\r\\alpha".into()), timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
+            BatchJob { id: None, cmd: "rg foo".into(), cwd: Some("F:\\r\\alpha".into()), timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
         ];
         let mixed_web_out = mk_run_out(&"w".repeat(1_000), false, 0, 10_000, 0);
         let mixed_rg_out = mk_run_out(&"s".repeat(10_000), false, 0, 0, 0);
@@ -3744,6 +4611,63 @@ mod tests {
         assert_eq!((custom.preset_label, custom.blended), ("Custom", false));
         assert!((custom.money_usd - 0.002).abs() < 1e-9);
         assert!((custom.low_usd - custom.high_usd).abs() < 1e-9);
+    }
+
+    #[test]
+    fn aggregate_splits_web_and_shell_per_client_and_computes_snapshot_estimate() {
+        let now = 2_000_000_000_000u64;
+        let out = mk_run_out("ok\n", false, 0, 0, 0);
+        let fmt = FormattedOutput {
+            text: "ok\n".into(),
+            raw_bytes: 4_200,
+            sent_bytes: 0,
+            spilled: false,
+        };
+        let mut ev = build_run_event("claude-code", "run", "rg foo", Some("F:\\r\\alpha"), &out, &fmt);
+        ev.ts = now - 10_000;
+        ev.web_raw_b = 4_200;
+        ev.effective_raw_b = 4_200;
+        let snap = aggregate(&[ev], TimeWindow::H24, None, None, vec![], now);
+        let row = snap.by_client.iter().find(|c| c.id == "claude-code").unwrap();
+        assert_eq!(row.web_trimmed_b, 4_200);
+        assert_eq!(row.shell_trimmed_b, 0);
+        assert_eq!(row.preset_id, Some("claude"));
+        assert_eq!(snap.savings_estimate.web_tokens, 1_000);
+        assert_eq!(snap.savings_estimate.shell_tokens, 0);
+        assert_eq!(snap.savings_estimate.preset_label, "Claude");
+        assert!(!snap.savings_estimate.blended);
+        assert!((snap.savings_estimate.mapped_share - 1.0).abs() < 1e-9);
+        // Fully mapped: the sensitivity band collapses onto the point estimate.
+        assert!((snap.savings_estimate.low_usd - snap.savings_estimate.money_usd).abs() < 1e-9);
+        assert!((snap.savings_estimate.high_usd - snap.savings_estimate.money_usd).abs() < 1e-9);
+    }
+
+    #[test]
+    fn estimate_for_edge_cases_zero_tokens_and_custom_override() {
+        let zero = DEFAULT_SAVINGS_CONFIG.estimate_for(&MeasuredTotals::default(), &[], &[], None);
+        assert_eq!(
+            (
+                zero.total_tokens,
+                zero.preset_label,
+                zero.blended,
+                zero.money_usd,
+                zero.low_usd,
+                zero.high_usd
+            ),
+            (0, "Gemini", false, 0.0, 0.0, 0.0)
+        );
+
+        let totals = MeasuredTotals {
+            shell_trimmed_b: 3_300,
+            ..Default::default()
+        };
+        let est = DEFAULT_SAVINGS_CONFIG.estimate_for(&totals, &[], &[], Some(2.0));
+        assert_eq!(est.preset_label, "Custom");
+        assert!(!est.blended);
+        assert!((est.rate_per_m - 2.0).abs() < 1e-9);
+        assert!((est.money_usd - 0.002).abs() < 1e-9);
+        assert!((est.low_usd - est.money_usd).abs() < 1e-9);
+        assert!((est.high_usd - est.money_usd).abs() < 1e-9);
     }
 
     #[test]
@@ -4185,9 +5109,16 @@ mod tests {
             spilled: false,
         };
         let mut events = Vec::new();
-        // 10 external failing/large events before clear -> triggers failure_loop, host_spill_risk, external_drag
+        // 10 external failing/large replaceable events before clear -> triggers failure_loop, host_spill_risk, external_drag
         for i in 0..10u64 {
-            let mut ev = build_run_event("antigravity", "run", "cargo check", Some("F:\\r\\alpha"), &fail_out, &big_fmt);
+            let mut ev = build_run_event(
+                "antigravity",
+                "run",
+                "curl -s https://example.com/status",
+                Some("F:\\r\\alpha"),
+                &fail_out,
+                &big_fmt,
+            );
             ev.ts = now - 60_000 + i * 1_000;
             events.push(ev);
         }
@@ -4249,6 +5180,8 @@ mod tests {
         assert!(after_new.alerts.iter().any(|a| a.kind == "failure_loop"));
         assert!(after_new.alerts.iter().any(|a| a.kind == "host_spill_risk"));
         assert!(!after_new.alerts.iter().any(|a| a.kind == "configured_idle"));
+        // Toolchain runs after the clear never re-arm the built-in replacement alert.
+        assert!(!after_new.alerts.iter().any(|a| a.kind == "external_drag"));
 
         let _ = fs::remove_file(&tmp);
         let _ = fs::remove_file(&marker);
@@ -4338,6 +5271,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
             BatchJob {
                 id: None,
@@ -4346,6 +5280,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
         ];
         let batch_ev = build_batch_event(
@@ -4400,18 +5335,12 @@ mod tests {
 
         let snap = aggregate(&events, TimeWindow::H24, None, None, Vec::new(), now);
 
-        let ext_alert = snap
-            .alerts
-            .iter()
-            .find(|a| a.kind == "external_drag")
-            .expect("expected external_drag alert");
-        assert_eq!(
-            ext_alert.params.get("top_op").and_then(|v| v.as_str()),
-            Some("cargo"),
-            "detail: {}",
-            ext_alert.detail
+        // 100% external toolchain work (cargo) has no built-in equivalent: no external_drag alert.
+        assert!(
+            !snap.alerts.iter().any(|a| a.kind == "external_drag"),
+            "alerts: {:?}",
+            snap.alerts
         );
-        assert!(!ext_alert.detail.contains("`export`"), "detail: {}", ext_alert.detail);
 
         let spill_alert = snap
             .alerts
@@ -4572,7 +5501,7 @@ mod tests {
     }
 
     #[test]
-    fn external_drag_does_not_charge_batch_in_process_time_to_another_job() {
+    fn external_drag_counts_replaceable_batch_jobs_individually() {
         let now = 1_700_000_300_000u64;
         let fmt = FormattedOutput {
             text: "ok".into(),
@@ -4587,55 +5516,373 @@ mod tests {
             timeout_ms: None,
             after: vec![],
             after_any: vec![],
+            reserve_output_bytes: None,
         };
-
-        let mut events = Vec::new();
-        for i in 0..10u64 {
-            let mut slow_builtin = mk_run_out("hit", false, 0, 0, 0);
-            slow_builtin.elapsed_ms = 900;
-            let mut fast_external = mk_run_out("clean", true, 0, 0, 0);
-            fast_external.elapsed_ms = 10;
+        let mk_batch = |ts: u64| {
             let mut ev = build_batch_event(
                 "antigravity",
                 "batch",
-                &[job("rg needle src"), job("git status")],
+                &[
+                    job("curl -s https://example.com/a"),
+                    job("curl -fsSL https://example.com/b -o b.json"),
+                    job("rg needle src"),
+                ],
                 &BatchOutput {
-                    results: vec![Ok(slow_builtin), Ok(fast_external)],
-                    total_elapsed_ms: 900,
+                    results: vec![
+                        Ok(mk_run_out("a", true, 0, 0, 0)),
+                        Ok(mk_run_out("b", true, 0, 0, 0)),
+                        Ok(mk_run_out("hit", false, 0, 0, 0)),
+                    ],
+                    total_elapsed_ms: 40,
                 },
                 &fmt,
             );
-            ev.ts = now - 60_000 + i * 1_000;
-            assert_eq!(ev.slowest_op.as_deref(), Some("rg"));
-            events.push(ev);
-        }
-        for i in 0..2u64 {
-            let mut out = mk_run_out("ok", true, 0, 0, 0);
-            out.elapsed_ms = 50;
-            let mut ev = build_run_event(
-                "antigravity",
-                "run",
-                "export CI=1 && cargo test",
-                Some("F:\\r\\alpha"),
-                &out,
-                &fmt,
-            );
-            ev.ts = now - 5_000 + i * 1_000;
-            events.push(ev);
-        }
+            ev.ts = ts;
+            ev
+        };
 
+        let first = mk_batch(now - 60_000);
+        assert_eq!(
+            first.ext.as_ref().and_then(|x| x.replaceable.get("curl:fetch")),
+            Some(&2)
+        );
+
+        // 4 batches = 8 replaceable runs: below the 10-run floor.
+        let mut events: Vec<MetricEvent> = (0..4u64).map(|i| mk_batch(now - 60_000 + i * 1_000)).collect();
+        let quiet = aggregate(&events, TimeWindow::H24, None, None, Vec::new(), now);
+        assert!(!quiet.alerts.iter().any(|a| a.kind == "external_drag"));
+
+        // A 5th batch reaches 10 of 15 jobs (66%) -> warn, named after the dominant client.
+        events.push(mk_batch(now - 1_000));
         let snap = aggregate(&events, TimeWindow::H24, None, None, Vec::new(), now);
-        let ext_alert = snap
+        let alert = snap
             .alerts
             .iter()
             .find(|a| a.kind == "external_drag")
             .expect("expected external_drag alert");
-        assert_eq!(
-            ext_alert.params.get("top_op").and_then(|v| v.as_str()),
-            Some("cargo"),
-            "detail: {}",
-            ext_alert.detail
+        assert_eq!(alert.severity, "warn");
+        assert_eq!(alert.client.as_deref(), Some("antigravity"));
+        assert!(alert.project.is_some());
+        assert_eq!(alert.params["replaceable"].as_u64(), Some(10));
+        assert_eq!(alert.params["replaceable_pct"].as_u64(), Some(66));
+        assert_eq!(alert.params["external"].as_u64(), Some(10));
+        assert_eq!(alert.params["top_op"].as_str(), Some("curl"));
+        assert_eq!(alert.params["top_with"].as_str(), Some("fetch"));
+        assert_eq!(alert.params["items_fmt"].as_str(), Some("`curl` ×10 → `fetch`"));
+        assert_eq!(alert.params["items"][0]["n"].as_u64(), Some(10));
+        assert_eq!(alert.title, "10 external runs have built-in equivalents");
+        assert!(alert.detail.starts_with("`curl` ×10 → `fetch`."), "{}", alert.detail);
+    }
+
+    #[test]
+    fn replaceable_invocations_map_only_exact_builtin_equivalents() {
+        let repl = replaceable_invocations;
+        let one = |cmd: &str, key: &str| {
+            assert_eq!(repl(cmd), vec![key.to_string()], "cmd: {cmd}");
+        };
+        // curl / wget plain GETs -> fetch
+        one("curl -fsSL https://example.com/install.txt", "curl:fetch");
+        one("curl -s -o out.json https://api.example.com/v1/items", "curl:fetch");
+        one("curl --max-time 10 --retry=2 https://example.com", "curl:fetch");
+        one("curl -s https://example.com/data.json | jq .name", "curl:fetch");
+        one("curl http://127.0.0.1:3000/health", "curl:fetch");
+        one("curl http://localhost:8080/ 2>/dev/null", "curl:fetch");
+        one("timeout 30 curl -s https://example.com", "curl:fetch");
+        one("C:/tools/curl.exe -s https://example.com", "curl:fetch");
+        one("wget -qO- https://example.com/a.txt", "wget:fetch");
+        one("wget -q -O page.html https://example.com", "wget:fetch");
+        // where / findstr
+        one("where cargo", "where:which");
+        one("where /R . *.rs", "where:fd");
+        one("where /Q cargo", "where:which");
+        one("command -v cargo && where cargo", "where:which");
+        one("findstr /S /I todo *.rs", "findstr:rg");
+        one("echo hi | findstr /C:\"hello world\"", "findstr:rg");
+        one("findstr -i todo notes.txt", "findstr:rg");
+        one("curl -s https://example.com </dev/null", "curl:fetch");
+        one("command -p cargo build && where cargo", "where:which");
+        // read-only PowerShell one-liners
+        one("powershell -NoProfile -Command \"Get-Content a.txt | Select-String foo\"", "powershell:rg");
+        one("pwsh -c \"Get-Content a.json | ConvertFrom-Json\"", "pwsh:jq");
+        one("powershell -ExecutionPolicy Bypass -Command \"Get-ChildItem -Recurse\"", "powershell:fd");
+        one("powershell \"Get-Content a.txt\"", "powershell:cat");
+        // python json one-liners
+        one("python -m json.tool a.json", "python:jq");
+        one("python -m json.tool --indent 2 --sort-keys a.json", "python:jq");
+        one("python -c \"from json import loads; print(loads('{}'))\"", "python:jq");
+        one(
+            "python -c \"import json,sys; print(json.load(sys.stdin)['a'])\" < a.json",
+            "python:jq",
         );
+
+        for cmd in [
+            "curl -X POST https://example.com/api",
+            "curl -d a=1 https://example.com/api",
+            "curl -H 'Authorization: Bearer x' https://example.com/api",
+            "curl -u user:pw https://example.com",
+            "curl -F f=@a.txt https://example.com/up",
+            "curl --json '{}' https://example.com/api",
+            "curl -I https://example.com",
+            "curl -k https://example.com",
+            "curl -w '%{http_code}' https://example.com",
+            "curl http://192.168.1.2/status",
+            "curl http://10.0.0.5:9000/",
+            "curl http://[::1]:3000/",
+            "curl http://nas.local/",
+            "curl http://intranet/",
+            "curl ftp://example.com/a.txt",
+            "curl -s \"$URL\"",
+            // Credentials, IPv4 shorthand / hex forms, metadata hosts, bare hosts.
+            "curl -s https://user:pw@example.com/a",
+            "curl http://10.1/",
+            "curl http://192.168.1/",
+            "curl http://0x7f.1/",
+            "curl http://metadata.nic.google/",
+            "curl example.com",
+            // fetch takes one URL; discarded bodies are health checks, not downloads.
+            "curl -s https://a.example https://b.example",
+            "curl -sf -o /dev/null https://example.com",
+            "curl -s -oNUL https://example.com",
+            "curl --output=/dev/null https://example.com",
+            "curl -s https://example.com > /dev/null",
+            "curl -s https://example.com >NUL",
+            "curl -s https://example.com &>/dev/null",
+            "wget -q -O /dev/null https://example.com",
+            "wget -q -nc https://example.com",
+            // Existence probes never run the tool.
+            "command -v findstr && cargo test",
+            "command -v where",
+            "command -p -v where cargo",
+            "command -p -V findstr foo",
+            // where / findstr forms without a built-in match.
+            "where /T cargo",
+            "where /F cargo",
+            "where *.dll",
+            "where src:*.rs",
+            "where",
+            "findstr /?",
+            "findstr /G:patterns.txt notes.txt",
+            "findstr /S /F:files.txt todo",
+            "findstr -?",
+            "findstr -g:patterns.txt notes.txt",
+            "findstr -f:files.txt todo",
+            "findstr -d:src;tests todo",
+            "findstr /I",
+            "curl -s https://example.com -o",
+            "curl",
+            "wget --post-data a=1 https://example.com",
+            "powershell -File build.ps1",
+            "powershell -EncodedCommand AAAA",
+            "powershell -Command \"Get-Content a | Out-File b\"",
+            "powershell -Command \"Get-Content a > b\"",
+            "powershell -Command \"Get-ChildItem | ForEach-Object { $_.Name }\"",
+            "powershell -Command \"Remove-Item a\"",
+            "pwsh -Command \"Get-Content a.txt && Remove-Item a.txt\"",
+            "pwsh -Command \"Test-Path foo || New-Item foo\"",
+            "pwsh -Command \"Get-Content a.txt\nSet-Content b.txt x\"",
+            "powershell -Command \"Get-ChildItem | Where-Object { Remove-Item $_.FullName }\"",
+            "powershell -Command \"Test-Path $(New-Item foo)\"",
+            "powershell -Command \"Test-Path (New-Item foo)\"",
+            "powershell -Command \"Get-ChildItem HKLM:\\SOFTWARE\"",
+            "powershell -Command \"Get-Content Env:PATH\"",
+            "powershell -Command \"Get-Content a.log -Wait\"",
+            "powershell -Command \"Get-Content a.log -Wa\"",
+            "python script.py",
+            "python -c \"import requests; print(requests.get('x'))\"",
+            "python -c \"import json; json.dump({}, open('a','w'))\"",
+            "python -m http.server",
+            "python -c \"print('package.json')\"",
+            "python -c \"import json; import\tos\"",
+            "python -c \"import json; f = open ('a', 'w')\"",
+            "python -c \"import json\nif True: import os\"",
+            "python -c \"import json; import importlib\"",
+            "python -m json.tool in.json out.json",
+            "python -m json.tool --bogus a.json",
+            "cargo build",
+            "git status",
+            "bash -c 'curl -s https://example.com'",
+        ] {
+            assert!(repl(cmd).is_empty(), "expected no replacement for `{cmd}`: {:?}", repl(cmd));
+        }
+
+        // Each segment counts on its own.
+        assert_eq!(
+            repl("where cargo && curl -s https://example.com && cargo build"),
+            vec!["where:which".to_string(), "curl:fetch".to_string()]
+        );
+    }
+
+    #[test]
+    fn replaceable_classification_never_records_arguments_or_urls() {
+        let fmt = FormattedOutput {
+            text: "ok".into(),
+            raw_bytes: 2,
+            sent_bytes: 2,
+            spilled: false,
+        };
+        let out = mk_run_out("ok", true, 0, 0, 0);
+        for (cmd, expected_ext) in [
+            (
+                "curl -s https://secret-host.example/p?token=SECRET_TOKEN_XYZ",
+                "\"ext\":{\"repl\":{\"curl:fetch\":1}}",
+            ),
+            // Embedded credentials make curl send Basic auth: not replaceable, still not recorded.
+            (
+                "curl -s https://alice:hunter2@secret-host.example/p?token=SECRET_TOKEN_XYZ",
+                "\"ext\":{}",
+            ),
+        ] {
+            let ev = build_run_event("antigravity", "run", cmd, Some("F:\\r\\alpha"), &out, &fmt);
+            let line = serde_json::to_string(&ev).unwrap();
+            assert!(line.contains(expected_ext), "{line}");
+            for leaked in ["alice", "hunter2", "secret-host", "SECRET_TOKEN_XYZ"] {
+                assert!(!line.contains(leaked), "leaked `{leaked}`: {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn ext_field_is_optional_and_only_written_for_external_work() {
+        let fmt = FormattedOutput {
+            text: "ok".into(),
+            raw_bytes: 2,
+            sent_bytes: 2,
+            spilled: false,
+        };
+        let builtin = build_run_event(
+            "cli",
+            "run",
+            "rg needle src",
+            Some("F:\\r\\alpha"),
+            &mk_run_out("hit", false, 0, 0, 0),
+            &fmt,
+        );
+        assert!(builtin.ext.is_none());
+        assert!(!serde_json::to_string(&builtin).unwrap().contains("\"ext\""));
+
+        let toolchain = build_run_event(
+            "cli",
+            "run",
+            "cargo build",
+            Some("F:\\r\\alpha"),
+            &mk_run_out("ok", true, 0, 0, 0),
+            &fmt,
+        );
+        assert_eq!(toolchain.ext, Some(ExternalSummary::default()));
+        assert!(serde_json::to_string(&toolchain).unwrap().contains("\"ext\":{}"));
+
+        // Records written before `ext` existed still parse, as unclassified.
+        let mut legacy = serde_json::to_value(&toolchain).unwrap();
+        legacy.as_object_mut().unwrap().remove("ext");
+        let parsed: MetricEvent = serde_json::from_value(legacy).unwrap();
+        assert!(parsed.ext.is_none());
+    }
+
+    #[test]
+    fn external_drag_ignores_toolchains_legacy_records_and_small_shares() {
+        let now = 1_700_000_400_000u64;
+        let fmt = FormattedOutput {
+            text: "ok".into(),
+            raw_bytes: 2,
+            sent_bytes: 2,
+            spilled: false,
+        };
+        let run = |cmd: &str, external: bool, ts: u64| {
+            let mut ev = build_run_event(
+                "antigravity",
+                "run",
+                cmd,
+                Some("F:\\r\\alpha"),
+                &mk_run_out("ok", external, 0, 0, 0),
+                &fmt,
+            );
+            ev.ts = ts;
+            ev
+        };
+        let has_alert = |events: &[MetricEvent]| {
+            aggregate(events, TimeWindow::H24, None, None, Vec::new(), now)
+                .alerts
+                .into_iter()
+                .find(|a| a.kind == "external_drag")
+        };
+
+        // 100% external toolchain work: no alert.
+        let toolchain: Vec<MetricEvent> = (0..40u64)
+            .map(|i| run(if i % 2 == 0 { "cargo test" } else { "git status" }, true, now - 50_000 + i))
+            .collect();
+        assert!(has_alert(&toolchain).is_none());
+
+        // 12 curl GETs among 400 built-in runs = 2% (< 3%): no alert.
+        let mut diluted: Vec<MetricEvent> = (0..400u64).map(|i| run("rg x src", false, now - 50_000 + i)).collect();
+        diluted.extend((0..12u64).map(|i| run("curl -s https://example.com", true, now - 40_000 + i)));
+        assert!(has_alert(&diluted).is_none());
+
+        // 12 curl GETs among 100 built-in runs = 10% -> warn; split clients name nobody.
+        let mut mixed: Vec<MetricEvent> = (0..100u64).map(|i| run("rg x src", false, now - 50_000 + i)).collect();
+        for i in 0..12u64 {
+            let mut ev = run("curl -s https://example.com", true, now - 40_000 + i);
+            ev.client = if i % 2 == 0 { "antigravity".into() } else { "cursor".into() };
+            mixed.push(ev);
+        }
+        let alert = has_alert(&mixed).expect("expected external_drag alert");
+        assert_eq!(alert.severity, "warn");
+        assert_eq!(alert.client, None);
+        assert_eq!(alert.params["replaceable_pct"].as_u64(), Some(10));
+
+        // 12 curl GETs among 300 built-in runs = 3% -> info.
+        let mut low: Vec<MetricEvent> = (0..300u64).map(|i| run("rg x src", false, now - 50_000 + i)).collect();
+        low.extend((0..12u64).map(|i| run("curl -s https://example.com", true, now - 40_000 + i)));
+        assert_eq!(has_alert(&low).expect("expected info alert").severity, "info");
+
+        // Legacy records (no `ext`) never count, even for replaceable verbs.
+        let legacy: Vec<MetricEvent> = (0..20u64)
+            .map(|i| {
+                let mut ev = run("curl -s https://example.com", true, now - 30_000 + i);
+                ev.ext = None;
+                ev
+            })
+            .collect();
+        assert!(has_alert(&legacy).is_none());
+    }
+
+    #[test]
+    fn replaceable_hint_is_rate_limited_per_key() {
+        let mut last = Vec::new();
+        let t0 = 1_700_000_000_000u64;
+        let replaceable_hint_at = |cmd: &str, now: u64, last: &mut Vec<(String, u64)>| {
+            let key = replaceable_invocations(cmd).into_iter().next()?;
+            replaceable_tip(key, now, last)
+        };
+        assert_eq!(
+            replaceable_hint_at("curl -s https://example.com", t0, &mut last).as_deref(),
+            Some("tip: built-in `fetch <url>` (cached, trimmed) instead of `curl`")
+        );
+        assert_eq!(replaceable_hint_at("curl -s https://example.com/b", t0 + 1_000, &mut last), None);
+        assert_eq!(
+            replaceable_hint_at("where cargo", t0 + 1_000, &mut last).as_deref(),
+            Some("tip: built-in `which` instead of `where`")
+        );
+        assert!(replaceable_hint_at("cargo build", t0 + 2_000, &mut last).is_none());
+        assert!(replaceable_hint_at(
+            "curl -s https://example.com",
+            t0 + REPLACEABLE_HINT_INTERVAL_MS,
+            &mut last
+        )
+        .is_some());
+
+        // Appends to an existing footer hint and skips built-in-only runs.
+        let mut out = mk_run_out("ok", true, 0, 0, 0);
+        out.hint = Some("2 hidden/ignored skipped".into());
+        attach_replaceable_hint(&mut out, "findstr /S todo *.rs");
+        let hint = out.hint.clone().unwrap_or_default();
+        assert!(
+            hint == "2 hidden/ignored skipped"
+                || hint == "2 hidden/ignored skipped · tip: built-in `rg` instead of `findstr`",
+            "{hint}"
+        );
+        let mut builtin_out = mk_run_out("ok", false, 0, 0, 0);
+        attach_replaceable_hint(&mut builtin_out, "findstr /S todo *.rs");
+        assert!(builtin_out.hint.is_none());
     }
 
     fn make_dated_event(ts: u64, client: &str, project: &str) -> MetricEvent {
@@ -4664,6 +5911,7 @@ mod tests {
             ms: 10,
             slowest_ms: 10,
             slowest_op: None,
+            ext: None,
         }
     }
 
@@ -4787,5 +6035,208 @@ mod tests {
         assert!(!snap_to.buckets.is_empty());
         assert!(snap_to.buckets.last().unwrap().end_ms <= hist_to.local_end_ms() + 86_400_000);
         assert!(snap_to.buckets.first().unwrap().start_ms < hist_to.local_end_ms());
+    }
+
+    #[test]
+    fn event_shape_accepts_exactly_the_lines_metric_event_accepts() {
+        let base = serde_json::to_value(make_dated_event(5, "codex", "p")).unwrap();
+        let variant = |f: &dyn Fn(&mut serde_json::Map<String, serde_json::Value>)| {
+            let mut v = base.clone();
+            f(v.as_object_mut().unwrap());
+            v.to_string()
+        };
+        let lines = [
+            base.to_string(),
+            variant(&|m| {
+                m.remove("ops");
+            }),
+            variant(&|m| {
+                m.remove("op_sig");
+            }),
+            variant(&|m| {
+                m.remove("ts");
+            }),
+            variant(&|m| {
+                m.insert("v".into(), serde_json::json!(300));
+            }),
+            variant(&|m| {
+                m.insert("ts".into(), serde_json::json!(-1));
+            }),
+            variant(&|m| {
+                m.insert("ts".into(), serde_json::json!("5"));
+            }),
+            variant(&|m| {
+                m.insert("client".into(), serde_json::json!("esc\"aped\\name"));
+            }),
+            variant(&|m| {
+                m.insert("client".into(), serde_json::json!(7));
+            }),
+            variant(&|m| {
+                m.insert("ops".into(), serde_json::json!([1, 2]));
+            }),
+            variant(&|m| {
+                m.insert("ext".into(), serde_json::json!({ "repl": { "curl:fetch": 2 } }));
+            }),
+            variant(&|m| {
+                m.insert("ext".into(), serde_json::json!("bogus"));
+            }),
+            variant(&|m| {
+                m.insert("slowest_op".into(), serde_json::json!(null));
+            }),
+            variant(&|m| {
+                m.insert("unknown_future_field".into(), serde_json::json!({ "x": 1 }));
+            }),
+            "{\"v\":1,\"broken_torn_write\":".to_string(),
+            "not json".to_string(),
+        ];
+        for line in &lines {
+            let full = serde_json::from_str::<MetricEvent>(line).is_ok();
+            let shape = serde_json::from_str::<MetricEventShape<'_>>(line).is_ok();
+            assert_eq!(full, shape, "acceptance differs for line: {line}");
+        }
+        let escaped = serde_json::from_str::<MetricEventShape<'_>>(&lines[7]).unwrap();
+        assert_eq!(escaped.client, "esc\"aped\\name");
+    }
+
+    #[test]
+    fn windowed_ledger_snapshot_equals_full_read_snapshot() {
+        let path = std::env::temp_dir().join(format!(
+            "fastsh-windowed-ledger-{}-{}.jsonl",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::remove_file(&path);
+        let hour = 3_600_000u64;
+        let now = 2_000_000_000_000u64;
+
+        let mut missing = serde_json::to_value(make_dated_event(now - hour, "ghost", "p")).unwrap();
+        missing.as_object_mut().unwrap().remove("op_sig");
+        let mut lines: Vec<String> = vec![
+            // Old history: only these lines prove "codex" was ever used.
+            serde_json::to_string(&make_dated_event(now - 30 * 24 * hour, "codex", "old")).unwrap(),
+            serde_json::to_string(&make_dated_event(now - 3 * 24 * hour, "esc\"aped", "old")).unwrap(),
+            // Lines both readers must skip, before and inside the window.
+            "{\"v\":1,\"broken_torn_write\":".to_string(),
+            String::new(),
+            missing.to_string(),
+        ];
+        // In-window events, one with CRLF and surrounding whitespace.
+        for i in 0..5u64 {
+            let mut ev = make_dated_event(now - (i + 1) * hour, "claude-code", "alpha");
+            ev.failed = u32::from(i % 2 == 0);
+            lines.push(serde_json::to_string(&ev).unwrap());
+        }
+        lines.push(format!(
+            "  {}  \r",
+            serde_json::to_string(&make_dated_event(now - 2 * 24 * hour, "antigravity", "beta")).unwrap()
+        ));
+        fs::write(&path, lines.join("\n")).unwrap();
+
+        let agents = || {
+            vec![
+                AgentStatus {
+                    id: "codex",
+                    name: "Codex CLI",
+                    detected: true,
+                    configured: true,
+                    default_preset: Some("chatgpt"),
+                },
+                AgentStatus {
+                    id: "cursor",
+                    name: "Cursor",
+                    detected: true,
+                    configured: true,
+                    default_preset: None,
+                },
+            ]
+        };
+        let full_events = read_events_from_path(&path);
+        assert_eq!(full_events.len(), 8);
+
+        let windowed = read_events_from_path_window(&path, now - 24 * hour);
+        assert_eq!(windowed.total_events, 8);
+        assert_eq!(windowed.events.len(), 5, "only in-window events are materialized");
+        assert!(windowed.all_clients.contains("codex"));
+        assert!(windowed.all_clients.contains("esc\"aped"));
+        assert!(!windowed.all_clients.contains("ghost"), "rejected lines must not attribute clients");
+
+        let from = NaiveDate::parse("2033-05-16").unwrap();
+        let ranges = [
+            DateRange::default(),
+            DateRange::new(Some(from), None).unwrap(),
+            DateRange::new(None, Some(from)).unwrap(),
+        ];
+        for window in [TimeWindow::H24, TimeWindow::D7, TimeWindow::All] {
+            for range in ranges {
+                for alerts_since in [0, now - 2 * hour] {
+                    let full = aggregate_with_date_range(
+                        &full_events,
+                        window,
+                        range,
+                        None,
+                        None,
+                        agents(),
+                        now,
+                        alerts_since,
+                    );
+                    let win = aggregate_ledger_windowed(
+                        &path,
+                        window,
+                        range,
+                        None,
+                        None,
+                        agents(),
+                        now,
+                        alerts_since,
+                    );
+                    assert_eq!(
+                        serde_json::to_value(&full).unwrap(),
+                        serde_json::to_value(&win).unwrap(),
+                        "window={window:?} range={range:?} alerts_since={alerts_since}"
+                    );
+                }
+            }
+        }
+
+        // The idle-agent alert sees history outside the window: codex is not idle, cursor is.
+        let snap = aggregate_ledger_windowed(
+            &path,
+            TimeWindow::H24,
+            DateRange::default(),
+            None,
+            None,
+            agents(),
+            now,
+            0,
+        );
+        assert_eq!(snap.total_ledger_events, 8);
+        let idle: Vec<Option<String>> = snap
+            .alerts
+            .iter()
+            .filter(|a| a.kind == "configured_idle")
+            .map(|a| a.client.clone())
+            .collect();
+        assert_eq!(idle, vec![Some("cursor".to_string())]);
+
+        let missing_path = path.with_extension("missing.jsonl");
+        let _ = fs::remove_file(&missing_path);
+        let empty = read_events_from_path_window(&missing_path, 0);
+        assert_eq!(empty.total_events, 0);
+        assert!(empty.events.is_empty());
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(ledger_lock_path(&path));
+    }
+
+    #[test]
+    fn recent_list_is_newest_first_and_capped_at_fifty() {
+        let now = 2_000_000_000_000u64;
+        let events: Vec<MetricEvent> = (0..80u64)
+            .map(|i| make_dated_event(now - 1_000 * ((i * 37) % 80 + 1), "codex", "p"))
+            .collect();
+        let snap = aggregate(&events, TimeWindow::H24, None, None, Vec::new(), now);
+        assert_eq!(snap.recent.len(), 50);
+        assert!(snap.recent.windows(2).all(|w| w[0].ts >= w[1].ts));
+        assert_eq!(snap.recent[0].ts, now - 1_000);
     }
 }
