@@ -16,6 +16,7 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 
 - **Batch independent work in 1 call** (`run_batch` with top-level `cwd` + `cmds`); keep `8,800 B` cap.
 - **Prefer zero-spawn built-ins over `python -c`:** `rg --counts`, `rg -E cp932`, `rg -N -I`, `fd -H --no-ignore -t f`, `fd ... | xargs wc -l | grep -v ' total$' | sort -rn`, `outline --match 'fn run_' src`, `slice a:1-8,20-25`, `slice src/main.rs#main`, `awk`, `jq`, `sed`, `iconv`, `diff`, `sha256sum`, `compact`.
+- Use `rg -n` to preserve line numbers through pipes and redirects, `-x` for whole-line matches and `-M 200` to limit long lines. A search miss keeps exit 1 for `after` dependencies.
 - `slice FILE#symbol,other` estimates definition blocks up to 200 lines per match. Use `slice FILE:1-5,10-12` for exact ranges. `verbatim: true` preserves literal output for `run` and `run_batch`, overriding compaction and reservations.
 - **Two-step `fetch`:** `fetch <url>` for the `L...` structural map (1-hour cache + `ETag` `304`), then `--query`, `--section`, `--find`, or `--lines A-B` (< 10 ms; `--fresh` bypasses cache).
 - **Fallback, quoting & GUI apps:** If `fastsh` returns `shell parse error`, `unsupported flag`, or `jq: unsupported in built-in jq:`, fall back to the native shell (or install `jq` on `PATH` for automatic external fallback), or bypass built-ins via `FASTSH_NO_BUILTIN=awk,jq` (ignored under `--root`). Use POSIX single quotes (`'...'`) to pass raw literal arguments (`'C:\dir path\'`, `'func\('`) byte-exact to external Windows binaries. Because `run` reaps Job Object children on exit, launch persistent desktop GUI apps via native `Start-Process`.
@@ -33,7 +34,7 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 | `src/runner_win.rs` | Isolated `CreateProcessW`, Job Objects, 150 ms orphan-pipe close, `NTFS`/`ReFS` check |
 | `src/workspace_cache.rs` | 64 MB LRU cache + overlapped `ReadDirectoryChangesW` watcher (`FASTSH_NO_CACHE=1` disables) |
 | `src/session.rs` | Background `SessionManager` + `fastsh doctor` |
-| `src/web.rs`, `src/digest.rs`, `src/output.rs`, `src/update.rs` | SChannel HTTPS `fetch` (route-first proxy/WinINET + SSRF guard), `websearch`, `smart_digest`, UTF-8 byte capping & spills, explicit SHA-256-verified `fastsh update [--check]` |
+| `src/web.rs`, `src/digest.rs`, `src/output.rs`, `src/output_summary.rs`, `src/update.rs` | SChannel HTTPS `fetch` (route-first proxy/WinINET + SSRF guard), `websearch`, `smart_digest`, UTF-8 byte capping & spills, explicit SHA-256-verified `fastsh update [--check]` |
 | `src/atomic_fs.rs` | Shared fenced atomic file writer (`SafeAtomicFile` / `write_atomic_safe`) with transient Windows lock retry |
 | `src/agents.rs` | Canonical `AgentSpec` registry for all 23 supported coding agents |
 | `src/install.rs` | `AgentSpec`-driven 23-agent installer/uninstaller (`--only`, MSIX physical-exe resolution, span-preserving JSONC, Codex/Grok TOML, Hermes/DSH/Strata YAML), Win32 Start Menu `.lnk`, MCP-gated `--with-rules` & `PreToolUse` hooks/guards |

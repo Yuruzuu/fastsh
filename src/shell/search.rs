@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aho_corasick::AhoCorasick;
-use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader};
+use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader, ShellPipeWriter};
 use futures::future::LocalBoxFuture;
 use futures::FutureExt;
 use grep_matcher::{Matcher, NoError};
@@ -172,6 +172,20 @@ fn matches_single_type(ext_lower: &str, t: &str) -> bool {
     }
 }
 
+pub(crate) enum FileTypes {
+    Builtin(Vec<String>),
+    Custom(ignore::types::Types),
+}
+
+impl FileTypes {
+    fn matches(&self, path: &Path, ext_lower: &str) -> bool {
+        match self {
+            Self::Builtin(types) => matches_types(ext_lower, types),
+            Self::Custom(types) => !types.matched(path, false).is_ignore(),
+        }
+    }
+}
+
 fn matches_types(ext_lower: &str, types: &[String]) -> bool {
     if types.is_empty() {
         return true;
@@ -205,7 +219,7 @@ pub(crate) struct WalkConfig<'a> {
     pub no_ignore: bool,
     pub max_depth: Option<usize>,
     pub globs: &'a [String],
-    pub types: &'a [String],
+    pub types: &'a FileTypes,
 }
 
 #[derive(Clone, Debug)]
@@ -456,7 +470,7 @@ impl WorkspaceWalk {
                                         {
                                             continue;
                                         }
-                                        if !matches_types(&e.ext_lower, cfg.types) {
+                                        if !cfg.types.matches(&e.abs_path, &e.ext_lower) {
                                             continue;
                                         }
                                         if let Some(ov_ref) = ov {
@@ -694,7 +708,7 @@ impl WorkspaceWalk {
                     if files_only && !is_f {
                         return WalkState::Continue;
                     }
-                    if !matches_types(&ext_lower, cfg.types) {
+                    if !cfg.types.matches(path, &ext_lower) {
                         return WalkState::Continue;
                     }
                     if let Some(ov_ref) = ov {
@@ -859,17 +873,20 @@ impl WorkspaceWalk {
 // ============================================================================
 
 pub(super) const RG_FLAGS: &[FlagSpec] = &[
+    FlagSpec::str("type_add", None, Some("type-add")),
     FlagSpec::flag("ignore_case", Some('i'), Some("ignore-case")),
     FlagSpec::flag("smart_case", Some('S'), Some("smart-case")),
     FlagSpec::flag("case_sensitive", Some('s'), Some("case-sensitive")),
     FlagSpec::flag("fixed_strings", Some('F'), Some("fixed-strings")),
     FlagSpec::flag("word_regexp", Some('w'), Some("word-regexp")),
+    FlagSpec::flag("line_regexp", Some('x'), Some("line-regexp")),
     FlagSpec::flag("invert_match", Some('v'), Some("invert-match")),
     FlagSpec::flag("line_number", Some('n'), Some("line-number")),
     FlagSpec::flag("no_line_number", Some('N'), Some("no-line-number")),
     FlagSpec::flag("files_with_matches", Some('l'), Some("files-with-matches")),
     FlagSpec::flag("count", Some('c'), Some("count")),
     FlagSpec::flag("counts", None, Some("counts")),
+    FlagSpec::usize_range("max_columns", Some('M'), Some("max-columns"), 0, usize::MAX),
     FlagSpec::flag("files", None, Some("files")),
     FlagSpec::flag("quiet", Some('q'), Some("quiet")),
     FlagSpec::flag("only_matching", Some('o'), Some("only-matching")),
@@ -947,7 +964,12 @@ impl ShellCommand for SearchCommand {
         let is_rg = self.is_rg;
         let ctx = self.ctx.clone();
         async move {
-            let args = arg_strings(&context.args);
+            let mut args = arg_strings(&context.args);
+            if is_rg && !writes_to_display(&context.stdout, &ctx) {
+                // A later explicit -n or -N still wins. External fallback has
+                // already been selected before entering this builtin.
+                args.insert(0, "--no-line-number".into());
+            }
             let cwd = context.state.cwd().clone();
             let env = context.state.env_vars().clone();
             let mut stdout = context.stdout;
@@ -988,6 +1010,19 @@ impl ShellCommand for SearchCommand {
     }
 }
 
+fn writes_to_display(stdout: &ShellPipeWriter, ctx: &ExecCtx) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::CompareObjectHandles;
+
+    let ShellPipeWriter::OsPipe(writer) = stdout else {
+        return matches!(stdout, ShellPipeWriter::Stdout);
+    };
+    ctx.stats.display_pipe.lock().as_ref().is_some_and(|display| {
+        // SAFETY: both pipe handles remain borrowed throughout the comparison.
+        unsafe { CompareObjectHandles(writer.as_raw_handle(), display.as_raw_handle()) != 0 }
+    })
+}
+
 struct SearchSink<'a> {
     matcher: &'a grep_regex::RegexMatcher,
     prefix_name: Option<&'a str>,
@@ -997,6 +1032,7 @@ struct SearchSink<'a> {
     count_only: bool,
     files_with_matches: bool,
     line_nums: bool,
+    max_columns: usize,
     out: &'a mut String,
     count: u64,
     found_any: Option<&'a AtomicBool>,
@@ -1009,6 +1045,19 @@ fn trim_crlf_bytes(mut s: &[u8]) -> &[u8] {
         s = &s[..s.len() - 1];
     }
     s
+}
+
+// Like rg, measure the original line including its terminator, or just
+// the matched bytes under -o. Prefixes do not consume the column budget.
+fn render_search_text(bytes: &[u8], limit: usize, context: bool) -> std::borrow::Cow<'_, str> {
+    if limit != 0 && bytes.len() > limit {
+        return if context {
+            "[Omitted long context line]".into()
+        } else {
+            "[Omitted long matching line]".into()
+        };
+    }
+    String::from_utf8_lossy(trim_crlf_bytes(bytes))
 }
 
 impl Sink for SearchSink<'_> {
@@ -1036,7 +1085,7 @@ impl Sink for SearchSink<'_> {
         let lnum = mat.line_number().unwrap_or(0);
         if self.only_matching && !self.invert_match {
             let _ = self.matcher.find_iter(line_bytes, |m| {
-                let snip = String::from_utf8_lossy(&line_bytes[m.start()..m.end()]);
+                let snip = render_search_text(&line_bytes[m.start()..m.end()], self.max_columns, false);
                 let _ = match (self.prefix_name, self.line_nums) {
                     (Some(p), true) => writeln!(self.out, "{p}:{lnum}:{snip}"),
                     (Some(p), false) => writeln!(self.out, "{p}:{snip}"),
@@ -1046,7 +1095,7 @@ impl Sink for SearchSink<'_> {
                 true
             });
         } else {
-            let text = String::from_utf8_lossy(line_bytes);
+            let text = render_search_text(mat.bytes(), self.max_columns, false);
             let _ = match (self.prefix_name, self.line_nums) {
                 (Some(p), true) => writeln!(self.out, "{p}:{lnum}:{text}"),
                 (Some(p), false) => writeln!(self.out, "{p}:{text}"),
@@ -1068,8 +1117,7 @@ impl Sink for SearchSink<'_> {
         if !matches!(ctx.kind(), SinkContextKind::Before | SinkContextKind::After) {
             return Ok(true);
         }
-        let line_bytes = trim_crlf_bytes(ctx.bytes());
-        let text = String::from_utf8_lossy(line_bytes);
+        let text = render_search_text(ctx.bytes(), self.max_columns, true);
         let lnum = ctx.line_number().unwrap_or(0);
         let _ = match (self.prefix_name, self.line_nums) {
             (Some(p), true) => writeln!(self.out, "{p}-{lnum}-{text}"),
@@ -1113,6 +1161,7 @@ fn search_slice_matches(
     count_only: bool,
     files_with_matches: bool,
     line_nums: bool,
+    max_columns: usize,
     prefix_name: Option<&str>,
 ) -> Result<(u64, String, Option<u64>), String> {
     let mut out = String::new();
@@ -1125,6 +1174,7 @@ fn search_slice_matches(
         count_only,
         files_with_matches,
         line_nums,
+        max_columns,
         out: &mut out,
         count: 0,
         found_any: None,
@@ -1323,6 +1373,7 @@ fn search_one_file(
     files_with_matches: bool,
     show_prefix: bool,
     line_nums: bool,
+    max_columns: usize,
     text_mode: bool,
     encoding_mode: EncodingMode,
     fallback_enc: Option<&'static encoding_rs::Encoding>,
@@ -1347,6 +1398,7 @@ fn search_one_file(
         count_only,
         files_with_matches,
         line_nums,
+        max_columns,
         out: &mut file_out,
         count: 0,
         found_any: Some(found_any),
@@ -1454,6 +1506,7 @@ pub(super) fn run_search_sync(
     // and `rg` keep extended / literal syntax untouched.
     let basic_regexp = !is_rg && !fixed_strings && !parsed.has("extended_regexp");
     let word_regexp = parsed.has("word_regexp");
+    let line_regexp = parsed.has("line_regexp");
     let invert_match = parsed.has("invert_match");
     let show_line_numbers = match parsed.last_of(&["line_number", "no_line_number"]) {
         Some("line_number") => Some(true),
@@ -1489,6 +1542,7 @@ pub(super) fn run_search_sync(
         _ => None,
     };
     let max_count = parsed.last_u64("max_count");
+    let max_columns = parsed.last_usize("max_columns").unwrap_or(0);
     let max_depth = parsed.last_usize("max_depth");
     let mut before_ctx: usize = 0;
     let mut after_ctx: usize = 0;
@@ -1504,14 +1558,29 @@ pub(super) fn run_search_sync(
         }
     }
     let globs: Vec<String> = parsed.strs("glob").into_iter().map(str::to_string).collect();
-    let mut types: Vec<String> = parsed
-        .strs("type")
-        .into_iter()
-        .map(|t| t.to_ascii_lowercase())
-        .collect();
-    for t in parsed.strs("type_not") {
-        types.push(format!("!{}", t.to_ascii_lowercase()));
-    }
+    let types = if parsed.has("type_add") {
+        // Use ripgrep's type matcher for custom definitions, without changing
+        // the extension shorthand or cost of ordinary searches.
+        let mut builder = ignore::types::TypesBuilder::new();
+        builder.add_defaults();
+        for def in parsed.strs("type_add") {
+            builder.add_def(def).map_err(|e| (2, format!("rg: invalid --type-add: {e}")))?;
+        }
+        for t in parsed.strs("type") {
+            builder.select(t);
+        }
+        for t in parsed.strs("type_not") {
+            builder.negate(t);
+        }
+        FileTypes::Custom(builder.build().map_err(|e| (2, format!("rg: {e}")))?)
+    } else {
+        let mut types: Vec<String> = parsed.strs("type").into_iter()
+            .map(|t| t.to_ascii_lowercase()).collect();
+        for t in parsed.strs("type_not") {
+            types.push(format!("!{}", t.to_ascii_lowercase()));
+        }
+        FileTypes::Builtin(types)
+    };
     let mut patterns: Vec<String> = parsed
         .strs("regexp")
         .into_iter()
@@ -1596,6 +1665,7 @@ pub(super) fn run_search_sync(
             fixed_strings,
             case_mode,
             word_regexp,
+            line_regexp,
             hidden,
             no_ignore,
             text_mode,
@@ -1619,6 +1689,9 @@ pub(super) fn run_search_sync(
     case_mode.apply(&mut builder);
     if word_regexp {
         builder.word(true);
+    }
+    if line_regexp {
+        builder.whole_line(true);
     }
     let matcher = builder
         .build_many(matcher_patterns)
@@ -1678,6 +1751,7 @@ pub(super) fn run_search_sync(
             count_only,
             files_with_matches,
             line_nums,
+            max_columns,
             None,
         )
         .map_err(|e| (2, format!("{cmd_name}: {e}")))?;
@@ -1815,6 +1889,7 @@ pub(super) fn run_search_sync(
                 files_with_matches,
                 show_prefix,
                 line_nums,
+                max_columns,
                 text_mode,
                 encoding_mode,
                 fallback_enc,
@@ -2024,6 +2099,7 @@ pub(super) fn search_cached_tree(
                             files_with_matches,
                             show_prefix,
                             line_nums,
+                            0,
                             text_mode,
                             encoding_mode,
                             fallback_enc,
@@ -2084,6 +2160,7 @@ fn run_rg_counts(
     fixed_strings: bool,
     case_mode: CaseMode,
     word_regexp: bool,
+    line_regexp: bool,
     hidden: bool,
     no_ignore: bool,
     text_mode: bool,
@@ -2092,7 +2169,7 @@ fn run_rg_counts(
     no_messages: bool,
     max_depth: Option<usize>,
     globs: &[String],
-    types: &[String],
+    types: &FileTypes,
     has_stdin: bool,
     stdin: Option<&mut ShellPipeReader>,
     ctx: &ExecCtx,
@@ -2114,8 +2191,11 @@ fn run_rg_counts(
         CaseMode::Sensitive => Some(false),
     };
     let all_ascii = patterns.iter().all(|p| p.is_ascii());
-    let use_ac =
-        fixed_strings && !word_regexp && ac_ci.is_some() && (ac_ci == Some(false) || all_ascii);
+    let use_ac = fixed_strings
+        && !word_regexp
+        && !line_regexp
+        && ac_ci.is_some()
+        && (ac_ci == Some(false) || all_ascii);
     let ac = if use_ac {
         let ci = ac_ci.unwrap();
         Some(
@@ -2137,6 +2217,9 @@ fn run_rg_counts(
                 case_mode.apply(&mut b);
                 if word_regexp {
                     b.word(true);
+                }
+                if line_regexp {
+                    b.whole_line(true);
                 }
                 b.build(pattern)
                     .map_err(|e| (2, format!("rg: invalid pattern '{original}': {e}")))
@@ -2316,7 +2399,7 @@ fn run_rg_files(
     no_ignore: bool,
     max_depth: Option<usize>,
     globs: &[String],
-    types: &[String],
+    types: &FileTypes,
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
     let walk_cfg = WalkConfig {
@@ -2459,15 +2542,24 @@ pub(super) fn run_fd_sync(
         .collect();
     let positional = parsed.into_positionals();
 
+    let mut missing_root: Option<String> = None;
     let (pattern_opt, roots): (Option<String>, Vec<PathBuf>) = if positional.is_empty() {
         (None, vec![ctx.resolve_path(cwd, ".", PathAccess::Read)?])
     } else {
         let mut iter = positional.into_iter();
         let pat = iter.next().unwrap();
-        let rest: Vec<PathBuf> = iter
-            .map(|p| ctx.resolve_path(cwd, &p, PathAccess::Read))
-            .collect::<Result<Vec<_>, _>>()?;
-        let lone_dir_root: Option<PathBuf> = if rest.is_empty() {
+        let rest_args: Vec<String> = iter.collect();
+        let had_rest = !rest_args.is_empty();
+        let mut rest: Vec<PathBuf> = Vec::new();
+        for p in rest_args {
+            let resolved = ctx.resolve_path(cwd, &p, PathAccess::Read)?;
+            if resolved.exists() {
+                rest.push(resolved);
+            } else if missing_root.is_none() {
+                missing_root = Some(p);
+            }
+        }
+        let lone_dir_root: Option<PathBuf> = if !had_rest {
             match ctx.resolve_path(cwd, &pat, PathAccess::Read) {
                 Ok(p) if p.is_dir() => Some(p),
                 _ => None,
@@ -2477,12 +2569,15 @@ pub(super) fn run_fd_sync(
         };
         if let Some(dir_root) = lone_dir_root {
             (None, vec![dir_root])
-        } else if rest.is_empty() {
+        } else if !had_rest {
             (Some(pat), vec![ctx.resolve_path(cwd, ".", PathAccess::Read)?])
         } else {
             (Some(pat), rest)
         }
     };
+    if let Some(p) = missing_root {
+        return Err(format!("'{p}': No such file or directory"));
+    }
     let roots: Vec<PathBuf> = roots
         .into_iter()
         .map(|p| if p.is_dir() { canonicalize_clean(&p).unwrap_or(p) } else { p })
@@ -2522,7 +2617,7 @@ pub(super) fn run_fd_sync(
         no_ignore,
         max_depth,
         globs: &excludes,
-        types: &[],
+        types: &FileTypes::Builtin(Vec::new()),
     };
     let ov_base = WorkspaceWalk::override_base(&roots, cwd);
     let ov = WorkspaceWalk::compile_overrides(ov_base, &excludes)?;
@@ -2581,6 +2676,9 @@ pub(super) fn run_fd_sync(
     )?;
     if outcome.aborted {
         return Ok((124, String::new()));
+    }
+    if !outcome.errors.is_empty() {
+        return Err(outcome.errors.join("; "));
     }
     let mut list = matched.into_inner().unwrap_or_default();
 
@@ -2679,17 +2777,31 @@ pub(super) fn run_find_sync(
 ) -> Result<(i32, String, String), String> {
     let stats = &ctx.stats;
     let mut roots = Vec::new();
+    let mut root_errors = String::new();
+    let mut root_arg_is_dot = false;
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
         if a.starts_with('-') || a == "!" {
             break;
         }
-        roots.push(ctx.resolve_path(cwd, a, PathAccess::Read)?);
+        let resolved = ctx.resolve_path(cwd, a, PathAccess::Read)?;
+        if resolved.exists() {
+            if roots.is_empty() && matches!(a.as_str(), "." | "./" | ".\\") {
+                root_arg_is_dot = true;
+            }
+            roots.push(resolved);
+        } else {
+            root_errors.push_str(&format!("find: '{a}': No such file or directory\n"));
+        }
         i += 1;
     }
-    if roots.is_empty() {
+    if roots.is_empty() && i == 0 {
         roots.push(ctx.resolve_path(cwd, ".", PathAccess::Read)?);
+        root_arg_is_dot = true;
+    }
+    if roots.is_empty() {
+        return Ok((1, String::new(), root_errors));
     }
     let roots: Vec<PathBuf> = roots
         .into_iter()
@@ -2798,6 +2910,7 @@ pub(super) fn run_find_sync(
     let wb = build_walk(&roots, false, true, true, max_depth, false, permit.threads());
 
     let out_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let walk_errors = Arc::new(Mutex::new(Vec::<String>::new()));
     let type_filter = Arc::new(type_filter);
     let name_filters = Arc::new(name_filters);
     let path_filters = Arc::new(path_filters);
@@ -2827,6 +2940,7 @@ pub(super) fn run_find_sync(
 
     wb.build_parallel().run(|| {
         let out_paths = out_paths.clone();
+        let walk_errors = walk_errors.clone();
         let type_filter = type_filter.clone();
         let name_filters = name_filters.clone();
         let path_filters = path_filters.clone();
@@ -2844,7 +2958,12 @@ pub(super) fn run_find_sync(
             }
             let e = match entry {
                 Ok(e) => e,
-                Err(_) => return WalkState::Continue,
+                Err(err) => {
+                    if let Ok(mut g) = walk_errors.lock() {
+                        g.push(err.to_string());
+                    }
+                    return WalkState::Continue;
+                }
             };
             if e.depth() < min_depth {
                 return WalkState::Continue;
@@ -2890,13 +3009,20 @@ pub(super) fn run_find_sync(
             } else {
                 format_path_display(&cwd_owned, path)
             };
+            // GNU find echoes the starting point as written: `find .` prints `./src`,
+            // while `find src` prints `src`. Keep matching the unprefixed form too so
+            // existing `-path 'src*'` expressions keep working.
+            let dot_rel = (root_arg_is_dot && single_root_prefix.is_some() && rel != ".")
+                .then(|| if rel.starts_with("./") { rel.clone() } else { format!("./{rel}") });
             for (neg, pat) in path_filters.iter() {
-                if pat.matches(&rel) == *neg {
+                let matched = pat.matches(&rel)
+                    || dot_rel.as_deref().is_some_and(|d| pat.matches(d));
+                if matched == *neg {
                     return WalkState::Continue;
                 }
             }
 
-            flush.local.push(rel);
+            flush.local.push(dot_rel.unwrap_or(rel));
             WalkState::Continue
         })
     });
@@ -2907,9 +3033,17 @@ pub(super) fn run_find_sync(
     let mut list = out_paths.lock().map_err(|_| "lock poisoned".to_string())?;
     list.sort();
 
+    let mut err_text = root_errors;
+    if let Ok(mut errs) = walk_errors.lock() {
+        for e in errs.drain(..) {
+            err_text.push_str(&format!("find: {e}\n"));
+        }
+    }
+    let err_code = if err_text.is_empty() { 0 } else { 1 };
+
     if let Some((prog, tpl, batch_plus)) = exec_cmd {
         if list.is_empty() {
-            return Ok((0, String::new(), String::new()));
+            return Ok((err_code, String::new(), err_text));
         }
         let mut overall_code = 0;
         let mut all_out = String::new();
@@ -2984,14 +3118,15 @@ pub(super) fn run_find_sync(
                 all_err.push_str(&e);
             }
         }
-        return Ok((overall_code, all_out, all_err));
+        all_err.push_str(&err_text);
+        return Ok((if overall_code != 0 { overall_code } else { err_code }, all_out, all_err));
     }
 
     let mut out = list.join("\n");
     if !out.is_empty() {
         out.push('\n');
     }
-    Ok((0, out, String::new()))
+    Ok((err_code, out, err_text))
 }
 
 // Keep unused-import lints quiet on platforms/configs where NoError isn't directly named
@@ -3038,6 +3173,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rg_max_columns_limits_rendering_without_changing_matches() {
+        let dir = temp_dir("max_columns");
+        std::fs::write(dir.join("a"), "before\nhit hit\nhit").unwrap();
+        let cwd = dir.to_string_lossy();
+        for (cmd, expected) in [
+            ("rg -M3 -B1 hit a", "1-[Omitted long context line]\n2:[Omitted long matching line]\n3:hit"),
+            ("rg --max-columns=3 -No hit a", "hit\nhit\nhit"),
+            ("rg -M1 -c hit a", "2"),
+            ("rg -M0 -N hit a", "hit hit\nhit"),
+            ("echo éé | rg --max-columns 3 é", "[Omitted long matching line]"),
+        ] {
+            let r = crate::shell::run_command_with_root(cmd, Some(&cwd), None, Some(&dir)).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert_eq!(r.stdout.trim(), expected, "{cmd}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn grep_uses_basic_regex_operators_by_default() {
         for (command, expected) in [
             (r#"echo "test(1)" | grep "^test(\|^foo""#, "test(1)"),
@@ -3059,6 +3213,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rg_type_add_applies_to_fresh_and_cached_searches() {
+        let dir = temp_dir("type_add");
+        let cwd = dir.to_string_lossy();
+        for name in ["a.txt", "b.log", "c.rs", "Makefile"] {
+            std::fs::write(dir.join(name), "match\n").unwrap();
+        }
+        for (args, names) in [
+            ("--type-add 'example:*.txt' -t example match .", vec!["a.txt"]),
+            ("--type-add 'x:*.{txt,log}' --type-add x:Makefile -tx --files .", vec!["a.txt", "b.log", "Makefile"]),
+            ("--type-add 'x:*.rs' -Tx --files .", vec!["a.txt", "b.log", "Makefile"]),
+            ("--type-add 'rust:*.txt' -trust --files .", vec!["a.txt", "c.rs"]),
+        ] {
+            let cmd = format!("rg {args}");
+            let r = crate::shell::run_command_with_root(&cmd, Some(&cwd), None, Some(&dir)).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert_eq!(r.stdout.lines().count(), names.len(), "{cmd}: {}", r.stdout);
+            for name in names {
+                assert!(r.stdout.contains(name), "{cmd}: {}", r.stdout);
+            }
+        }
+        let bad = crate::shell::run_command_with_root("rg --type-add invalid match .", Some(&cwd), None, Some(&dir)).await.unwrap();
+        assert_eq!(bad.exit_code, 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn grep_extended_fixed_and_rg_patterns_keep_their_syntax() {
         for (command, expected) in [
             (r"echo cdcd | grep -E '^(ab|cd)+$'", "cdcd"),
@@ -3072,6 +3252,30 @@ mod tests {
             assert_eq!(result.exit_code, 0, "{command}: {}", result.stderr);
             assert_eq!(result.stdout.trim_end(), expected, "{command}");
         }
+    }
+
+    #[tokio::test]
+    async fn rg_line_numbers_default_only_to_display_output() {
+        let dir = temp_dir("rg_display");
+        std::fs::write(dir.join("a"), "match\nmatch\n").unwrap();
+        let cwd = dir.to_string_lossy();
+        for (cmd, expected) in [
+            ("rg match a", "1:match\n2:match"),
+            ("rg -N match a", "match\nmatch"),
+            ("rg -n match a | cat", "1:match\n2:match"),
+            ("rg -o --no-filename match a | sort | uniq -c", "2 match"),
+            ("rg match a > out && cat out", "match\nmatch"),
+            ("rg match a > out 2> err && cat out", "match\nmatch"),
+            ("rg match a 2> err", "1:match\n2:match"),
+            ("echo $(rg match a)", "match match"),
+            ("echo \"$(rg match a)\"", "match\nmatch"),
+            ("grep match a", "match\nmatch"),
+        ] {
+            let result = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{cmd}: {}", result.stderr);
+            assert_eq!(result.stdout.trim(), expected, "{cmd}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -3153,6 +3357,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rg_line_regexp_requires_the_whole_line() {
+        let dir = temp_dir("line_regexp");
+        std::fs::write(dir.join("f.txt"), "foo\nfoobar\n foo \nbar\n").unwrap();
+        std::fs::write(dir.join("lit.txt"), "a.b\naxb\n").unwrap();
+        std::fs::write(dir.join("crlf.txt"), "foo\r\nfoobar\r\nbar\r\n").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        let r = run_command("rg -N -x foo f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert_eq!(r.stdout, "foo\n");
+
+        let r_long = run_command("rg -N --line-regexp foo f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_long.exit_code, 0, "{}", r_long.stderr);
+        assert_eq!(r_long.stdout, "foo\n");
+
+        let r_alt = run_command("rg -N -x 'foo|bar' f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_alt.stdout, "foo\nbar\n", "{}", r_alt.stderr);
+
+        let r_miss = run_command("rg -N -x nope f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_miss.exit_code, 1);
+        assert!(r_miss.stdout.is_empty(), "{}", r_miss.stdout);
+
+        let r_fixed = run_command("rg -N -x -F 'a.b' lit.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_fixed.exit_code, 0, "{}", r_fixed.stderr);
+        assert_eq!(r_fixed.stdout, "a.b\n", "-x applies to fixed strings too");
+
+        // CRLF line endings must not defeat whole-line matching in either mode.
+        let r_crlf = run_command("rg -N -x foo crlf.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_crlf.exit_code, 0, "{}", r_crlf.stderr);
+        assert_eq!(r_crlf.stdout, "foo\n", "-x handles CRLF regex lines");
+        let r_crlf_fixed = run_command("rg -N -x -F foo crlf.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_crlf_fixed.exit_code, 0, "{}", r_crlf_fixed.stderr);
+        assert_eq!(r_crlf_fixed.stdout, "foo\n", "-x handles CRLF fixed-string lines");
+        let r_crlf_counts =
+            run_command("rg -N -x --counts -e foo crlf.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_crlf_counts.exit_code, 0, "{}", r_crlf_counts.stderr);
+        assert_eq!(r_crlf_counts.stdout, "foo\t1\n", "-x --counts handles CRLF lines");
+
+        let r_i = run_command("rg -N -x -i FOO f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_i.stdout, "foo\n", "{}", r_i.stderr);
+
+        let r_v = run_command("rg -N -x -v foo f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_v.stdout, "foobar\n foo \nbar\n", "{}", r_v.stderr);
+
+        // Per-pattern counts use the same whole-line matcher.
+        let r_counts =
+            run_command("rg -N -x --counts -e foo -e bar f.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_counts.exit_code, 0, "{}", r_counts.stderr);
+        assert_eq!(r_counts.stdout, "foo\t1\nbar\t1\n");
+
+        // Piped stdin search honors -x as well.
+        let r_in = run_command("echo foo | rg -x foo", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_in.exit_code, 0, "{}", r_in.stderr);
+        assert_eq!(r_in.stdout.trim_end(), "foo");
+        let r_in_miss = run_command("echo foobar | rg -x foo", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_in_miss.exit_code, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn fd_max_results_and_filters_survive_in_visit_filtering() {
         let dir = temp_dir("fd_filter");
         for name in ["b.rs", "a.rs", "c.txt"] {
@@ -3176,6 +3440,68 @@ mod tests {
         assert_eq!(r_dir.stdout.trim(), "sub", "{}", r_dir.stdout);
         let r_pat = run_command("fd '^c'", Some(&cwd), None).await.unwrap();
         assert_eq!(r_pat.stdout.trim(), "c.txt", "{}", r_pat.stdout);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn find_and_fd_report_missing_paths_instead_of_silent_success() {
+        let dir = temp_dir("missing_root");
+        std::fs::write(dir.join("a.txt"), "x").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        let find_missing = run_command("find nonexist", Some(&cwd), None).await.unwrap();
+        assert_eq!(find_missing.exit_code, 1, "stderr: {}", find_missing.stderr);
+        assert!(find_missing.stdout.is_empty(), "{}", find_missing.stdout);
+        assert!(find_missing.stderr.contains("nonexist"), "{}", find_missing.stderr);
+        assert!(
+            find_missing.stderr.contains("No such file or directory"),
+            "{}",
+            find_missing.stderr
+        );
+
+        let find_mixed = run_command("find . nonexist", Some(&cwd), None).await.unwrap();
+        assert_eq!(find_mixed.exit_code, 1, "stderr: {}", find_mixed.stderr);
+        assert!(find_mixed.stdout.contains("a.txt"), "{}", find_mixed.stdout);
+        assert!(find_mixed.stderr.contains("nonexist"), "{}", find_mixed.stderr);
+
+        let fd_missing = run_command("fd foo nonexist", Some(&cwd), None).await.unwrap();
+        // The fd wrappers in exec.rs map every non-root error to exit 2; exec.rs is
+        // outside this slice, so assert the failure is reported rather than silent.
+        assert_ne!(fd_missing.exit_code, 0, "stderr: {}", fd_missing.stderr);
+        assert!(fd_missing.stdout.is_empty(), "{}", fd_missing.stdout);
+        assert!(fd_missing.stderr.contains("nonexist"), "{}", fd_missing.stderr);
+
+        let fd_control = run_command("fd a", Some(&cwd), None).await.unwrap();
+        assert_eq!(fd_control.exit_code, 0, "stderr: {}", fd_control.stderr);
+        assert!(fd_control.stdout.contains("a.txt"), "{}", fd_control.stdout);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn find_path_patterns_match_dot_prefixed_root() {
+        let dir = temp_dir("find_path");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src").join("lib.rs"), "x").unwrap();
+        std::fs::write(dir.join("other.txt"), "x").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        let dotted = run_command("find . -maxdepth 1 -path './src*'", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(dotted.exit_code, 0, "stderr: {}", dotted.stderr);
+        assert_eq!(dotted.stdout.lines().collect::<Vec<_>>(), vec!["./src"], "{}", dotted.stdout);
+
+        let plain = run_command("find . -maxdepth 1 -path 'src*'", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert!(plain.stdout.lines().any(|l| l == "src" || l == "./src"), "{}", plain.stdout);
+
+        let explicit = run_command("find src -maxdepth 1 -path 'src*'", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert!(explicit.stdout.contains("src"), "{}", explicit.stdout);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

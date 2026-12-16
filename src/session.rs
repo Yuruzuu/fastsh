@@ -1,8 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError, WaitTimeoutResult};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -15,6 +17,7 @@ use crate::output;
 use crate::runner_win::{self, ChildHooks, ChildMode, ManagedChild, OwnedHandle, PipeSink};
 use crate::shell::{self, BatchJob};
 use crate::workspace_cache;
+use windows_sys::Win32::System::IO::CancelSynchronousIo;
 
 const MAX_SESSION_BUF_BYTES: usize = 1024 * 1024;
 const EOF_DRAIN_GRACE_MS: u64 = 100;
@@ -97,6 +100,9 @@ struct SessionOutputState {
     consumer_queue: VecDeque<u64>,
     next_consumer_id: u64,
     close_reason: CloseReason,
+    /// Set when an in-flight stdin write was aborted (timeout/cancel): bytes may already sit in
+    /// the pipe, so later writes must fail instead of interleaving with a partial command.
+    stdin_error: Option<String>,
     #[cfg(test)]
     on_stdin_blocked: Option<std::sync::mpsc::Sender<()>>,
 }
@@ -436,13 +442,153 @@ fn read_busy(id: &str, cap_ms: u64) -> String {
     )
 }
 
+/// Chunk size for deadline-bounded stdin writes: bounds how much data one aborted `WriteFile`
+/// can still swallow while keeping the write loop cheap.
+const STDIN_WRITE_CHUNK_BYTES: usize = 8 * 1024;
+/// A bounded write always gets this long to finish before it is aborted, so a small write at an
+/// already-expired deadline (`wait_ms=0`) still lands exactly as it did before #167.
+const STDIN_WRITE_MIN_WINDOW: Duration = Duration::from_millis(50);
+/// How long an aborted stdin writer gets to observe cancellation before it is abandoned (its
+/// handle stays open until the OS write unblocks, and the session's stdin is marked failed).
+const STDIN_WRITE_CANCEL_GRACE: Duration = Duration::from_millis(250);
+/// Poll interval while a bounded stdin write is in flight; also paces cancellation retries.
+const STDIN_WRITE_POLL: Duration = Duration::from_millis(10);
+
+fn write_timeout(id: &str, cap_ms: u64, total: usize, sent: usize) -> String {
+    format!(
+        "session '{id}' busy: timed out after {cap_ms}ms writing {total} bytes to stdin ({sent}+ bytes written); the session's stdin was closed, kill or restart it"
+    )
+}
+
+fn stdin_after_abort(id: &str, total: usize, sent: usize) -> String {
+    format!(
+        "session '{id}' stdin was closed after an aborted write ({sent}+ of {total} bytes written); kill or restart the session"
+    )
+}
+
+enum BoundedWrite {
+    /// The writer finished; the handle is handed back unless an abort won the race.
+    Finished(Result<(), String>),
+    /// Deadline or cancellation aborted an in-flight write: stdin must not be reused.
+    Aborted { sent: usize, cancelled: bool },
+}
+
+/// Runs the blocking `write_all_handle` on a helper thread in chunks so a full pipe can be
+/// abandoned: `CancelSynchronousIo` aborts the in-flight `WriteFile`, the chunk loop stops at the
+/// next boundary, and the caller is released after at most `STDIN_WRITE_CANCEL_GRACE`.
+fn write_all_handle_bounded(
+    handle: OwnedHandle,
+    data: &[u8],
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+) -> (Option<OwnedHandle>, BoundedWrite) {
+    let bytes = data.to_vec();
+    let stop = Arc::new(AtomicBool::new(false));
+    let sent_bytes = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = mpsc::channel();
+    let worker = {
+        let (stop, sent_bytes) = (stop.clone(), sent_bytes.clone());
+        thread::spawn(move || {
+            let mut sent = 0usize;
+            let mut result = Ok(());
+            for chunk in bytes.chunks(STDIN_WRITE_CHUNK_BYTES) {
+                if stop.load(Ordering::Acquire) {
+                    result = Err("stdin write aborted".to_string());
+                    break;
+                }
+                if let Err(err) = runner_win::write_all_handle(&handle, chunk) {
+                    result = Err(err);
+                    break;
+                }
+                sent += chunk.len();
+                sent_bytes.store(sent, Ordering::Release);
+            }
+            let _ = tx.send((handle, result, sent));
+        })
+    };
+    let cancel_worker = || {
+        let raw = worker.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+        let _ = unsafe { CancelSynchronousIo(raw) };
+    };
+    let started = Instant::now();
+    let abort_allowed_at = started + STDIN_WRITE_MIN_WINDOW;
+    let mut abort_started: Option<Instant> = None;
+    loop {
+        let now = Instant::now();
+        let abort_wanted = now >= abort_allowed_at
+            && (is_cancelled(cancel) || deadline.is_some_and(|deadline| now >= deadline));
+        match abort_started {
+            None if abort_wanted => {
+                stop.store(true, Ordering::Release);
+                abort_started = Some(now);
+                cancel_worker();
+            }
+            // The writer may have entered WriteFile after the first poke: keep cancelling.
+            Some(start) if start.elapsed() < STDIN_WRITE_CANCEL_GRACE => cancel_worker(),
+            _ => {}
+        }
+        let wait = match abort_started {
+            Some(_) => STDIN_WRITE_POLL,
+            None => {
+                let mut wait = deadline
+                    .map(|deadline| deadline.saturating_duration_since(now))
+                    .unwrap_or(STDIN_WRITE_POLL);
+                if cancel.is_some() {
+                    wait = wait.min(STDIN_WRITE_POLL);
+                }
+                wait.max(Duration::from_millis(1))
+            }
+        };
+        match rx.recv_timeout(wait) {
+            Ok((handle, result, _)) if abort_started.is_none() => {
+                return (Some(handle), BoundedWrite::Finished(result));
+            }
+            // Every chunk landed before cancellation took effect: the stream is still clean.
+            Ok((handle, Ok(()), _)) => return (Some(handle), BoundedWrite::Finished(Ok(()))),
+            Ok((_, Err(_), sent)) => {
+                return (
+                    None,
+                    BoundedWrite::Aborted {
+                        sent,
+                        cancelled: is_cancelled(cancel),
+                    },
+                );
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if abort_started.is_some_and(|start| start.elapsed() >= STDIN_WRITE_CANCEL_GRACE)
+                {
+                    return (
+                        None,
+                        BoundedWrite::Aborted {
+                            sent: sent_bytes.load(Ordering::Acquire),
+                            cancelled: is_cancelled(cancel),
+                        },
+                    );
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return (
+                    None,
+                    BoundedWrite::Aborted {
+                        sent: sent_bytes.load(Ordering::Acquire),
+                        cancelled: is_cancelled(cancel),
+                    },
+                );
+            }
+        }
+    }
+}
+
 /// Writes `input` to the session's stdin and returns the output offset captured right before the
 /// write (the `wait_for` stale-output boundary).
 ///
 /// A fire-and-forget writer (no output ticket) can own stdin while its `WriteFile` blocks, so this
 /// never blocks on that mutex: it polls on contention with neither the output nor the sessions lock
-/// held. With `budget = Some((deadline, cap_ms))`, contention past `deadline` fails as busy without
-/// sending; an uncontended stdin is always written, even at the deadline.
+/// held. With `budget = Some((deadline, cap_ms))` (or a `cancel` flag), contention past `deadline`
+/// fails as busy without sending; an uncontended stdin is always written, even at the deadline.
+/// A write that then blocks on a full pipe is aborted at the deadline/cancellation instead of
+/// ignoring it (#167): the stdin guard is released and the stream is marked failed, so later
+/// writes fail fast rather than interleaving with the abandoned bytes.
 fn write_session_input(
     id: &str,
     input: &str,
@@ -464,14 +610,43 @@ fn write_session_input(
         if state.close_reason.is_closed() {
             return Err(state.close_reason.error_message(id));
         }
-        if let Some(writer) = writer {
-            let handle = writer
-                .as_ref()
-                .ok_or_else(|| format!("session '{id}' stdin is closed"))?;
+        if let Some(mut writer) = writer {
+            if let Some(err) = state.stdin_error.clone() {
+                return Err(err);
+            }
+            if writer.is_none() {
+                return Err(format!("session '{id}' stdin is closed"));
+            }
             let cursor = state.end_offset();
             drop(state);
-            // Once WriteFile starts the input cannot be retracted.
-            runner_win::write_all_handle(handle, input.as_bytes())?;
+            if budget.is_none() && cancel.is_none() {
+                // Fire-and-forget keeps the historical fully blocking write; `kill` terminates
+                // the job to unblock it.
+                let handle = writer.as_ref().expect("stdin handle checked above");
+                runner_win::write_all_handle(handle, input.as_bytes())?;
+            } else {
+                let handle = writer.take().expect("stdin handle checked above");
+                let deadline = budget.map(|(deadline, _)| deadline);
+                let (reaped, outcome) =
+                    write_all_handle_bounded(handle, input.as_bytes(), deadline, cancel);
+                match outcome {
+                    BoundedWrite::Finished(Ok(())) => *writer = reaped,
+                    BoundedWrite::Finished(Err(err)) => {
+                        *writer = reaped;
+                        return Err(err);
+                    }
+                    BoundedWrite::Aborted { sent, cancelled } => {
+                        let msg = stdin_after_abort(id, input.len(), sent);
+                        lock_unpoisoned(&shared.0).stdin_error = Some(msg);
+                        return Err(if cancelled {
+                            "session request cancelled".to_string()
+                        } else {
+                            let cap_ms = budget.map(|(_, cap_ms)| cap_ms).unwrap_or_default();
+                            write_timeout(id, cap_ms, input.len(), sent)
+                        });
+                    }
+                }
+            }
             return Ok(cursor);
         }
         let mut retry = Duration::from_millis(5);
@@ -520,6 +695,13 @@ fn is_loopback_port_listening(port: u16, probe_timeout: Duration) -> bool {
     let addr_v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
     TcpStream::connect_timeout(&addr_v4, probe_timeout).is_ok()
         || TcpStream::connect_timeout(&addr_v6, probe_timeout).is_ok()
+}
+
+fn unknown_session(id: &str) -> String {
+    format!(
+        "unknown session '{id}'. Sessions do not survive a fastsh server restart. \
+         Use session(action: list) to check current IDs before starting work again."
+    )
 }
 
 impl SessionManager {
@@ -962,7 +1144,7 @@ impl SessionManager {
             let guard = lock_unpoisoned(&self.sessions);
             let sess = guard
                 .get(id)
-                .ok_or_else(|| format!("unknown session '{id}'"))?;
+                .ok_or_else(|| unknown_session(id))?;
             sess.shared.clone()
         };
 
@@ -1082,7 +1264,7 @@ impl SessionManager {
             let guard = lock_unpoisoned(&self.sessions);
             let sess = guard
                 .get(id)
-                .ok_or_else(|| format!("unknown session '{id}'"))?;
+                .ok_or_else(|| unknown_session(id))?;
             (sess.stdin_write.clone(), sess.shared.clone())
         };
 
@@ -1179,7 +1361,7 @@ impl SessionManager {
             let mut guard = lock_unpoisoned(&self.sessions);
             guard
                 .remove(id)
-                .ok_or_else(|| format!("unknown session '{id}'"))?
+                .ok_or_else(|| unknown_session(id))?
         };
 
         let pid = sess.pid;
@@ -2177,6 +2359,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unknown_session_explains_server_lifetime_and_recovery() {
+        let mgr = SessionManager::new();
+        for result in [
+            mgr.read_opts("s25", None, None, None),
+            mgr.write("s25", "hello"),
+            mgr.kill("s25"),
+        ] {
+            let message = result.unwrap_err();
+            assert!(message.starts_with("unknown session 's25'"));
+            assert!(message.contains("server restart"));
+            assert!(message.contains("action: list"));
+        }
+        assert!(mgr.list().unwrap().contains("no active sessions"));
+    }
+
+    #[test]
     fn session_start_wait_for_banner_and_kill_work() {
         let mgr = SessionManager::new();
         let out = mgr
@@ -2235,6 +2433,49 @@ mod tests {
         );
         let write_res = writer_handle.join().unwrap();
         assert!(write_res.is_err(), "expected blocked write to fail once killed");
+    }
+
+    #[test]
+    fn oversized_write_to_non_reading_child_times_out_without_wedging_stdin_or_kill() {
+        let mgr = Arc::new(SessionManager::new());
+        let started = mgr
+            .start_with_root_opts("cmd /c ping -n 60 127.0.0.1 >nul", None, None, None, Some(200))
+            .expect("start non-reading child");
+        let id = started.split_whitespace().nth(1).unwrap().to_string();
+
+        // Regression control: a small write that fits the pipe buffer still succeeds as before.
+        let t_small = Instant::now();
+        mgr.write(&id, "echo SMALL_STILL_OK\r\n")
+            .expect("small write must still succeed");
+        assert!(
+            t_small.elapsed() < Duration::from_secs(2),
+            "small write took {:?}",
+            t_small.elapsed()
+        );
+
+        // #167: a write larger than the 64 KiB stdin pipe buffer to a child that never reads
+        // stdin must be bounded by timeout_ms instead of blocking in WriteFile forever.
+        let big = "x".repeat(200 * 1024);
+        let t0 = Instant::now();
+        let err = mgr
+            .write_opts(&id, &big, Some(2_000), None, Some(2_000))
+            .expect_err("oversized write to a non-reading child must time out");
+        let elapsed = t0.elapsed();
+        assert!(elapsed < Duration::from_secs(5), "write was not bounded: {elapsed:?}");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+
+        // The stdin guard was released and the stream is marked failed: the next write errors
+        // promptly instead of blocking behind the abandoned writer.
+        let t1 = Instant::now();
+        let next = mgr.write(&id, "echo AFTER_TIMEOUT\r\n");
+        assert!(next.is_err(), "write after a timed-out write must fail fast: {next:?}");
+        assert!(t1.elapsed() < Duration::from_secs(2), "next write wedged for {:?}", t1.elapsed());
+
+        // Kill must still terminate the child tree (and unblock any abandoned writer) promptly.
+        let t2 = Instant::now();
+        let killed = mgr.kill(&id).expect("kill after timed-out write");
+        assert!(killed.contains("killed"));
+        assert!(t2.elapsed() < Duration::from_secs(3), "kill took {:?}", t2.elapsed());
     }
 
     #[test]

@@ -2493,7 +2493,7 @@ fn format_exact_read_overflow(
     let spill_footer = spill_footer_for_hint(hint);
     let mut reserve = spill_footer.len() + 140;
 
-    for _ in 0..2 {
+    for _ in 0..3 {
         let body_cap = budget.saturating_sub(reserve);
         if body_cap < 24 {
             break;
@@ -2506,7 +2506,14 @@ fn format_exact_read_overflow(
             match (kind, single_file) {
                 (ExactReadKind::Cat, Some(file)) if kept > 0 => {
                     let target = shell_quote_slice_target(file, kept + 1, total_lines);
-                    format!("[truncated at L{kept}/{total_lines} — continue: slice {target}]")
+                    let mut marker = format!("[truncated at L{kept}/{total_lines} — continue: slice {target}]");
+                    if let Some(hint) = crate::output_summary::summarize_omitted_code_outline(
+                        &lines[kept..], file, kept + 1, (budget / 5).min(420),
+                    ) {
+                        marker.push('\n');
+                        marker.push_str(&hint);
+                    }
+                    marker
                 }
                 (ExactReadKind::Diff, _) => {
                     let mut rem_files: Vec<&str> = Vec::new();
@@ -3132,6 +3139,14 @@ pub fn format_budgeted_batch_measured(
         jobs.iter()
             .enumerate()
             .map(|(i, job)| {
+                if compact && jobs.len() > 1
+                    && matches!(batch.results.get(i), Some(Ok(run)) if run.exit_code == 0 && !run.timed_out && run.stderr.is_empty())
+                {
+                    return match &job.id {
+                        Some(id) => format!("=== [{} · {id}]\n", i + 1),
+                        None => format!("=== [{}]\n", i + 1),
+                    };
+                }
                 let short_cmd = truncate_cmd_header(&job.cmd, limit);
                 match &job.id {
                     Some(id) => format!("=== [{} · {id}] {short_cmd}\n", i + 1),
@@ -3146,7 +3161,7 @@ pub fn format_budgeted_batch_measured(
         let codec = codecs.get(idx).unwrap_or(&OutputCodec::Auto);
         match res {
             Ok(run) => {
-                let failed = run.exit_code != 0 || run.timed_out;
+                let failed = crate::metrics::is_mcp_failure(&jobs[idx].cmd, run);
                 if failed {
                     error_count += 1;
                 }
@@ -3497,6 +3512,22 @@ mod tests {
             after_any: vec![],
             reserve_output_bytes: None,
         }
+    }
+
+    #[test]
+    fn compact_headers_keep_ids_and_real_errors() {
+        let mut first = mk_job("echo alpha");
+        first.id = Some("alpha".into());
+        let jobs = [first, mk_job("false && rg foo")];
+        let mut failure = mk_run("");
+        failure.exit_code = 1;
+        let batch = BatchOutput {
+            results: vec![Ok(mk_run("alpha\n")), Ok(failure)],
+            total_elapsed_ms: 1,
+        };
+        let out = format_budgeted_batch(&batch, &jobs, 8800, true);
+        assert!(out.starts_with("=== [1 · alpha]\nalpha\n\n=== [2] false && rg foo\n"), "{out}");
+        assert!(out.contains("1 of 2 failed"), "{out}");
     }
 
     #[test]

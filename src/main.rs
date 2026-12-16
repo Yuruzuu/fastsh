@@ -10,6 +10,7 @@ mod hash_ops;
 mod install;
 mod metrics;
 mod output;
+mod output_summary;
 mod runner_win;
 mod session;
 mod shell;
@@ -461,7 +462,7 @@ impl FastshMcp {
                     &measured,
                 );
                 self.metrics_writer.record(ev);
-                if out.exit_code != 0 {
+                if metrics::is_mcp_failure(&args.cmd, &out) {
                     Ok(CallToolResult::error(vec![ContentBlock::text(measured.text)]))
                 } else {
                     Ok(CallToolResult::success(vec![ContentBlock::text(measured.text)]))
@@ -570,8 +571,8 @@ impl FastshMcp {
         let ev = metrics::build_batch_event(&client, "batch", &jobs, &batch_out, &measured);
         self.metrics_writer.record(ev);
         let all_failed = !batch_out.results.is_empty()
-            && batch_out.results.iter().all(|r| match r {
-                Ok(o) => o.exit_code != 0,
+            && batch_out.results.iter().zip(&jobs).all(|(r, job)| match r {
+                Ok(o) => metrics::is_mcp_failure(&job.cmd, o),
                 Err(_) => true,
             });
         if all_failed {
@@ -1803,6 +1804,27 @@ mod tests {
         let _ = std::fs::remove_file(&metrics_file);
         let _ = std::fs::remove_file(metrics_file.with_extension("jsonl.lock"));
         (resps, recorded)
+    }
+
+    #[tokio::test]
+    async fn mcp_distinguishes_no_match_from_command_failure() {
+        let msgs = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"echo a | rg z"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"echo a | rg '('"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run_batch","arguments":{"cmds":["test a = b","echo a | grep z"]}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"run_batch","arguments":{"cmds":["false","test a = b"]}}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"run_batch","arguments":{"cmds":["false","echo a | rg '('"]}}}"#,
+        ];
+        let (responses, _) = run_mcp_client_attribution_test("no_match", &msgs).await;
+        for (response, error) in responses[1..].iter().zip([false, true, false, false, true]) {
+            assert_eq!(response["result"]["isError"], error, "{response}");
+        }
+        let body = |i: usize| responses[i]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(body(1).contains("exit 1"));
+        assert!(!body(3).contains("failed"));
+        assert!(body(4).contains("1 of 2 failed"));
     }
 
     #[tokio::test]

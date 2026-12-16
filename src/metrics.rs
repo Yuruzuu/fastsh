@@ -2695,6 +2695,12 @@ pub(crate) fn is_command_failure(cmd: &str, out: &RunOutput) -> bool {
     true
 }
 
+/// A short circuit may have skipped the final search. Keep ambiguous exits as errors.
+pub(crate) fn is_mcp_failure(cmd: &str, out: &RunOutput) -> bool {
+    is_command_failure(cmd, out)
+        || (out.exit_code == 1 && (cmd.contains("&&") || cmd.contains("||")))
+}
+
 pub fn build_run_event(
     client: &str,
     tool: &str,

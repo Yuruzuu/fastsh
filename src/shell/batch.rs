@@ -305,7 +305,10 @@ pub async fn run_batch_with_opts_cancel(
             let mut dep_allowed_files: Vec<PathBuf> = Vec::new();
             let mut skip_reason: Option<String> = None;
             let has_after_any = !job.after_any.is_empty();
-            let job_cancel = if has_after_any {
+            // fail_fast cancels only jobs that are still waiting. Once a job
+            // starts its command it uses the outer cancel handle, so a sibling
+            // failure cannot kill it mid-run (issue #163).
+            let wait_cancel = if has_after_any {
                 cancel.clone()
             } else if fail_fast {
                 Some(batch_cancel.clone())
@@ -344,7 +347,7 @@ pub async fn run_batch_with_opts_cancel(
                         skip_reason = Some("skipped: fail_fast aborted batch".to_string());
                         break;
                     }
-                    if let Some(ref c) = job_cancel {
+                    if let Some(ref c) = wait_cancel {
                         tokio::select! {
                             _ = notified => {}
                             _ = c.cancelled() => {
@@ -391,7 +394,7 @@ pub async fn run_batch_with_opts_cancel(
                         root,
                         if dep_env.is_empty() { None } else { Some(&dep_env) },
                         dep_allowed_files,
-                        job_cancel.clone(),
+                        cancel.clone(),
                     )
                     .await
                     .map_err(|e| e.to_string())

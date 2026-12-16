@@ -1254,7 +1254,7 @@ pub(crate) enum PipeSink {
     Capped {
         buf: Vec<u8>,
         max_bytes: usize,
-        truncated: bool,
+        dropped: usize,
     },
     Stream(StreamChunkCb),
 }
@@ -1264,7 +1264,7 @@ impl PipeSink {
         Self::Capped {
             buf: Vec::new(),
             max_bytes,
-            truncated: false,
+            dropped: 0,
         }
     }
 
@@ -1280,16 +1280,14 @@ impl PipeSink {
             Self::Capped {
                 buf,
                 max_bytes,
-                truncated,
+                dropped,
             } => {
                 if buf.len() < *max_bytes {
                     let take = chunk.len().min(*max_bytes - buf.len());
                     buf.extend_from_slice(&chunk[..take]);
-                    if take < chunk.len() {
-                        *truncated = true;
-                    }
+                    *dropped += chunk.len() - take;
                 } else {
-                    *truncated = true;
+                    *dropped += chunk.len();
                 }
             }
             Self::Stream(cb) => cb(chunk),
@@ -1298,10 +1296,12 @@ impl PipeSink {
 
     pub(crate) fn take_bytes(&mut self) -> Vec<u8> {
         match self {
-            Self::Capped { buf, truncated, .. } => {
+            Self::Capped { buf, dropped, .. } => {
                 let mut out = std::mem::take(buf);
-                if *truncated {
+                if *dropped > 0 {
+                    let before = out.len();
                     trim_truncated_utf8_tail(&mut out);
+                    *dropped += before - out.len();
                 }
                 out
             }
@@ -1309,12 +1309,17 @@ impl PipeSink {
         }
     }
 
+    /// Bytes discarded by a bounded capture (0 for streaming sinks).
+    pub(crate) fn take_dropped(&self) -> usize {
+        match self {
+            Self::Capped { dropped, .. } => *dropped,
+            Self::Stream(_) => 0,
+        }
+    }
+
     #[cfg(test)]
     fn was_truncated(&self) -> bool {
-        match self {
-            Self::Capped { truncated, .. } => *truncated,
-            Self::Stream(_) => false,
-        }
+        self.take_dropped() > 0
     }
 }
 
@@ -2100,9 +2105,22 @@ fn run_external_with_cap<R: Read + Send + 'static>(
     // Detach stdin_thread so an unclosed upstream pipe never deadlocks after child exit/timeout.
     drop(stdin_thread);
 
+    let stdout = stdout_sink.take_bytes();
+    let mut stderr = stderr_sink.take_bytes();
+    let dropped = stdout_sink.take_dropped() + stderr_sink.take_dropped();
+    if dropped > 0 {
+        if !stderr.is_empty() && !stderr.ends_with(b"\n") {
+            stderr.push(b'\n');
+        }
+        stderr.extend_from_slice(
+            format!("[fastsh: {dropped} bytes dropped at the {max_pipe_bytes} byte capture cap]\n")
+                .as_bytes(),
+        );
+    }
+
     Ok(ExternalResult {
-        stdout: stdout_sink.take_bytes(),
-        stderr: stderr_sink.take_bytes(),
+        stdout,
+        stderr,
         exit_code: outcome.exit_code,
         reaped_helpers: outcome.reaped_helpers,
         timed_out: outcome.timed_out,
@@ -2513,7 +2531,16 @@ mod tests {
         assert_eq!(res.exit_code, 0);
         assert!(!res.timed_out);
         assert_eq!(res.stdout.len(), 2048);
-        assert_eq!(res.stderr.len(), 2048);
+        // A bounded capture is never silent: stderr keeps the first 2048 bytes
+        // and ends with the truncation notice.
+        assert!(res.stderr.len() > 2048);
+        let stderr_text = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr_text.contains("[fastsh: ")
+                && stderr_text.contains("bytes dropped at the 2048 byte capture cap"),
+            "stderr tail: {}",
+            &stderr_text[stderr_text.len().saturating_sub(160)..]
+        );
 
         let mut sink = PipeSink::capped(8);
         sink.push(b"12345");
@@ -2521,6 +2548,7 @@ mod tests {
         sink.push(b"67890");
         assert!(sink.was_truncated());
         assert_eq!(sink.take_bytes(), b"12345678");
+        assert_eq!(sink.take_dropped(), 2);
 
         // External PipeSink also trims an incomplete trailing UTF-8 sequence when truncated.
         let mut utf8_sink = PipeSink::capped(3);

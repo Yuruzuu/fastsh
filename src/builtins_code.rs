@@ -2870,7 +2870,7 @@ pub(crate) fn strip_rust_visibility(s: &str) -> &str {
     s
 }
 
-fn has_outline_rules(ext: &str) -> bool {
+pub(crate) fn has_outline_rules(ext: &str) -> bool {
     matches!(
         ext,
         "rs" | "py"
@@ -3359,7 +3359,7 @@ pub(crate) fn run_outline_sync(
                 no_ignore: false,
                 max_depth: None,
                 globs: &[],
-                types: &[],
+                types: &crate::shell::search::FileTypes::Builtin(Vec::new()),
             };
             let outcome = match WorkspaceWalk::collect_files(&walk_cfg, ctx, true, false) {
                 Ok(o) => o,
@@ -3558,6 +3558,59 @@ const SLICE_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
+/// Resolve only requested line boundaries on the already decoded text. Sort
+/// endpoint requests, not the output, so ranges can overlap and repeat.
+fn numeric_windows<'a>(text: &'a str, ranges: &[(usize, usize)]) -> (usize, Vec<&'a str>) {
+    let mut edges = Vec::with_capacity(ranges.len() * 2);
+    for (i, &(start, end)) in ranges.iter().enumerate() {
+        edges.push((start - 1, i * 2));
+        edges.push((end, i * 2 + 1));
+    }
+    edges.sort_unstable();
+    let mut offsets = vec![text.len(); edges.len()];
+    let mut breaks = memchr::memchr_iter(b'\n', text.as_bytes());
+    let (mut line, mut offset) = (0, 0);
+    for (want, slot) in edges {
+        while line < want {
+            let Some(pos) = breaks.next() else {
+                offset = text.len();
+                break;
+            };
+            line += 1;
+            offset = pos + 1;
+        }
+        offsets[slot] = offset;
+    }
+    let total = line + breaks.count() + usize::from(!text.is_empty() && !text.ends_with('\n'));
+    let windows = offsets.as_chunks::<2>().0.iter().map(|&[start, end]| &text[start..end]).collect();
+    (total, windows)
+}
+
+fn render_slice<'a>(
+    out: &mut String,
+    file: &str,
+    (start, end): (usize, usize),
+    total: usize,
+    show_nums: bool,
+    lines: impl Iterator<Item = &'a str>,
+) {
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    if start > total {
+        let _ = writeln!(out, "==> {file}:{start}-{end} (of {total}, past EOF) <==");
+        return;
+    }
+    let _ = writeln!(out, "==> {file}:{start}-{} (of {total}) <==", end.min(total));
+    for (idx, raw) in lines.enumerate() {
+        if show_nums {
+            let _ = write!(out, "{}: ", start + idx);
+        }
+        out.push_str(raw.trim_end_matches('\r'));
+        out.push('\n');
+    }
+}
+
 pub(crate) fn run_slice_sync(
     args: &[String],
     cwd: &Path,
@@ -3626,52 +3679,37 @@ pub(crate) fn run_slice_sync(
                     crate::encoding::decode_bytes_smart(&bytes, ctx.fallback_preference(), true);
                 ctx.record_lossy_replacements(decoded.invalid_sequences);
                 let text = decoded.text;
-                let lines: Vec<&str> = text.lines().collect();
-                let resolved_ranges: Vec<(usize, usize)> = match target.selectors {
-                    crate::slice_symbol::SliceSelectors::Ranges(r) => r,
+                match target.selectors {
+                    crate::slice_symbol::SliceSelectors::Ranges(ranges) => {
+                        let (total, windows) = numeric_windows(&text, &ranges);
+                        for (range, window) in ranges.into_iter().zip(windows) {
+                            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                                return (124, String::new(), String::new());
+                            }
+                            render_slice(&mut out, file_str, range, total, show_nums, window.lines());
+                        }
+                    }
                     crate::slice_symbol::SliceSelectors::Symbols(syms) => {
+                        let lines: Vec<_> = text.lines().collect();
                         let Some(groups) = crate::slice_symbol::resolve_symbols(
                             &lines, file_str, &syms, &ctx.stats.abort_flag,
                         ) else {
                             return (124, String::new(), String::new());
                         };
-                        let mut found = Vec::new();
                         for (sym, ranges) in syms.into_iter().zip(groups) {
                             if ranges.is_empty() {
                                 err.push_str(&format!(
                                     "slice: symbol '{sym}' not found in {file_str} (try `outline {file_str}`)\n"
                                 ));
                                 code = 1;
-                            } else {
-                                found.extend(ranges);
                             }
-                        }
-                        found
-                    }
-                };
-                for (start_l, end_l) in resolved_ranges {
-                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-                        return (124, String::new(), String::new());
-                    }
-                    if !out.is_empty() {
-                        out.push('\n');
-                    }
-                    if lines.is_empty() || start_l > lines.len() {
-                        out.push_str(&format!(
-                            "==> {file_str}:{start_l}-{end_l} (of {}, past EOF) <==\n",
-                            lines.len()
-                        ));
-                        continue;
-                    }
-                    let s = start_l;
-                    let e = end_l.min(lines.len());
-                    out.push_str(&format!("==> {file_str}:{s}-{e} (of {}) <==\n", lines.len()));
-                    for lnum in s..=e {
-                        let line = lines[lnum - 1].trim_end_matches('\r');
-                        if show_nums {
-                            out.push_str(&format!("{lnum}: {line}\n"));
-                        } else {
-                            out.push_str(&format!("{line}\n"));
+                            for (start, end) in ranges {
+                                if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                                    return (124, String::new(), String::new());
+                                }
+                                render_slice(&mut out, file_str, (start, end), lines.len(), show_nums,
+                                    lines[start - 1..end].iter().copied());
+                            }
                         }
                     }
                 }
@@ -4050,6 +4088,20 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn numeric_windows_match_standard_line_slices() {
+        let ranges = [(3, 5), (1, 1), (2, usize::MAX), (1, 3), (3, 5), (usize::MAX, usize::MAX)];
+        for text in ["", "\r", "\n", "a\n\n", "a\r\n\r\n😊", "1\n2\n3\n4\n5\n6", "\u{feff}a\r\nä\n"] {
+            let reference: Vec<_> = text.lines().collect();
+            let (total, windows) = numeric_windows(text, &ranges);
+            assert_eq!(total, reference.len());
+            for ((start, end), window) in ranges.into_iter().zip(windows) {
+                assert_eq!(window.lines().collect::<Vec<_>>(),
+                    &reference[(start - 1).min(total)..end.min(total)]);
+            }
+        }
     }
 
     #[tokio::test]

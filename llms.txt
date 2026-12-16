@@ -29,9 +29,12 @@
 - `run_batch(cmds? | jobs?, cwd?, timeout_ms?, max_concurrency?, max_output_bytes?, compact?, verbatim?, fail_fast?)`: Parallel or DAG batch (`8,800 B` proportional cap; optional per-job `reserve_output_bytes`)
 - `session(action: start|read|write|kill|list, id?, cmd?, cwd?, input?, wait_ms?, wait_for?, timeout_ms?)`: Persistent servers/REPLs
 
-Use `verbatim: true` for literal output, overriding `compact` and per-job reservations. A zero byte cap disables truncation.
+Use `verbatim: true` for literal output, overriding `compact` and per-job reservations. A zero response cap disables preview trimming. The 16 MiB capture limit still applies. With `compact: true`, use job IDs to label short success headers.
 
 ## Built-Ins & Env Vars
+
+- `rg -n` keeps line numbers in pipes and redirects. `-x` matches whole lines, `-M 200` limits long lines and `--type-add 'server:*.server.luau' -t server` selects a custom type.
+- An ordinary search miss keeps exit 1 without an MCP error. Strict `after` dependencies still require exit 0.
 
 - Built-ins: `rg`, `grep`, `fd`, `find`, `ls`, `cat`, `head`, `tail`, `outline`, `slice`, `wc`, `nl`, `diff`, `stat`, `du`, `date`, `hostname`, `whoami`, `printenv`, `time`, `awk`, `jq`, `sed`, `iconv`, `md5sum`, `sha1sum`, `sha256sum`, `sha384sum`, `sha512sum`, `sort`, `uniq`, `cut`, `tr`, `tee`, `xargs`, `fold`, `compact`, `printf`, `echo`, `cd`, `pwd`, `mkdir`, `rm`, `cp`, `mv`, `touch`, `basename`, `dirname`, `realpath`, `which`, `env`, `export`, `unset`, `set`, `shopt`, `sleep`, `test`, `[`, `true`, `false`, `:`, `exit`, `fetch`, `websearch`
 - `slice FILE:1-5,10-20` reads several ranges from one decoded file. `slice FILE#name,other` estimates definition blocks (up to 200 lines per match). Use `du -sh DIR` to total a tree in one pass.

@@ -5395,7 +5395,7 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
     let stats_outer = stats.clone();
     let cancel_outer = cancel.clone();
     let mut exec_handle =
-        tokio::task::spawn_blocking(move || -> anyhow::Result<(i32, Vec<u8>, Vec<u8>)> {
+        tokio::task::spawn_blocking(move || -> anyhow::Result<(i32, Vec<u8>, Vec<u8>, usize)> {
             let local = tokio::task::LocalSet::new();
             handle.block_on(local.run_until(async move {
                 let mut custom_commands =
@@ -5436,6 +5436,13 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
                 };
                 let (stdout_r, stdout_w) = pipe();
                 let (stderr_r, stderr_w) = pipe();
+                // A pipeline stage and the final capture both use OsPipe. Keep a
+                // duplicate only for commands that may need rg's display default.
+                if ast_info.has_dynamic_command || ast_info.used_builtins.contains("rg") {
+                    if let ShellPipeWriter::OsPipe(writer) = &stdout_w {
+                        *stats_for_thread.display_pipe.lock() = Some(writer.try_clone()?);
+                    }
+                }
 
                 let stdout_handle =
                     pipe_to_capped_vec_handle(stdout_r, runner_win::MAX_PIPE_CAPTURE_BYTES);
@@ -5543,6 +5550,8 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
                 } else {
                     exec_fut.await
                 };
+                // Release the duplicate before waiting for EOF on the capture.
+                stats_for_thread.display_pipe.lock().take();
                 if let Some(bt) = bg_grace_task {
                     bt.abort();
                 }
@@ -5585,10 +5594,10 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
                         || is_user_cancel
                         || stats_for_thread.timed_out.load(Ordering::Relaxed)
                         || stats_for_thread.abort_flag.load(Ordering::Relaxed));
-                let (stdout, stderr) = if aborted {
+                let (stdout, stderr, dropped) = if aborted {
                     let mut stdout_handle = stdout_handle;
                     let mut stderr_handle = stderr_handle;
-                    let out_b = match tokio::time::timeout(
+                    let (out_b, out_dropped) = match tokio::time::timeout(
                         Duration::from_millis(60),
                         &mut stdout_handle,
                     )
@@ -5597,10 +5606,10 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
                         Ok(res) => res.unwrap_or_default(),
                         Err(_) => {
                             stdout_handle.abort();
-                            Vec::new()
+                            (Vec::new(), 0)
                         }
                     };
-                    let err_b = match tokio::time::timeout(
+                    let (err_b, err_dropped) = match tokio::time::timeout(
                         Duration::from_millis(60),
                         &mut stderr_handle,
                     )
@@ -5609,27 +5618,26 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
                         Ok(res) => res.unwrap_or_default(),
                         Err(_) => {
                             stderr_handle.abort();
-                            Vec::new()
+                            (Vec::new(), 0)
                         }
                     };
-                    (out_b, err_b)
+                    (out_b, err_b, out_dropped + err_dropped)
                 } else {
-                    (
-                        stdout_handle.await.unwrap_or_default(),
-                        stderr_handle.await.unwrap_or_default(),
-                    )
+                    let (out_b, out_dropped) = stdout_handle.await.unwrap_or_default();
+                    let (err_b, err_dropped) = stderr_handle.await.unwrap_or_default();
+                    (out_b, err_b, out_dropped + err_dropped)
                 };
-                Ok((exit_code, stdout, stderr))
+                Ok((exit_code, stdout, stderr, dropped))
             }))
         });
 
-    let (exit_code, stdout_bytes, stderr_bytes, watchdog_timed_out) =
+    let (exit_code, stdout_bytes, stderr_bytes, capture_dropped, watchdog_timed_out) =
         if timeout_ms.is_none() && cancel_outer.is_none() {
-            let (code, out, err) = exec_handle.await??;
-            (code, out, err, None)
+            let (code, out, err, dropped) = exec_handle.await??;
+            (code, out, err, dropped, None)
         } else {
             type ExecJoinResult =
-                Result<anyhow::Result<(i32, Vec<u8>, Vec<u8>)>, tokio::task::JoinError>;
+                Result<anyhow::Result<(i32, Vec<u8>, Vec<u8>, usize)>, tokio::task::JoinError>;
             enum RaceOutcome {
                 Done(ExecJoinResult),
                 Cancelled,
@@ -5674,13 +5682,14 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
                     124,
                     Vec::new(),
                     WATCHDOG_STDERR_MARKER.as_bytes().to_vec(),
+                    0,
                     Some(timed_out),
                 )
             };
             match outcome {
                 RaceOutcome::Done(res) => {
-                    let (code, out, err) = res??;
-                    (code, out, err, None)
+                    let (code, out, err, dropped) = res??;
+                    (code, out, err, dropped, None)
                 }
                 RaceOutcome::Cancelled => {
                     match tokio::time::timeout(
@@ -5690,8 +5699,8 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
                     .await
                     {
                         Ok(res) => {
-                            let (code, out, err) = res??;
-                            (code, out, err, None)
+                            let (code, out, err, dropped) = res??;
+                            (code, out, err, dropped, None)
                         }
                         Err(_) => fire_watchdog(exec_handle, false),
                     }
@@ -5712,6 +5721,11 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
         .record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
     let stdout = dec_out.text;
     let mut stderr = dec_err.text;
+    append_capture_notice(
+        &mut stderr,
+        capture_dropped,
+        runner_win::MAX_PIPE_CAPTURE_BYTES,
+    );
     crate::encoding::append_lossy_encoding_warning(
         &mut stderr,
         stats.lossy_replacements.load(Ordering::Relaxed),
@@ -5771,13 +5785,13 @@ fn sync_live_env_var(env_vars: &mut HashMap<OsString, OsString>, name: &str) {
 }
 
 /// Bounded capture writer mirroring `runner_win::PipeSink::capped`: retains the
-/// first `cap` bytes and silently discards the rest, always reporting full
-/// consumption so `pipe_to` keeps draining the OS pipe to EOF (no writer
-/// deadlock, no spurious `BrokenPipe`).
+/// first `cap` bytes and discards the rest, always reporting full consumption so
+/// `pipe_to` keeps draining the OS pipe to EOF (no writer deadlock, no spurious
+/// `BrokenPipe`). `dropped` counts discarded bytes so truncation can be surfaced.
 struct CappedWriter {
     buf: Vec<u8>,
     cap: usize,
-    truncated: bool,
+    dropped: usize,
 }
 
 impl CappedWriter {
@@ -5785,15 +5799,17 @@ impl CappedWriter {
         Self {
             buf: Vec::new(),
             cap,
-            truncated: false,
+            dropped: 0,
         }
     }
 
-    fn into_vec(mut self) -> Vec<u8> {
-        if self.truncated {
+    fn into_parts(mut self) -> (Vec<u8>, usize) {
+        if self.dropped > 0 {
+            let before = self.buf.len();
             runner_win::trim_truncated_utf8_tail(&mut self.buf);
+            self.dropped += before - self.buf.len();
         }
-        self.buf
+        (self.buf, self.dropped)
     }
 }
 
@@ -5804,9 +5820,7 @@ impl std::io::Write for CappedWriter {
         } else {
             0
         };
-        if take < data.len() {
-            self.truncated = true;
-        }
+        self.dropped += data.len() - take;
         self.buf.extend_from_slice(&data[..take]);
         Ok(data.len())
     }
@@ -5816,14 +5830,28 @@ impl std::io::Write for CappedWriter {
     }
 }
 
+/// Appends an explicit marker when a bounded capture discarded bytes, so a cut
+/// stream is never mistaken for a complete one.
+fn append_capture_notice(stderr: &mut String, dropped: usize, cap: usize) {
+    if dropped == 0 {
+        return;
+    }
+    if !stderr.is_empty() && !stderr.ends_with('\n') {
+        stderr.push('\n');
+    }
+    stderr.push_str(&format!(
+        "[fastsh: {dropped} bytes dropped at the {cap} byte capture cap]\n"
+    ));
+}
+
 fn pipe_to_capped_vec_handle(
     reader: ShellPipeReader,
     cap: usize,
-) -> tokio::task::JoinHandle<Vec<u8>> {
+) -> tokio::task::JoinHandle<(Vec<u8>, usize)> {
     tokio::task::spawn_blocking(move || {
         let mut writer = CappedWriter::new(cap);
         let _ = reader.pipe_to(&mut writer);
-        writer.into_vec()
+        writer.into_parts()
     })
 }
 
@@ -5853,18 +5881,18 @@ where
         let t_out = s.spawn(move || {
             let mut writer = CappedWriter::new(runner_win::MAX_PIPE_CAPTURE_BYTES);
             let _ = out_r.pipe_to(&mut writer);
-            writer.into_vec()
+            writer.into_parts()
         });
         let t_err = s.spawn(move || {
             let mut writer = CappedWriter::new(runner_win::MAX_PIPE_CAPTURE_BYTES);
             let _ = err_r.pipe_to(&mut writer);
-            writer.into_vec()
+            writer.into_parts()
         });
         let code = f(stdin, &mut out_w, &mut err_w);
         drop(out_w);
         drop(err_w);
-        let out_bytes = t_out.join().unwrap_or_default();
-        let err_bytes = t_err.join().unwrap_or_default();
+        let (out_bytes, out_dropped) = t_out.join().unwrap_or_default();
+        let (err_bytes, err_dropped) = t_err.join().unwrap_or_default();
         let pref = ctx.fallback_preference();
         let (dec_out, raw_bin) = crate::encoding::decode_vec_smart_preserving_binary(
             out_bytes,
@@ -5875,7 +5903,13 @@ where
         ctx.stats.meta.lock().raw_stdout_bytes = raw_bin;
         let dec_err = crate::encoding::decode_vec_smart(err_bytes, pref, true);
         ctx.record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
-        (code, dec_out.text, dec_err.text)
+        let mut err_text = dec_err.text;
+        append_capture_notice(
+            &mut err_text,
+            out_dropped + err_dropped,
+            runner_win::MAX_PIPE_CAPTURE_BYTES,
+        );
+        (code, dec_out.text, err_text)
     })
 }
 
@@ -5957,40 +5991,47 @@ mod tests {
     use super::*;
     use std::io::Write as _;
 
-    fn capped_bytes(cap: usize, chunks: &[&[u8]]) -> (Vec<u8>, Vec<usize>) {
+    fn capped_bytes(cap: usize, chunks: &[&[u8]]) -> (Vec<u8>, Vec<usize>, usize) {
         let mut writer = CappedWriter::new(cap);
         let mut written = Vec::new();
         for chunk in chunks {
             written.push(writer.write(chunk).unwrap());
         }
-        (writer.into_vec(), written)
+        let (bytes, dropped) = writer.into_parts();
+        (bytes, written, dropped)
     }
 
     #[test]
     fn capped_writer_exact_cap_and_bytes_intact() {
-        let (bytes, written) = capped_bytes(8, &[b"1234", b"5678"]);
+        let (bytes, written, dropped) = capped_bytes(8, &[b"1234", b"5678"]);
         assert_eq!(bytes.as_slice(), b"12345678");
         assert_eq!(written, [4, 4]);
+        assert_eq!(dropped, 0);
 
-        let (bytes, _) = capped_bytes(16, &["héllo".as_bytes()]);
+        let (bytes, _, dropped) = capped_bytes(16, &["héllo".as_bytes()]);
         assert_eq!(bytes.as_slice(), "héllo".as_bytes());
+        assert_eq!(dropped, 0);
     }
 
     #[test]
     fn capped_writer_discards_excess_but_always_reports_full_consumption() {
-        let (bytes, written) = capped_bytes(8, &[b"1234567890ab", b"cd", b"ef"]);
+        let (bytes, written, dropped) = capped_bytes(8, &[b"1234567890ab", b"cd", b"ef"]);
         assert_eq!(bytes.as_slice(), b"12345678");
         assert_eq!(written, [12, 2, 2]);
+        assert_eq!(dropped, 8);
 
-        let (bytes, written) = capped_bytes(0, &[b"abc"]);
+        let (bytes, written, dropped) = capped_bytes(0, &[b"abc"]);
         assert!(bytes.is_empty());
         assert_eq!(written, [3]);
+        assert_eq!(dropped, 3);
     }
 
     #[test]
     fn capped_writer_trims_incomplete_utf8_tail_only_when_truncated() {
-        let (bytes, _) = capped_bytes(3, &["a日".as_bytes()]);
+        let (bytes, _, dropped) = capped_bytes(3, &["a日".as_bytes()]);
         assert_eq!(bytes.as_slice(), b"a");
+        // 1 byte past the cap plus the 2-byte incomplete UTF-8 tail.
+        assert_eq!(dropped, 3);
         let decoded = crate::encoding::decode_vec_smart(
             bytes,
             crate::encoding::FallbackPreference::Explicit(encoding_rs::SHIFT_JIS),
@@ -5999,14 +6040,52 @@ mod tests {
         assert_eq!(decoded.text, "a");
         assert_eq!(decoded.invalid_sequences, 0);
 
-        let (bytes, _) = capped_bytes(16, &[&[b'a', 0xE6, 0x97]]);
+        let (bytes, _, _) = capped_bytes(16, &[&[b'a', 0xE6, 0x97]]);
         assert_eq!(bytes.as_slice(), [b'a', 0xE6, 0x97].as_slice());
 
-        let (bytes, _) = capped_bytes(2, &[&[0x8A, 0x6D, 0xFF]]);
+        let (bytes, _, _) = capped_bytes(2, &[&[0x8A, 0x6D, 0xFF]]);
         assert_eq!(bytes.as_slice(), [0x8A, 0x6D].as_slice());
 
-        let (bytes, _) = capped_bytes(16, &[&[0xFF, b'a']]);
+        let (bytes, _, _) = capped_bytes(16, &[&[0xFF, b'a']]);
         assert_eq!(bytes.as_slice(), [0xFF, b'a'].as_slice());
+    }
+
+    #[test]
+    fn capture_notice_is_explicit_and_absent_without_dropped_bytes() {
+        let mut clean = "ok\n".to_string();
+        append_capture_notice(&mut clean, 0, 16);
+        assert_eq!(clean, "ok\n");
+
+        let mut cut = "partial".to_string();
+        append_capture_notice(&mut cut, 42, 16);
+        assert_eq!(
+            cut,
+            "partial\n[fastsh: 42 bytes dropped at the 16 byte capture cap]\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn final_capture_over_cap_reports_truncation_on_stderr() {
+        let base = std::env::temp_dir().join(format!("fastsh_cap_notice_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("big.txt"), vec![b'a'; 18_000_000]).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        let res = run_command("cat big.txt; echo END", Some(&cwd), Some(60_000))
+            .await
+            .unwrap();
+        assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
+        assert_eq!(res.stdout.len(), runner_win::MAX_PIPE_CAPTURE_BYTES);
+        assert!(
+            res.stderr.contains("[fastsh: ")
+                && res.stderr.contains("bytes dropped at the")
+                && res.stderr.contains("capture cap]"),
+            "truncation must be reported, stderr: {:?}",
+            res.stderr
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn plain_ctx(root: Option<PathBuf>) -> ExecCtx {

@@ -69,13 +69,21 @@ Use `outline src/main.rs` to find definitions, then read only the lines you need
 | `slice src/main.rs:1-8,20-25` | Returns both ranges in order after decoding the file once. |
 | `slice src/main.rs#slim_schema,main` | Finds matching declarations and estimates their boundaries, up to 200 lines per match. |
 | `slice 'README.md#Security Boundaries & Opt-Outs'` | Reads a Markdown section through its subsections, ignoring headings inside fenced code. |
-| `du -sh src` or `du -d 1 src` | Counts each file once and tracks only the directories needed for display. |
+| `rg -x 'TODO' src` | Matches a whole line. Use `-M 200` to omit long matching and context lines while preserving the match count. |
+| `rg --type-add 'server:*.server.luau' -t server --files .` | Lists only server scripts. |
+| `du -sh src` or `du -d 1 src` | Counts each file once. An unreadable entry produces an error and leaves the readable totals available. |
 
 Symbol lookup uses language-specific rules. Complex declarations and unusual indentation can affect the result. Use explicit ranges when you need exact boundaries. A missing symbol reports an error while keeping the other matches.
 
+When piping or redirecting `rg`, use `-n` to keep line numbers. For example, `rg -n TODO src | head -20` keeps source locations. Without the numbers, `rg -o TODO notes.txt | sort | uniq -c` counts identical matches together.
+
+A search with no matches keeps exit code 1 without raising an MCP error. A dependent job using `after` still requires exit code 0. With `fail_fast` enabled, commands already running can finish.
+
+With `compact: true`, successful jobs in a multi-command batch use short headers. Give jobs IDs when the output alone would be hard to identify. When a `cat` preview of a single source file is cut short, the response can list declarations from later lines.
+
 For MCP batches, set `reserve_output_bytes` on a job to give its output priority within the shared cap. Other jobs still get a preview when space allows. Fast successful commands omit routine timing in MCP replies. The CLI still prints timings.
 
-To preserve captured stdout, including ANSI escapes, blank lines and trailing spaces, pass `{"cmd":"cat src/main.rs","verbatim":true,"max_output_bytes":0}` to `run`. In `run_batch`, literal output separates jobs by number and optional ID. Errors and stderr have explicit markers. Literal mode overrides `compact` and skips summaries and per-job reservations. A nonzero cap applies to the whole transcript and spills excess output to a file.
+To preserve captured stdout, including ANSI escapes, blank lines and trailing spaces, pass `{"cmd":"cat src/main.rs","verbatim":true,"max_output_bytes":0}` to `run`. In `run_batch`, literal output separates jobs by number and optional ID. Errors and stderr have explicit markers. Literal mode overrides `compact` and skips summaries and per-job reservations. A nonzero cap applies to the whole transcript and spills excess output to a file. Even with `max_output_bytes: 0`, the 16 MiB capture limit still applies. A dropped-byte warning means the missing data was never captured.
 
 - **Smart web & output distillation (`< 8.8 KB` inline):** Instead of dumping `150 KB` HTML pages or build logs into context — or spilling past Antigravity's `10 KB` inline cutoff — `fastsh` distills output into a compact line-numbered structural map (`L...`) and caches web pages locally for 1 hour so agents retrieve exact answers via `--query`, `--section`, `--find`, or `--lines A-B` in milliseconds.
 

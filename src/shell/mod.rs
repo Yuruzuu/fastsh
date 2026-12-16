@@ -87,6 +87,7 @@ pub(crate) struct ExecMeta {
 
 #[derive(Debug, Default)]
 pub struct ExecStats {
+    pub(crate) display_pipe: parking_lot::Mutex<Option<std::io::PipeWriter>>,
     pub used_builtin: AtomicBool,
     pub used_external: AtomicBool,
     pub reaped_helpers: AtomicUsize,
@@ -4496,6 +4497,64 @@ mod tests {
         let r3 = res[3].as_ref().unwrap();
         assert_eq!(r3.exit_code, 0, "after_any cleanup must run under fail_fast: {r3:?}");
         assert!(r3.stdout.contains("cleanup_ran"));
+    }
+
+    #[tokio::test]
+    async fn batch_fail_fast_lets_running_jobs_finish() {
+        // Issue #163: fail_fast must only skip jobs that have not started yet.
+        // Job 1 is already running when job 2 fails; it must finish with its
+        // output instead of being cancelled (exit 124 / no SLOW_DONE).
+        let jobs = vec![
+            BatchJob {
+                id: None,
+                cmd: "sleep 1; echo SLOW_DONE".into(),
+                cwd: None,
+                timeout_ms: Some(10_000),
+                after: vec![],
+                after_any: vec![],
+                reserve_output_bytes: None,
+            },
+            BatchJob {
+                id: None,
+                cmd: "false".into(),
+                cwd: None,
+                timeout_ms: Some(10_000),
+                after: vec![],
+                after_any: vec![],
+                reserve_output_bytes: None,
+            },
+            BatchJob {
+                id: None,
+                cmd: "echo quick".into(),
+                cwd: None,
+                timeout_ms: Some(10_000),
+                after: vec![],
+                after_any: vec![],
+                reserve_output_bytes: None,
+            },
+        ];
+        // Two permits: jobs 1 and 2 start, job 3 is still waiting when job 2 fails.
+        let out = run_batch_with_opts(jobs, Some(2), None, true).await;
+
+        let slow = out.results[0]
+            .as_ref()
+            .expect("running job must not be cancelled by fail_fast");
+        assert_eq!(
+            slow.exit_code, 0,
+            "running job was killed by fail_fast: {slow:?}"
+        );
+        assert!(
+            slow.stdout.contains("SLOW_DONE"),
+            "running job lost its output: {slow:?}"
+        );
+        assert_eq!(out.results[1].as_ref().unwrap().exit_code, 1);
+        match &out.results[2] {
+            Ok(r) => assert_eq!(r.exit_code, 0, "queued job ran and failed: {r:?}"),
+            Err(e) => assert!(
+                e.contains("skipped: fail_fast aborted batch"),
+                "unexpected error for unstarted job: {e}"
+            ),
+        }
     }
 
     #[tokio::test]
