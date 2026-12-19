@@ -1115,7 +1115,7 @@ pub(crate) fn split_for_bm25(text: &str, chunks: &[Chunk]) -> Vec<Chunk> {
             let sub_len = i.saturating_sub(sub_start) + 1;
             let is_blank = !in_fence && line.trim().is_empty();
             let at_eof = i + 1 == segs.len();
-            if (is_blank && sub_len >= 16) || sub_len >= 35 || at_eof {
+            if !in_fence && ((is_blank && sub_len >= 16) || sub_len >= 35) || at_eof {
                 let end_i = i + 1;
                 let bs = offsets[sub_start];
                 let be = offsets[end_i];
@@ -1301,6 +1301,229 @@ fn find_chunk_breadcrumb(chunks: &[Chunk], line_1based: usize) -> Option<&str> {
     } else {
         None
     }
+}
+
+/// Extra bytes a query window may spend (within remaining hard budget) to finish a fenced code
+/// sample instead of cutting inside an open fence.
+const FENCE_CLOSE_SLACK: usize = 1_500;
+
+fn line_span_bytes(lines: &[&str], lo: usize, hi: usize) -> usize {
+    if lines.is_empty() || hi < lo || lo >= lines.len() {
+        return 0;
+    }
+    let end = hi.min(lines.len() - 1);
+    lines[lo..=end].iter().map(|l| l.len() + 1).sum()
+}
+
+fn fence_is_closed(text: &str) -> bool {
+    let mut ft = FenceTracker::default();
+    for line in text.lines() {
+        ft.feed_line(line);
+    }
+    ft.closing_fence().is_none()
+}
+
+/// Ensures `lo..=hi` neither starts nor ends inside an open fenced code block:
+/// - If `lo` lies inside a fence opened earlier at `open_lo < lo`, snaps `lo` back to `open_lo`.
+/// - If `hi` lies inside an open fence, extends `hi` through the closing fence when the span fits
+///   within `min(target_bytes + FENCE_CLOSE_SLACK, hard_cap_bytes)`; otherwise backs `hi` up to
+///   the line before the fence opener (`open_i - 1`), or returns `None` when the window is
+///   entirely inside an unclosable fence.
+fn settle_fence_bounds(
+    lines: &[&str],
+    mut lo: usize,
+    mut hi: usize,
+    target_bytes: usize,
+    hard_cap_bytes: usize,
+) -> Option<(usize, usize)> {
+    if lines.is_empty() || hi < lo || lo >= lines.len() || hard_cap_bytes == 0 {
+        return None;
+    }
+    hi = hi.min(lines.len() - 1);
+    let room = target_bytes
+        .saturating_add(FENCE_CLOSE_SLACK)
+        .min(hard_cap_bytes);
+
+    let mut ft = FenceTracker::default();
+    let mut open_at: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate().take(hi + 1) {
+        let was_open = ft.closing_fence().is_some();
+        ft.feed_line(line);
+        let is_open = ft.closing_fence().is_some();
+        if !was_open && is_open {
+            open_at = Some(i);
+        } else if was_open && !is_open {
+            open_at = None;
+        }
+        if i + 1 == lo {
+            lo = open_at.unwrap_or(lo);
+        }
+    }
+
+    if ft.closing_fence().is_none() {
+        while line_span_bytes(lines, lo, hi) > hard_cap_bytes && hi > lo {
+            // Do not step `hi` backward into a closed fence.
+            hi -= 1;
+            let sub: String = lines[lo..=hi].join("\n");
+            if !fence_is_closed(&sub) {
+                // Step back to before that fence's opener.
+                let mut f2 = FenceTracker::default();
+                let mut inner_open = None;
+                for (k, &l) in lines[lo..=hi].iter().enumerate() {
+                    let w = f2.closing_fence().is_some();
+                    f2.feed_line(l);
+                    let cur = f2.closing_fence().is_some();
+                    if !w && cur {
+                        inner_open = Some(lo + k);
+                    } else if w && !cur {
+                        inner_open = None;
+                    }
+                }
+                match inner_open {
+                    Some(op) if op > lo => hi = op - 1,
+                    _ => return None,
+                }
+            }
+        }
+        return (line_span_bytes(lines, lo, hi) <= hard_cap_bytes).then_some((lo, hi));
+    }
+
+    let open_i = open_at?;
+    if open_i < lo {
+        lo = open_i;
+    }
+    let mut scan = ft;
+    let mut close_at = None;
+    for (j, line) in lines.iter().enumerate().skip(hi + 1) {
+        scan.feed_line(line);
+        if scan.closing_fence().is_none() {
+            close_at = Some(j);
+            break;
+        }
+        if line_span_bytes(lines, lo, j) > room {
+            break;
+        }
+    }
+    if close_at.is_some_and(|end| line_span_bytes(lines, lo, end) <= room) {
+        return close_at.map(|end| (lo, end));
+    }
+    if open_i <= lo {
+        return None;
+    }
+    hi = open_i - 1;
+    while line_span_bytes(lines, lo, hi) > hard_cap_bytes && hi > lo {
+        hi -= 1;
+    }
+    if hi < lo || line_span_bytes(lines, lo, hi) > hard_cap_bytes {
+        None
+    } else {
+        Some((lo, hi))
+    }
+}
+
+/// Paragraph-aware window centered on the best matching line of `raw`, guaranteed UTF-8 and
+/// code-fence safe without ever cutting inside an open fenced code block.
+fn centered_snippet_with_bounds(
+    raw: &str,
+    terms: &[String],
+    q_low: &str,
+    target_bytes: usize,
+    hard_cap_bytes: usize,
+) -> (String, usize, usize) {
+    let max_bytes = target_bytes.min(hard_cap_bytes);
+    if max_bytes == 0 {
+        return (String::new(), 0, 0);
+    }
+    let lines: Vec<&str> = raw.lines().collect();
+    if lines.is_empty() {
+        return (String::new(), 0, 0);
+    }
+    if raw.len() <= max_bytes && fence_is_closed(raw) {
+        return (raw.to_string(), 0, lines.len().saturating_sub(1));
+    }
+    let lowers: Vec<String> = lines.iter().map(|l| l.to_lowercase()).collect();
+    let mut base = vec![0i64; lines.len()];
+    for (i, low) in lowers.iter().enumerate() {
+        let mut score = 0i64;
+        for t in terms {
+            if low.contains(t.as_str()) {
+                score += 3;
+            }
+        }
+        if q_low.len() >= 3 && low.contains(q_low) {
+            score += 5;
+        }
+        base[i] = score;
+    }
+    let any_match = base.iter().any(|&s| s > 0);
+    let mut best = 0usize;
+    let mut best_score = i64::MIN;
+    for i in 0..lines.len() {
+        if any_match && base[i] == 0 {
+            continue;
+        }
+        let lo = i.saturating_sub(3);
+        let hi = (i + 3).min(lines.len() - 1);
+        let score: i64 = base[lo..=hi].iter().sum();
+        if score > best_score {
+            best_score = score;
+            best = i;
+        }
+    }
+    let mut lo = best;
+    let mut hi = best;
+    while lo > 0 && !lines[lo - 1].trim().is_empty() {
+        lo -= 1;
+    }
+    while hi + 1 < lines.len() && !lines[hi + 1].trim().is_empty() {
+        hi += 1;
+    }
+    let mut size: usize = lines[lo..=hi].iter().map(|l| l.len() + 1).sum();
+    let mut expand_before = lo > 0;
+    while size < max_bytes {
+        if expand_before && lo > 0 {
+            lo -= 1;
+            size += lines[lo].len() + 1;
+        } else if hi + 1 < lines.len() {
+            hi += 1;
+            size += lines[hi].len() + 1;
+        } else if lo > 0 {
+            lo -= 1;
+            size += lines[lo].len() + 1;
+        } else {
+            break;
+        }
+        expand_before = !expand_before;
+    }
+    while size > max_bytes && (hi > best || lo < best) {
+        if hi.saturating_sub(best) >= best.saturating_sub(lo) && hi > best {
+            size = size.saturating_sub(lines[hi].len() + 1);
+            hi -= 1;
+        } else if lo < best {
+            size = size.saturating_sub(lines[lo].len() + 1);
+            lo += 1;
+        } else {
+            size = size.saturating_sub(lines[hi].len() + 1);
+            hi -= 1;
+        }
+    }
+    let Some((lo, hi)) = settle_fence_bounds(&lines, lo, hi, max_bytes, hard_cap_bytes) else {
+        return (String::new(), 0, 0);
+    };
+    let window = lines[lo..=hi].join("\n");
+    debug_assert!(fence_is_closed(&window));
+    (window, lo, hi)
+}
+
+#[cfg(test)]
+fn centered_snippet(
+    raw: &str,
+    terms: &[String],
+    q_low: &str,
+    target_bytes: usize,
+    hard_cap_bytes: usize,
+) -> String {
+    centered_snippet_with_bounds(raw, terms, q_low, target_bytes, hard_cap_bytes).0
 }
 
 #[derive(Debug, Clone)]
@@ -1588,35 +1811,69 @@ pub(crate) fn extract_query_chunks_with_structure(
     let mut excluded = HashSet::new();
     let mut out = String::new();
     let per_hit_fallback_cap = body_budget.max(180);
+    let mut emitted_hits = 0usize;
 
-    for (pos, &idx) in chosen_indices.iter().enumerate() {
-        if pos > 0 {
-            out.push_str("\n---\n");
-        }
+    for &idx in &chosen_indices {
+        let sep = if emitted_hits > 0 { "\n---\n" } else { "" };
         let c = &sub_chunks[idx];
-        excluded.insert(c.start_line);
-        let s = c.start_line + line_offset;
-        let e = c.end_line + line_offset;
+        let raw_slice_full = &text[c.byte_start..c.byte_end];
+        let trimmed_lead_lines = raw_slice_full
+            .len()
+            .saturating_sub(raw_slice_full.trim_start().len());
+        let leading_newlines = raw_slice_full[..trimmed_lead_lines]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count();
+        let raw_slice = raw_slice_full.trim();
+        let est_s = c.start_line + line_offset;
+        let est_e = c.end_line + line_offset;
+        let est_tag_len = if c.breadcrumb.is_empty() {
+            format!("[in: L{est_s}-{est_e}]\n").len() + 4
+        } else {
+            format!("[in: {} (L{est_s}-{est_e})]\n", c.breadcrumb).len() + 4
+        };
+        let overhead = out.len() + sep.len() + est_tag_len;
+        let avail = eff_budget
+            .saturating_sub(overhead + jump_str.len() + 32)
+            .min(per_hit_fallback_cap);
+        let hard_cap = eff_budget.saturating_sub(overhead + 1);
+        if avail == 0 || hard_cap == 0 {
+            break;
+        }
+        let (snippet, rel_lo, rel_hi) =
+            centered_snippet_with_bounds(raw_slice, &terms, &q_low, avail, hard_cap);
+        if snippet.trim().is_empty() {
+            continue;
+        }
+        let s = c.start_line + leading_newlines + rel_lo + line_offset;
+        let e = c.start_line + leading_newlines + rel_hi + line_offset;
         let tag = if c.breadcrumb.is_empty() {
             format!("[in: L{s}-{e}]\n")
         } else {
             format!("[in: {} (L{s}-{e})]\n", c.breadcrumb)
         };
-        let raw_slice = text[c.byte_start..c.byte_end].trim();
-        let avail = eff_budget
-            .saturating_sub(out.len() + tag.len() + jump_str.len() + 32)
-            .min(per_hit_fallback_cap);
-        if avail == 0 {
-            break;
-        }
+        excluded.insert(c.start_line);
+        out.push_str(sep);
         out.push_str(&tag);
-        let snippet = if raw_slice.len() <= avail {
-            output::fit_utf8_fence_safe(raw_slice, avail, output::CutMode::Head)
-        } else {
-            truncate_utf8_fence_safe(raw_slice, avail)
-        };
-        out.push_str(&snippet);
+        out.push_str(snippet.trim_end_matches('\n'));
         out.push('\n');
+        emitted_hits += 1;
+    }
+
+    if emitted_hits == 0 {
+        let digest = smart_digest_with_structure(
+            text,
+            eff_budget,
+            kind_hint,
+            line_offset,
+            jump_hint,
+            structure,
+        );
+        return if budget_bytes > 0 && digest.len() > budget_bytes {
+            truncate_utf8_fence_safe(&digest, budget_bytes)
+        } else {
+            digest
+        };
     }
 
     let rem_space = eff_budget.saturating_sub(out.len() + jump_str.len() + 8);
@@ -3006,6 +3263,18 @@ fn pick_jump_target(
     (Some((start + line_offset, end + line_offset)), None)
 }
 
+/// Returns how far `lead` covers `text` in source bytes (stopping before any synthetic fence closer).
+fn lead_covered_end(text: &str, lead: &str) -> usize {
+    let start = text.len() - text.trim_start().len();
+    let source = text.as_bytes().get(start..).unwrap_or(&[]);
+    let lead_bytes = lead.as_bytes();
+    let mut i = 0usize;
+    while i < source.len() && i < lead_bytes.len() && source[i] == lead_bytes[i] {
+        i += 1;
+    }
+    start + i
+}
+
 /// Content-aware budget-adaptive digest (Zoom 0..3) strictly bounded by `budget_bytes`.
 pub fn smart_digest(
     text: &str,
@@ -3244,15 +3513,20 @@ fn smart_digest_with_policy_and_structure(
             log_policy,
         ),
         DocKind::Markdown | DocKind::Code | DocKind::Diff => {
-            let lead_budget = ((budget_bytes * 36) / 100).min(5_500);
-            let mut lead_source_end = text.len();
-            let mut map_start_idx = 0usize;
-            if let Some(second) = chunks.get(1) {
-                lead_source_end = second.byte_start;
-                map_start_idx = 1;
+            // 70% of an 8,800 B budget reaches the 5,500 B ceiling from byte 0 so a short badge
+            // block before the second heading cannot hide the opening code sample.
+            let lead_budget = ((budget_bytes * 70) / 100).min(5_500);
+            let lead = truncate_utf8_fence_safe(text.trim_start(), lead_budget);
+            let lead_source_end = lead_covered_end(text, &lead);
+            let mut map_start_idx = chunks
+                .iter()
+                .position(|c| c.byte_end > lead_source_end)
+                .unwrap_or(chunks.len());
+            if map_start_idx < chunks.len() && chunks[map_start_idx].is_boilerplate {
+                while map_start_idx > 0 && chunks[map_start_idx - 1].is_boilerplate {
+                    map_start_idx -= 1;
+                }
             }
-            let lead_raw = text[..lead_source_end].trim();
-            let lead = truncate_utf8_fence_safe(lead_raw, lead_budget);
             let lead_end_line = lead.lines().count().max(1);
             let (z1_range, z1_sec) =
                 pick_jump_target(chunks, map_start_idx, lead_end_line, total_lines, line_offset);
@@ -3671,7 +3945,11 @@ mod tests {
         let jump_part = out.split("[jump:").nth(1).expect("expected [jump: line");
         assert!(!jump_part.contains("--lines 1-"), "jump should not target L1 title: {jump_part}");
         assert!(!jump_part.contains("--section \"Struct String\""), "jump should not target top title: {jump_part}");
-        assert!(jump_part.contains("--section \"Implementations\""), "expected body jump target: {jump_part}");
+        assert!(
+            jump_part.contains("--section \"Examples\"")
+                || jump_part.contains("--section \"Implementations\""),
+            "expected a body section after the lead: {jump_part}"
+        );
 
         // Check BM25 breadcrumbs on deep headings with links
         let q = extract_query_chunks(&doc, "panics method_050", 2_000, Some("md"), 0, &JumpHint::None);
@@ -3932,5 +4210,70 @@ mod tests {
             out.contains("Target Section") && out.contains("needle_alpha_token"),
             "sparse BM25 missed target chunk: {out}"
         );
+    }
+
+    #[test]
+    fn digest_lead_includes_code_past_the_second_heading() {
+        let mut doc = String::from(
+            "# Title\n\nbadge badges badges\n\n## Overview\n\nShort overview before the sample.\n\n",
+        );
+        while doc.len() < 3_800 {
+            doc.push_str("padding keeps the sample past the old 36 percent lead.\n");
+        }
+        doc.push_str("```rust\nfn echo() { TcpListener::bind(\"127.0.0.1:8080\"); }\n```\n\n");
+        while doc.len() < 9_200 {
+            doc.push_str(
+                "## Later section\n\nThis section is only a map entry after the lead.\n\n",
+            );
+        }
+        let out = smart_digest(&doc, 8_800, Some("md"), 0, &JumpHint::None);
+        let sample = out
+            .find("TcpListener::bind")
+            .unwrap_or_else(|| panic!("missing opening sample:\n{out}"));
+        let map_at = out.find("--- map").unwrap_or(out.len());
+        assert!(
+            sample < map_at,
+            "sample landed in the map instead of the lead:\n{out}"
+        );
+        assert!(out.contains("Later section"), "{out}");
+    }
+
+    #[test]
+    fn centered_snippet_and_query_chunks_never_cut_inside_open_fences() {
+        let mut raw =
+            String::from("intro paragraph without the keyword.\n\n```rust\nfn main() {\n");
+        raw.push_str("    let listener = TcpListener::bind(\"127.0.0.1:8080\");\n");
+        for i in 0..24 {
+            raw.push_str(&format!("    let step_{i} = {i};\n"));
+        }
+        raw.push_str("    socket.write_all(&buf);\n}\n```\n");
+        let terms = vec!["tcplistener".to_string()];
+        let out = centered_snippet(&raw, &terms, "tcplistener", 180, 1_500);
+        assert!(fence_is_closed(&out), "{out}");
+        assert!(out.contains("```rust"), "lost fence opener:\n{out}");
+        assert!(
+            out.contains("write_all"),
+            "fence should extend through the closer:\n{out}"
+        );
+
+        let mut huge =
+            String::from("intro paragraph with tcplistener mention.\n\n```rust\nfn main() {\n");
+        huge.push_str("    let listener = TcpListener::bind(\"127.0.0.1:8080\");\n");
+        for i in 0..200 {
+            huge.push_str(&format!("    let padding_{i} = {i};\n"));
+        }
+        huge.push_str("    socket.write_all(&buf);\n}\n```\n");
+        let dropped = centered_snippet(&huge, &terms, "tcplistener", 180, 600);
+        assert!(fence_is_closed(&dropped), "{dropped}");
+        assert!(
+            !dropped.contains("fn main()"),
+            "unclosable fence should be dropped before opener rather than cut mid-block:\n{dropped}"
+        );
+
+        // End-to-end query extraction under a tight total budget must never cut mid-fence.
+        let full_doc = format!("# Networking\n\n## Server\n{huge}\n## Notes\nPlain tcplistener note.\n");
+        let q_out = extract_query_chunks(&full_doc, "tcplistener", 500, Some("md"), 0, &JumpHint::None);
+        assert!(q_out.len() <= 500, "{}", q_out.len());
+        assert!(fence_is_closed(&q_out), "unclosed fence in query output:\n{q_out}");
     }
 }

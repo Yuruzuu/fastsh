@@ -1130,7 +1130,7 @@
         <div class="hero-label" data-i18n="hero.moneySaved">Money saved</div>
         <div class="hero-value" id="heroMoney">~$0.00</div>
         <div class="hero-sub-1">
-          <span id="heroMoneyPrefix">~0 tok · </span>
+          <span id="heroMoneyPrefix">~0 est. tok · </span>
           <button type="button" class="inline-trigger" id="estTrigger">Gemini ▾</button>
         </div>
 
@@ -1146,7 +1146,8 @@
             <div class="est-meas-row"><span data-i18n="est.measWeb">Web trimmed</span><span id="estMeasWeb">—</span></div>
             <div class="est-meas-row"><span data-i18n="est.measTurns">Turns avoided</span><span id="estMeasTurns">—</span></div>
             <div class="est-meas-row"><span data-i18n="est.measBuiltin">Built-in jobs</span><span id="estMeasBuiltin">—</span></div>
-            <div class="est-meas-row"><span data-i18n="est.measMapped">Tokens priced at a preset rate</span><span id="estMeasMapped">—</span></div>
+            <div class="est-meas-row"><span data-i18n="est.measCancelled">Cancelled requests</span><span id="estMeasCancelled">—</span></div>
+            <div class="est-meas-row"><span data-i18n="est.measMapped">Est. tokens priced at preset rate</span><span id="estMeasMapped">—</span></div>
           </div>
           <div class="preset-grid" id="presetGrid"></div>
           <div class="est-fields">
@@ -1324,9 +1325,9 @@
       "hero.timeSub": "{turns} · {builtin} built-in",
       "hero.timeTip": "Est. ({spawnMs}ms/spawn · {turnS}s/turn)",
       "hero.moneySaved": "Money saved",
-      "hero.moneyPrefix": "~{tok} tok · ",
-      "hero.moneyTipTurns": "Est. @ ${rate}/M · {trimmed} trimmed + {turnTok} turn tok ({turnKTok}K/turn)",
-      "hero.moneyTipTrim": "Est. @ ${rate}/M · {trimmed} trimmed tok",
+      "hero.moneyPrefix": "~{tok} est. tok · ",
+      "hero.moneyTipTurns": "Est. @ ${rate}/M · {trimmed} est. trimmed + {turnTok} est. turn tok ({turnKTok}K/turn)",
+      "hero.moneyTipTrim": "Est. @ ${rate}/M · {trimmed} est. trimmed tok",
       "hero.contextSaved": "Context saved",
       "hero.compBreakdown": "Context compression breakdown",
       "hero.ctxSub": "{bytes} trimmed",
@@ -1347,7 +1348,8 @@
       "est.measWeb": "Web trimmed",
       "est.measTurns": "Turns avoided",
       "est.measBuiltin": "Built-in jobs",
-      "est.measMapped": "Tokens priced at a preset rate",
+      "est.measCancelled": "Cancelled requests",
+      "est.measMapped": "Est. tokens priced at preset rate",
       "est.shellBpt": "Shell bytes / tok",
       "est.webBpt": "Web bytes / tok",
       "est.rateTip": "Assumed $ per million input tokens. Preset prices are placeholders, not your plan's billing rate.",
@@ -1382,6 +1384,7 @@
       "trace.detailCmds": "{total} ({builtin} built-in, {external} external)",
       "trace.detailWeb": "{hits} ({cached} cached)",
       "trace.detailFail": "{failed} failed, {timedOut} timed out",
+      "trace.detailCancelled": "request cancelled",
       "trace.detailOk": "succeeded",
       "trace.detailSpilled": "output spilled to file",
       "trace.detailHostSpill": "exceeded 10 KB host inline threshold",
@@ -1500,7 +1503,7 @@
       "hero.timeSub": "{turns} · ビルトイン {builtin} 件",
       "hero.timeTip": "推定 ({spawnMs}ms/起動 · {turnS}秒/ターン)",
       "hero.moneySaved": "節約コスト",
-      "hero.moneyPrefix": "約 {tok} tok · ",
+      "hero.moneyPrefix": "推定 約 {tok} tok · ",
       "hero.moneyTipTurns": "推定 @ ${rate}/M · 圧縮 {trimmed} + ターン削減 {turnTok} tok ({turnKTok}K/ターン)",
       "hero.moneyTipTrim": "推定 @ ${rate}/M · 圧縮 {trimmed} tok",
       "hero.contextSaved": "コンテキスト削減",
@@ -1523,7 +1526,8 @@
       "est.measWeb": "Web圧縮",
       "est.measTurns": "削減ターン",
       "est.measBuiltin": "内蔵ジョブ",
-      "est.measMapped": "プリセット単価適用率",
+      "est.measCancelled": "キャンセル要求",
+      "est.measMapped": "プリセット単価適用の推定トークン比",
       "est.shellBpt": "シェル B / tok",
       "est.webBpt": "Web B / tok",
       "est.rateTip": "入力100万トークンあたりの仮定単価。プリセット価格は目安であり契約単価ではありません。",
@@ -1558,6 +1562,7 @@
       "trace.detailCmds": "{total} (ビルトイン {builtin}, 外部 {external})",
       "trace.detailWeb": "{hits} (キャッシュ {cached})",
       "trace.detailFail": "失敗 {failed} 件, タイムアウト {timedOut} 件",
+      "trace.detailCancelled": "リクエストキャンセル",
       "trace.detailOk": "成功",
       "trace.detailSpilled": "出力を一時ファイルへ退避",
       "trace.detailHostSpill": "10 KB インライン上限を超過",
@@ -1670,7 +1675,7 @@
       "hero.timeSub": "{turns} · {builtin} 次内置",
       "hero.timeTip": "估算 ({spawnMs}ms/启动 · {turnS}s/轮)",
       "hero.moneySaved": "节省费用",
-      "hero.moneyPrefix": "约 {tok} tok · ",
+      "hero.moneyPrefix": "估算约 {tok} tok · ",
       "hero.moneyTipTurns": "估算 @ ${rate}/M · 压缩 {trimmed} + 省轮 {turnTok} tok ({turnKTok}K/轮)",
       "hero.moneyTipTrim": "估算 @ ${rate}/M · 压缩 {trimmed} tok",
       "hero.contextSaved": "上下文压缩",
@@ -1693,7 +1698,8 @@
       "est.measWeb": "网页压缩",
       "est.measTurns": "减少轮次",
       "est.measBuiltin": "内置任务",
-      "est.measMapped": "按预设费率计价占比",
+      "est.measCancelled": "已取消请求",
+      "est.measMapped": "按预设费率计价的估算 token 占比",
       "est.shellBpt": "Shell 字节 / tok",
       "est.webBpt": "网页字节 / tok",
       "est.rateTip": "每百万输入 token 的假设单价。预设价格仅为参考，并非您的实际账单费率。",
@@ -1728,6 +1734,7 @@
       "trace.detailCmds": "{total} ({builtin} 内置, {external} 外部)",
       "trace.detailWeb": "{hits} ({cached} 命中缓存)",
       "trace.detailFail": "{failed} 失败, {timedOut} 超时",
+      "trace.detailCancelled": "请求已取消",
       "trace.detailOk": "成功",
       "trace.detailSpilled": "输出已写入临时文件",
       "trace.detailHostSpill": "超过 10 KB 内联阈值",
@@ -2776,9 +2783,10 @@
         failed: ev.failed || 0,
         timedOut: ev.timed_out || 0
       }));
-    } else {
+    } else if (!ev.cancelled) {
       parts.push(tr("trace.detailOk"));
     }
+    if (ev.cancelled) parts.push(tr("trace.detailCancelled"));
     if (ev.spilled) parts.push(tr("trace.detailSpilled"));
     if (ev.host_spill_risk) parts.push(tr("trace.detailHostSpill"));
     if (ev.slowest_op) parts.push(tr("trace.detailSlowest", { op: ev.slowest_op, ms: fmtMs(ev.slowest_ms || ev.ms) }));
@@ -2815,7 +2823,7 @@
       const id = dupIdx === 0 ? baseId : `${baseId}#${dupIdx}`;
       const isOpen = st.expandedTrace.has(id);
       const hasIssue = (ev.failed || 0) > 0 || (ev.timed_out || 0) > 0;
-      const dotCls = hasIssue ? "dot-err" : ev.host_spill_risk ? "dot-warn" : "dot-live";
+      const dotCls = hasIssue ? "dot-err" : (ev.cancelled || ev.host_spill_risk) ? "dot-warn" : "dot-live";
       return `
         <tr class="hair-row-click" data-trace-id="${esc(id)}">
           <td><span class="status-inline"><span class="dot ${dotCls}"></span><span>${esc(fmtAgo(ev.ts, snap.now_ms))}</span></span></td>
@@ -3128,6 +3136,7 @@
     $("estMeasWeb").textContent = fmtBytes(t.web_trimmed_b);
     $("estMeasTurns").textContent = fmtInt(t.turns_avoided);
     $("estMeasBuiltin").textContent = fmtInt(t.builtin_jobs);
+    $("estMeasCancelled").textContent = fmtInt(t.cancelled);
     $("estMeasMapped").textContent = liveEst ? `${Math.round((Number(liveEst.mappedShare) || 0) * 100)}%` : "—";
   }
 

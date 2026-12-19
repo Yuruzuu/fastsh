@@ -20,7 +20,8 @@ use super::fence::{
     blocked_root_err, canonicalize_clean, check_path_within_clean_root, check_path_within_root,
     is_null_device, is_reparse_or_symlink, normalize_lexical_components, path_starts_with_ci,
     paths_equal_ci, raw_implies_dir_target, raw_trailing_dot_or_space_component, resolve_arg_path,
-    validate_safe_write_path_components, ExecCtx, PathAccess,
+    resolve_safe_write_target, validate_safe_write_path_components, DirTargetPolicy, ExecCtx,
+    NullDevicePolicy, PathAccess, ResolvedWriteTarget,
 };
 use super::ExecStats;
 
@@ -2203,9 +2204,26 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         );
     }
     let wants_dir = raw_implies_dir_target(&dst_raw);
-    let dst = match ctx.resolve_path(cwd, &dst_raw, PathAccess::Write) {
-        Ok(p) => p,
-        Err(msg) => return (1, String::new(), format!("{msg}\n")),
+    let dst = match resolve_safe_write_target(
+        &dst_raw,
+        cwd,
+        ctx.root.as_deref(),
+        DirTargetPolicy::IntoDir,
+        NullDevicePolicy::AllowSink,
+    ) {
+        Ok(ResolvedWriteTarget::File(p)) => p,
+        Ok(ResolvedWriteTarget::NullSink) => return run_cp_to_null_sink(&paths, cwd, ctx),
+        Ok(ResolvedWriteTarget::Stdout | ResolvedWriteTarget::Stderr) => {
+            return (
+                1,
+                String::new(),
+                format!("cp: copying to '{dst_raw}' is not supported; use `cat` instead\n"),
+            );
+        }
+        Err(msg) if msg.starts_with("[blocked by --root") => {
+            return (1, String::new(), format!("{msg}\n"))
+        }
+        Err(msg) => return (1, String::new(), format!("cp: {msg}\n")),
     };
     if let Err(e) = validate_safe_write_path_components(&dst, false) {
         return (1, String::new(), format!("cp: {dst_raw}: {e}\n"));
@@ -2219,6 +2237,46 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         if src_raw.is_empty() {
             err.push_str("cp: cannot stat '': No such file or directory\n");
             code = 1;
+            continue;
+        }
+        if is_null_device(src_raw) {
+            // `cp /dev/null dst`: an empty regular file through the normal destination
+            // checks (dir join, --root, unsafe components, symlink refusal, cache).
+            let target_cand = if dst.is_dir() {
+                dst.join("null")
+            } else {
+                dst.clone()
+            };
+            let target = match ctx.root {
+                Some(ref r) => {
+                    match check_path_within_clean_root(r, &target_cand, PathAccess::Write) {
+                        Ok(p) => p,
+                        Err(msg) => {
+                            err.push_str(&format!("{msg}\n"));
+                            code = 1;
+                            continue;
+                        }
+                    }
+                }
+                None => target_cand,
+            };
+            if let Err(e) = validate_safe_write_path_components(&target, false) {
+                err.push_str(&format!("cp: {src_raw}: {e}\n"));
+                code = 1;
+                continue;
+            }
+            let res = match fs::symlink_metadata(&target) {
+                Ok(m) if is_reparse_or_symlink(&m) => Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing to write through destination symlink/junction",
+                )),
+                _ => truncate_to_empty_file(&target, force),
+            };
+            workspace_cache::global().invalidate_file_mutation(&target, true);
+            if let Err(e) = res {
+                err.push_str(&format!("cp: {src_raw}: {e}\n"));
+                code = 1;
+            }
             continue;
         }
         let src = match ctx.resolve_path(cwd, src_raw, PathAccess::Read) {
@@ -2352,6 +2410,75 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
     (code, String::new(), err)
 }
 
+/// `cp src... /dev/null`: every source is still resolved (`--root` read fence included)
+/// and read to the end, so a missing, forbidden, or unreadable source fails like GNU cp;
+/// the bytes are discarded. Directories cannot be copied onto the null device.
+fn run_cp_to_null_sink(paths: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
+    let mut code = 0;
+    let mut err = String::new();
+    for src_raw in paths {
+        if src_raw.is_empty() {
+            err.push_str("cp: cannot stat '': No such file or directory\n");
+            code = 1;
+            continue;
+        }
+        if is_null_device(src_raw) {
+            continue;
+        }
+        let src = match ctx.resolve_path(cwd, src_raw, PathAccess::Read) {
+            Ok(p) => p,
+            Err(msg) => {
+                err.push_str(&format!("{msg}\n"));
+                code = 1;
+                continue;
+            }
+        };
+        let res = match fs::metadata(&src) {
+            Ok(m) if m.is_dir() => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot overwrite non-directory '/dev/null' with a directory",
+            )),
+            Ok(_) => {
+                File::open(&src).and_then(|mut f| io::copy(&mut f, &mut io::sink()).map(|_| ()))
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = res {
+            err.push_str(&format!("cp: {src_raw}: {e}\n"));
+            code = 1;
+        }
+    }
+    (code, String::new(), err)
+}
+
+/// Creates `target` or truncates it to zero bytes (`cp /dev/null target`). With `force`, a
+/// read-only regular file is made writable first, matching [`copy_file_with_force`].
+fn truncate_to_empty_file(target: &Path, force: bool) -> io::Result<()> {
+    let open = || {
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(target)
+            .map(|_| ())
+    };
+    match open() {
+        Err(e) if force && e.kind() == io::ErrorKind::PermissionDenied => {
+            if let Ok(tmeta) = fs::symlink_metadata(target) {
+                if !tmeta.is_dir() && !is_reparse_or_symlink(&tmeta) {
+                    let perms = tmeta.permissions();
+                    if perms.readonly() {
+                        clear_readonly(target, perms);
+                    }
+                    return open();
+                }
+            }
+            Err(e)
+        }
+        other => other,
+    }
+}
+
 fn copy_file_with_force(src: &Path, target: &Path, force: bool) -> io::Result<()> {
     match fs::copy(src, target) {
         Ok(_) => Ok(()),
@@ -2471,9 +2598,26 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         );
     }
     let wants_dir = raw_implies_dir_target(&dst_raw);
-    let dst = match ctx.resolve_path(cwd, &dst_raw, PathAccess::Write) {
-        Ok(p) => p,
-        Err(msg) => return (1, String::new(), format!("{msg}\n")),
+    // `mv src /dev/null` would delete `src`: refused explicitly (rc=1, source untouched).
+    let dst = match resolve_safe_write_target(
+        &dst_raw,
+        cwd,
+        ctx.root.as_deref(),
+        DirTargetPolicy::IntoDir,
+        NullDevicePolicy::RefuseDestructive,
+    ) {
+        Ok(ResolvedWriteTarget::File(p)) => p,
+        Ok(_) => {
+            return (
+                1,
+                String::new(),
+                format!("mv: refusing to move onto the stream device '{dst_raw}'\n"),
+            );
+        }
+        Err(msg) if msg.starts_with("[blocked by --root") => {
+            return (1, String::new(), format!("{msg}\n"))
+        }
+        Err(msg) => return (1, String::new(), format!("mv: {msg}\n")),
     };
     if let Err(e) = validate_safe_write_path_components(&dst, false) {
         return (1, String::new(), format!("mv: {dst_raw}: {e}\n"));
@@ -2492,6 +2636,13 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         if trailing_dot_component(src_raw).is_some() {
             err.push_str(&format!(
                 "mv: refusing to move '.' or '..' directory: skipping '{src_raw}'\n"
+            ));
+            code = 1;
+            continue;
+        }
+        if is_null_device(src_raw) {
+            err.push_str(&format!(
+                "mv: refusing to move the null device '{src_raw}'\n"
             ));
             code = 1;
             continue;
@@ -2646,6 +2797,64 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn fs_ctx(root: Option<PathBuf>) -> ExecCtx {
+        ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        }
+    }
+
+    fn args(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn cp_and_mv_null_device_semantics() {
+        let dir = temp_dir("nulldev");
+        let dir = canonicalize_clean(&dir).unwrap();
+        fs::create_dir_all(dir.join("d")).unwrap();
+        fs::write(dir.join("src.txt"), "payload").unwrap();
+        let ctx = fs_ctx(Some(dir.clone()));
+
+        // cp src /dev/null: reads src, writes nothing, src kept.
+        let (rc, _, err) = run_cp_sync(&args(&["src.txt", "/dev/null"]), &dir, &ctx);
+        assert_eq!(rc, 0, "{err}");
+        assert_eq!(fs::read_to_string(dir.join("src.txt")).unwrap(), "payload");
+        let (rc, _, err) = run_cp_sync(&args(&["missing.txt", "/dev/null"]), &dir, &ctx);
+        assert_eq!(rc, 1, "missing source must still fail: {err}");
+
+        // cp /dev/null dst: 0-byte file (truncates an existing one).
+        fs::write(dir.join("dst.txt"), "old").unwrap();
+        let (rc, _, err) = run_cp_sync(&args(&["/dev/null", "dst.txt"]), &dir, &ctx);
+        assert_eq!(rc, 0, "{err}");
+        assert_eq!(fs::metadata(dir.join("dst.txt")).unwrap().len(), 0);
+
+        // cp f dir/ still copies into the directory.
+        let (rc, _, err) = run_cp_sync(&args(&["src.txt", "d/"]), &dir, &ctx);
+        assert_eq!(rc, 0, "{err}");
+        assert_eq!(
+            fs::read_to_string(dir.join("d").join("src.txt")).unwrap(),
+            "payload"
+        );
+
+        // cp to a stream device is refused, not turned into a file.
+        let (rc, _, err) = run_cp_sync(&args(&["src.txt", "/dev/stdout"]), &dir, &ctx);
+        assert_eq!(rc, 1, "{err}");
+        assert!(!dir.join("dev").exists());
+
+        // mv src /dev/null would destroy src: refused, src kept.
+        let (rc, _, err) = run_mv_sync(&args(&["src.txt", "/dev/null"]), &dir, &ctx);
+        assert_eq!(rc, 1, "{err}");
+        assert!(err.contains("null device"), "{err}");
+        assert_eq!(fs::read_to_string(dir.join("src.txt")).unwrap(), "payload");
+        let (rc, _, err) = run_mv_sync(&args(&["/dev/null", "x.txt"]), &dir, &ctx);
+        assert_eq!(rc, 1, "{err}");
+        assert!(!dir.join("x.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

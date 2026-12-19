@@ -21,6 +21,108 @@ use super::fence::{
 use super::fs_ops::{arg_strings, cmp_ascii_ci, read_text_inputs};
 
 // ============================================================================
+// Line splitting that keeps each record's own line ending
+// ============================================================================
+
+/// Splits `s` into `(line_without_eol, eol)` records where `eol` is `"\r\n"`,
+/// `"\n"`, or `""` (only for an unterminated final record). A trailing line
+/// ending never yields an extra empty record; a lone `\r` stays in the line.
+pub(crate) fn split_lines_with_eol(s: &str) -> impl Iterator<Item = (&str, &str)> {
+    let mut rest = s;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let bytes = rest.as_bytes();
+        let Some(nl) = memchr::memchr(b'\n', bytes) else {
+            let line = rest;
+            rest = &rest[rest.len()..];
+            return Some((line, &line[line.len()..]));
+        };
+        let eol_start = if nl > 0 && bytes[nl - 1] == b'\r' {
+            nl - 1
+        } else {
+            nl
+        };
+        let line = &rest[..eol_start];
+        let eol = &rest[eol_start..=nl];
+        rest = &rest[nl + 1..];
+        Some((line, eol))
+    })
+}
+
+/// Line ending used most often in `s` (`"\r\n"` only when CRLF records
+/// outnumber bare-LF records; `"\n"` otherwise, including when `s` has none).
+fn dominant_eol(s: &str) -> &'static str {
+    let lf_total = memchr::memchr_iter(b'\n', s.as_bytes()).count();
+    let crlf = s.matches("\r\n").count();
+    if crlf > lf_total - crlf {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+/// Like `read_text_inputs`, but keeps each record's own line ending so 1:1 line
+/// builtins can write `\r\n` records back as `\r\n` and `\n` records as `\n`.
+/// An unterminated final record of an input gets that input's dominant line
+/// ending, so reordering (e.g. `sort`) can never glue two records together.
+pub(crate) fn read_text_inputs_with_eol(
+    files: &[String],
+    cwd: &Path,
+    ctx: &ExecCtx,
+    stdin: &ShellPipeReader,
+    cmd_name: &str,
+    stderr: &mut ShellPipeWriter,
+) -> Result<Vec<(String, &'static str)>, i32> {
+    let targets = if files.is_empty() {
+        vec!["-".to_string()]
+    } else {
+        files.to_vec()
+    };
+    let mut lines = Vec::new();
+    for f in targets {
+        let data: std::sync::Arc<Vec<u8>> = if f == "-" {
+            let mut buf = Vec::new();
+            if let Err(e) = stdin.clone().pipe_to(&mut buf) {
+                let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
+                return Err(2);
+            }
+            std::sync::Arc::new(buf)
+        } else if is_null_device(&f) {
+            std::sync::Arc::new(Vec::new())
+        } else {
+            let full = match ctx.resolve_path(cwd, &f, PathAccess::Read) {
+                Ok(p) => p,
+                Err(msg) => {
+                    let _ = stderr.write_line(&msg);
+                    return Err(1);
+                }
+            };
+            match workspace_cache::global().read_file_verified(&full) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
+                    return Err(2);
+                }
+            }
+        };
+        let decoded = crate::encoding::decode_bytes_smart(&data, ctx.fallback_preference(), true);
+        ctx.record_lossy_replacements(decoded.invalid_sequences);
+        let fill = dominant_eol(&decoded.text);
+        for (line, eol) in split_lines_with_eol(&decoded.text) {
+            let eol: &'static str = match eol {
+                "\r\n" => "\r\n",
+                "\n" => "\n",
+                _ => fill,
+            };
+            lines.push((line.to_string(), eol));
+        }
+    }
+    Ok(lines)
+}
+
+// ============================================================================
 // Built-in: `sort`
 // ============================================================================
 
@@ -28,6 +130,7 @@ pub(super) const SORT_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("reverse", Some('r'), Some("reverse")),
     FlagSpec::flag("numeric", Some('n'), Some("numeric-sort")),
     FlagSpec::flag("human", Some('h'), Some("human-numeric-sort")),
+    FlagSpec::flag("version", Some('V'), Some("version-sort")),
     FlagSpec::flag("unique", Some('u'), Some("unique")),
     FlagSpec::flag("ignore_case", Some('f'), Some("ignore-case")),
     FlagSpec::flag("ignore_blanks", Some('b'), Some("ignore-leading-blanks")),
@@ -108,6 +211,144 @@ fn parse_human_sort_num(s: &str) -> f64 {
     base * mul
 }
 
+/// Length of the prefix of `s` before its file-suffix (`(\.[A-Za-z~][A-Za-z0-9~]*)*$`),
+/// mirroring gnulib's `file_prefixlen` used by `sort -V`.
+fn version_prefixlen(s: &[u8]) -> usize {
+    let n = s.len();
+    let mut prefixlen = 0;
+    let mut i = 0;
+    loop {
+        if i == n {
+            return prefixlen;
+        }
+        i += 1;
+        prefixlen = i;
+        while i + 1 < n && s[i] == b'.' && (s[i + 1].is_ascii_alphabetic() || s[i + 1] == b'~') {
+            i += 2;
+            while i < n && (s[i].is_ascii_alphanumeric() || s[i] == b'~') {
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Sort weight of one byte in a version string; end-of-string sits between
+/// `~` and every other byte (gnulib `filevercmp`'s `order`).
+fn version_order(s: &[u8], pos: usize) -> i32 {
+    if pos == s.len() {
+        return -1;
+    }
+    let c = s[pos];
+    if c.is_ascii_digit() {
+        0
+    } else if c.is_ascii_alphabetic() {
+        c as i32
+    } else if c == b'~' {
+        -2
+    } else {
+        c as i32 + 256
+    }
+}
+
+/// Debian-style version comparison (`verrevcmp`): numeric runs compare by
+/// value, everything else by [`version_order`].
+fn version_revcmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() || j < b.len() {
+        let mut first_diff = 0i32;
+        while (i < a.len() && !a[i].is_ascii_digit()) || (j < b.len() && !b[j].is_ascii_digit()) {
+            let ca = version_order(a, i);
+            let cb = version_order(b, j);
+            if ca != cb {
+                return ca.cmp(&cb);
+            }
+            i += 1;
+            j += 1;
+        }
+        while i < a.len() && a[i] == b'0' {
+            i += 1;
+        }
+        while j < b.len() && b[j] == b'0' {
+            j += 1;
+        }
+        while i < a.len() && j < b.len() && a[i].is_ascii_digit() && b[j].is_ascii_digit() {
+            if first_diff == 0 {
+                first_diff = a[i] as i32 - b[j] as i32;
+            }
+            i += 1;
+            j += 1;
+        }
+        if i < a.len() && a[i].is_ascii_digit() {
+            return Ordering::Greater;
+        }
+        if j < b.len() && b[j].is_ascii_digit() {
+            return Ordering::Less;
+        }
+        if first_diff != 0 {
+            return first_diff.cmp(&0);
+        }
+    }
+    Ordering::Equal
+}
+
+/// GNU `sort -V` comparison (gnulib `filevercmp`): dotfile ordering, then
+/// Debian version comparison that retries with file suffixes when the
+/// suffix-less prefixes compare equal.
+fn version_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if a.is_empty() {
+        return if b.is_empty() {
+            Ordering::Equal
+        } else {
+            Ordering::Less
+        };
+    }
+    if b.is_empty() {
+        return Ordering::Greater;
+    }
+
+    if a[0] == b'.' {
+        if b[0] != b'.' {
+            return Ordering::Less;
+        }
+        if a.len() == 1 {
+            return if b.len() == 1 {
+                Ordering::Equal
+            } else {
+                Ordering::Less
+            };
+        }
+        if b.len() == 1 {
+            return Ordering::Greater;
+        }
+        let a_dotdot = a[1] == b'.' && a.len() == 2;
+        let b_dotdot = b[1] == b'.' && b.len() == 2;
+        if a_dotdot {
+            return if b_dotdot {
+                Ordering::Equal
+            } else {
+                Ordering::Less
+            };
+        }
+        if b_dotdot {
+            return Ordering::Greater;
+        }
+    } else if b[0] == b'.' {
+        return Ordering::Greater;
+    }
+
+    let a_prefix = version_prefixlen(a);
+    let b_prefix = version_prefixlen(b);
+    let one_pass_only = a_prefix == a.len() && b_prefix == b.len();
+    let result = version_revcmp(&a[..a_prefix], &b[..b_prefix]);
+    if result != Ordering::Equal || one_pass_only {
+        result
+    } else {
+        version_revcmp(a, b)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SortKeySpec {
     start_col: Option<usize>,
@@ -117,6 +358,7 @@ struct SortKeySpec {
     numeric: bool,
     reverse: bool,
     human: bool,
+    version: bool,
     ignore_case: bool,
     ignore_blanks: bool,
 }
@@ -130,6 +372,7 @@ struct SortKeyVal {
 
 struct SortItem {
     line: String,
+    eol: &'static str,
     keys: Vec<SortKeyVal>,
 }
 
@@ -289,6 +532,7 @@ fn parse_sort_key_spec(spec: &str, globals: SortKeySpec) -> Result<SortKeySpec, 
     let mut numeric = false;
     let mut reverse = false;
     let mut human = false;
+    let mut version = false;
     let mut ignore_case = false;
     let mut ignore_blanks = false;
     let mut any_mod = false;
@@ -305,6 +549,10 @@ fn parse_sort_key_spec(spec: &str, globals: SortKeySpec) -> Result<SortKeySpec, 
             }
             'h' => {
                 human = true;
+                any_mod = true;
+            }
+            'V' => {
+                version = true;
                 any_mod = true;
             }
             'f' => {
@@ -327,6 +575,7 @@ fn parse_sort_key_spec(spec: &str, globals: SortKeySpec) -> Result<SortKeySpec, 
         numeric = globals.numeric;
         reverse = globals.reverse;
         human = globals.human;
+        version = globals.version;
         ignore_case = globals.ignore_case;
         ignore_blanks = globals.ignore_blanks;
     }
@@ -339,6 +588,7 @@ fn parse_sort_key_spec(spec: &str, globals: SortKeySpec) -> Result<SortKeySpec, 
         numeric,
         reverse,
         human,
+        version,
         ignore_case,
         ignore_blanks,
     })
@@ -355,6 +605,8 @@ fn compare_key_val(
     let sb = &b_line[kb.start..kb.end];
     let ord = if spec.human || spec.numeric {
         ka.num.total_cmp(&kb.num)
+    } else if spec.version {
+        version_cmp(sa.as_bytes(), sb.as_bytes())
     } else if spec.ignore_case {
         cmp_ascii_ci(sa, sb)
     } else {
@@ -390,6 +642,7 @@ pub(super) fn run_sort_sync(
         numeric: parsed.has("numeric"),
         reverse: parsed.has("reverse"),
         human: parsed.has("human"),
+        version: parsed.has("version"),
         ignore_case: parsed.has("ignore_case"),
         ignore_blanks: parsed.has("ignore_blanks"),
     };
@@ -414,14 +667,14 @@ pub(super) fn run_sort_sync(
     }
 
     let files = parsed.into_positionals();
-    let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "sort", stderr) {
+    let lines = match read_text_inputs_with_eol(&files, cwd, ctx, &stdin, "sort", stderr) {
         Ok(l) => l,
         Err(c) => return c,
     };
 
     let mut items: Vec<SortItem> = lines
         .into_iter()
-        .map(|line| {
+        .map(|(line, eol)| {
             let keys = key_specs
                 .iter()
                 .map(|&spec| {
@@ -437,7 +690,7 @@ pub(super) fn run_sort_sync(
                     SortKeyVal { start, end, num }
                 })
                 .collect();
-            SortItem { line, keys }
+            SortItem { line, eol, keys }
         })
         .collect();
 
@@ -469,6 +722,11 @@ pub(super) fn run_sort_sync(
                 .all(|((&spec, &ka), &kb)| {
                     if spec.human || spec.numeric {
                         ka.num == kb.num
+                    } else if spec.version {
+                        version_cmp(
+                            &a.line.as_bytes()[ka.start..ka.end],
+                            &b.line.as_bytes()[kb.start..kb.end],
+                        ) == std::cmp::Ordering::Equal
                     } else if spec.ignore_case {
                         a.line[ka.start..ka.end].eq_ignore_ascii_case(&b.line[kb.start..kb.end])
                     } else {
@@ -479,12 +737,16 @@ pub(super) fn run_sort_sync(
     }
 
     if !items.is_empty() {
-        let mut out = items
-            .iter()
-            .map(|item| item.line.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        out.push('\n');
+        let mut out = String::with_capacity(
+            items
+                .iter()
+                .map(|item| item.line.len() + item.eol.len())
+                .sum(),
+        );
+        for item in &items {
+            out.push_str(&item.line);
+            out.push_str(item.eol);
+        }
         let _ = stdout.write_all(out.as_bytes());
     }
     0
@@ -553,14 +815,15 @@ pub(super) fn run_uniq_sync(
 
     let input_files: Vec<String> = files.iter().take(1).cloned().collect();
     let output_file = files.get(1).filter(|s| s.as_str() != "-").cloned();
-    let lines = match read_text_inputs(&input_files, cwd, ctx, &stdin, "uniq", stderr) {
+    let lines = match read_text_inputs_with_eol(&input_files, cwd, ctx, &stdin, "uniq", stderr) {
         Ok(l) => l,
         Err(c) => return c,
     };
 
-    let mut groups: Vec<(String, usize)> = Vec::new();
-    for line in lines {
-        let same = groups.last().is_some_and(|(prev, _)| {
+    // Each group keeps the line ending of its first record.
+    let mut groups: Vec<(String, &'static str, usize)> = Vec::new();
+    for (line, eol) in lines {
+        let same = groups.last().is_some_and(|(prev, _, _)| {
             if ignore_case {
                 prev.eq_ignore_ascii_case(&line)
             } else {
@@ -569,15 +832,15 @@ pub(super) fn run_uniq_sync(
         });
         if same {
             if let Some(last) = groups.last_mut() {
-                last.1 += 1;
+                last.2 += 1;
             }
         } else {
-            groups.push((line, 1));
+            groups.push((line, eol, 1));
         }
     }
 
     let mut out = String::new();
-    for (line, count) in groups {
+    for (line, eol, count) in groups {
         if only_dups && count < 2 {
             continue;
         }
@@ -585,9 +848,10 @@ pub(super) fn run_uniq_sync(
             continue;
         }
         if show_count {
-            out.push_str(&format!("{count:>7} {line}\n"));
+            out.push_str(&format!("{count:>7} {line}{eol}"));
         } else {
-            out.push_str(&format!("{line}\n"));
+            out.push_str(&line);
+            out.push_str(eol);
         }
     }
     if let Some(out_raw) = output_file {
@@ -609,9 +873,10 @@ pub(super) fn run_uniq_sync(
             let _ = stderr.write_line(&format!("uniq: {out_raw}: {e}"));
             return 2;
         }
-        // #82: `uniq f f` rewrites its own input. `read_text_inputs` decoded it
-        // (possibly lossily), so re-encode in the source encoding and refuse a
-        // lossy round trip instead of silently writing U+FFFD over raw bytes.
+        // #82: `uniq f f` rewrites its own input. The input was decoded (possibly
+        // lossily), so re-encode in the source encoding and refuse a lossy round
+        // trip instead of silently writing U+FFFD over raw bytes. Line endings
+        // are already the source's own (per record), so they are written as-is.
         let in_place_src = input_files
             .first()
             .filter(|f| f.as_str() != "-" && !is_null_device(f))
@@ -637,12 +902,7 @@ pub(super) fn run_uniq_sync(
                     let _ = stderr.write_line(&format!("uniq: {out_raw}: {msg}"));
                     return 2;
                 }
-                let text = if decoded.text.contains("\r\n") {
-                    out.replace('\n', "\r\n")
-                } else {
-                    out
-                };
-                match crate::encoding::encode_text_for_source(&text, src_enc) {
+                match crate::encoding::encode_text_for_source(&out, src_enc) {
                     Ok(b) => std::borrow::Cow::Owned(b),
                     Err(msg) => {
                         let _ = stderr.write_line(&format!("uniq: {out_raw}: {msg}"));
@@ -789,9 +1049,31 @@ struct SedRule {
     action: SedAction,
 }
 
+/// How a backslash inside a bracket expression (`[...]`) behaves.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum RegexClassMode {
+    /// GNU `sed`: inside `[...]` a backslash is an ordinary member character
+    /// (so `[\]` is a complete class matching `\`), except for the GNU bracket
+    /// escapes `\n \t \r \f \v \a \xHH \oNNN \dNNN \cX`, which the final
+    /// lowering step turns into Rust-regex escapes.
+    #[default]
+    SedGnuBrackets,
+    /// `awk` (and Rust-regex-like dialects): a backslash inside `[...]` escapes
+    /// the next character, so `\]` never closes the class.
+    // Constructed by the `awk` regex tokenizer in `builtins_text.rs`.
+    #[allow(dead_code)]
+    AwkEscapeBackslash,
+}
+
 /// Shared POSIX bracket-expression (`[...]`, `[]...]`, `[^]...]`, `[:...:]`, `[....]`, `[=..=]`)
 /// state machine used by `sed` address/substitution scanners, BRE->ERE conversion, and `awk` regex
 /// tokenization so delimiters like `/` inside `[...]` never terminate regex literals prematurely.
+///
+/// Scanners feed every ordinary character through [`RegexClassState::step`]. When
+/// [`RegexClassState::backslash_escapes_next`] is true, a `\` plus the following character is one
+/// escaped unit: the scanner consumes both and calls [`RegexClassState::step_escape`]. Otherwise
+/// (GNU `sed` inside `[...]`) the `\` is an ordinary member and is fed through `step` like any
+/// other character, leaving the next character to be scanned normally (so `]` still closes).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RegexClassState {
     in_class: bool,
@@ -799,12 +1081,42 @@ pub(crate) struct RegexClassState {
     after_caret: bool,
     posix_inner: Option<char>,
     posix_closing: bool,
+    mode: RegexClassMode,
 }
 
 impl RegexClassState {
+    pub(crate) fn new(mode: RegexClassMode) -> Self {
+        Self {
+            mode,
+            ..Self::default()
+        }
+    }
+
     #[inline]
     pub(crate) fn in_class(&self) -> bool {
         self.in_class
+    }
+
+    /// True when a `\` at the current position starts a two-character escape
+    /// unit (always outside `[...]`; inside only in `AwkEscapeBackslash` mode).
+    #[inline]
+    pub(crate) fn backslash_escapes_next(&self) -> bool {
+        !self.in_class || self.mode == RegexClassMode::AwkEscapeBackslash
+    }
+
+    /// Records that a multi-character escape unit (`\` + its operand, or a GNU
+    /// bracket escape such as `\t` / `\x41`) was consumed as one atom. Outside
+    /// `[...]` an escaped `[` never opens a class, so this is a no-op; inside it
+    /// the unit is an ordinary member and can never close the class.
+    pub(crate) fn step_escape(&mut self) {
+        if !self.in_class {
+            return;
+        }
+        self.at_start = false;
+        self.after_caret = false;
+        if self.posix_inner.is_some() {
+            self.posix_closing = false;
+        }
     }
 
     pub(crate) fn step(&mut self, ch: char, next: Option<char>) {
@@ -876,14 +1188,25 @@ fn parse_sed_regex_addr<'a>(
     let mut pat = String::new();
     let mut chars = rest_after_slash.char_indices().peekable();
     let mut end_idx = None;
-    let mut class_state = RegexClassState::default();
+    let mut class_state = RegexClassState::new(RegexClassMode::SedGnuBrackets);
     while let Some((idx, ch)) = chars.next() {
         if ch == '\\' {
-            if let Some((_, next_ch)) = chars.next() {
-                if next_ch != '/' || class_state.in_class() {
-                    pat.push('\\');
+            let next_ch = chars.peek().map(|&(_, c)| c);
+            if next_ch == Some('/') {
+                // GNU `match_slash`: `\/` is the delimiter itself, inside or outside `[...]`.
+                chars.next();
+                class_state.step('/', chars.peek().map(|&(_, c)| c));
+                pat.push('/');
+            } else if class_state.backslash_escapes_next() {
+                pat.push('\\');
+                if let Some((_, n)) = chars.next() {
+                    pat.push(n);
                 }
-                pat.push(next_ch);
+                class_state.step_escape();
+            } else {
+                // GNU bracket: `\` is a literal member; the next char is scanned normally.
+                class_state.step('\\', next_ch);
+                pat.push('\\');
             }
         } else if ch == '/' && !class_state.in_class() {
             end_idx = Some(idx + 1);
@@ -900,13 +1223,9 @@ fn parse_sed_regex_addr<'a>(
             .clone()
             .ok_or_else(|| "sed: no previous regular expression".to_string())?
     } else {
-        let ere = if extended {
-            pat.clone()
-        } else {
-            bre_to_ere_parens(&pat)
-        };
-        *last_regex = Some(ere.clone());
-        ere
+        let lowered = sed_pattern_to_rust_regex(&pat, extended);
+        *last_regex = Some(lowered.clone());
+        lowered
     };
     let matcher = RegexMatcherBuilder::new()
         .build(&effective_pat)
@@ -972,17 +1291,29 @@ fn parse_delimited_part(
 ) -> Result<(String, &str), String> {
     let mut out = String::new();
     let mut chars = s.char_indices().peekable();
-    let mut class_state = RegexClassState::default();
+    let mut class_state = RegexClassState::new(RegexClassMode::SedGnuBrackets);
     while let Some((idx, ch)) = chars.next() {
         if ch == '\\' {
-            if let Some((_, next_ch)) = chars.next() {
-                if next_ch == delim && !(track_classes && class_state.in_class()) {
-                    out.push(delim);
-                } else {
-                    out.push('\\');
-                    out.push(next_ch);
+            let next_ch = chars.peek().map(|&(_, c)| c);
+            if next_ch == Some(delim) {
+                // GNU `match_slash`: `\<delim>` is the literal delimiter, inside or
+                // outside `[...]` (so `s/[\/]/X/` is the class `[/]`).
+                chars.next();
+                if track_classes {
+                    class_state.step(delim, chars.peek().map(|&(_, c)| c));
+                }
+                out.push(delim);
+            } else if !track_classes || class_state.backslash_escapes_next() {
+                out.push('\\');
+                if let Some((_, n)) = chars.next() {
+                    out.push(n);
+                }
+                if track_classes {
+                    class_state.step_escape();
                 }
             } else {
+                // GNU bracket: `\` is a literal member; `]` after it still closes.
+                class_state.step('\\', next_ch);
                 out.push('\\');
             }
         } else if ch == delim && !(track_classes && class_state.in_class()) {
@@ -1001,19 +1332,23 @@ fn parse_delimited_part(
 fn bre_to_ere_parens(pat: &str) -> String {
     let mut out = String::with_capacity(pat.len());
     let mut chars = pat.chars().peekable();
-    let mut class_state = RegexClassState::default();
+    let mut class_state = RegexClassState::new(RegexClassMode::SedGnuBrackets);
     while let Some(ch) = chars.next() {
-        if ch == '\\' {
+        if ch == '\\' && !class_state.backslash_escapes_next() {
+            // GNU bracket: literal member, never an escape of the next char.
+            let next_ch = chars.peek().copied();
+            class_state.step('\\', next_ch);
+            out.push('\\');
+        } else if ch == '\\' {
             match chars.next() {
-                Some(esc @ ('(' | ')' | '{' | '}' | '+' | '?' | '|')) if !class_state.in_class() => {
-                    out.push(esc)
-                }
+                Some(esc @ ('(' | ')' | '{' | '}' | '+' | '?' | '|')) => out.push(esc),
                 Some(next) => {
                     out.push('\\');
                     out.push(next);
                 }
                 None => out.push('\\'),
             }
+            class_state.step_escape();
         } else if matches!(ch, '(' | ')' | '{' | '}' | '+' | '?' | '|') && !class_state.in_class() {
             out.push('\\');
             out.push(ch);
@@ -1022,6 +1357,95 @@ fn bre_to_ere_parens(pat: &str) -> String {
             class_state.step(ch, next_ch);
             out.push(ch);
         }
+    }
+    out
+}
+
+/// Converts a scanned `sed` pattern (delimiters already unescaped) into the Rust
+/// regex that is compiled. This is the ONLY place bracket contents are lowered,
+/// so a literal `\` inside `[...]` is doubled exactly once.
+fn sed_pattern_to_rust_regex(pat: &str, extended: bool) -> String {
+    if extended {
+        lower_sed_bracket_escapes(pat)
+    } else {
+        lower_sed_bracket_escapes(&bre_to_ere_parens(pat))
+    }
+}
+
+/// Decodes a GNU bracket escape (`rest` starts right after the `\`). Returns the
+/// Rust-regex spelling and how many chars of `rest` it consumed, or `None` when
+/// the backslash is a literal member (`[\]`, `[\.]`, `[\s]`, ...).
+fn gnu_bracket_escape(rest: &[char]) -> Option<(String, usize)> {
+    fn radix_run(rest: &[char], radix: u32, max: usize) -> Option<(u32, usize)> {
+        let mut val = 0u32;
+        let mut n = 0usize;
+        while n < max {
+            let Some(d) = rest.get(1 + n).and_then(|c| c.to_digit(radix)) else {
+                break;
+            };
+            val = val * radix + d;
+            n += 1;
+        }
+        (n > 0 && val <= 0xFF).then_some((val, n))
+    }
+    let code = |val: u32| format!("\\x{{{val:02X}}}");
+    match rest.first()? {
+        c @ ('n' | 't' | 'r' | 'f' | 'v' | 'a') => Some((format!("\\{c}"), 1)),
+        'x' => radix_run(rest, 16, 2).map(|(v, n)| (code(v), 1 + n)),
+        'o' => radix_run(rest, 8, 3).map(|(v, n)| (code(v), 1 + n)),
+        'd' => radix_run(rest, 10, 3).map(|(v, n)| (code(v), 1 + n)),
+        'c' => {
+            let x = *rest.get(1)?;
+            x.is_ascii()
+                .then(|| (code(u32::from(x.to_ascii_uppercase() as u8 ^ 0x40)), 2))
+        }
+        _ => None,
+    }
+}
+
+/// Lowers POSIX/GNU bracket expressions to Rust-regex class syntax: GNU bracket
+/// escapes become Rust escapes, any other `\` becomes the literal `\\`, and
+/// characters that Rust would read as nested-class or set operators (`[`, `&`,
+/// `~`) are escaped. Everything outside `[...]` passes through unchanged.
+fn lower_sed_bracket_escapes(pat: &str) -> String {
+    let chars: Vec<char> = pat.chars().collect();
+    let mut out = String::with_capacity(pat.len() + 4);
+    let mut st = RegexClassState::new(RegexClassMode::SedGnuBrackets);
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        let next = chars.get(i + 1).copied();
+        if ch == '\\' && st.backslash_escapes_next() {
+            out.push('\\');
+            if let Some(n) = next {
+                out.push(n);
+                i += 1;
+            }
+            i += 1;
+            st.step_escape();
+            continue;
+        }
+        if st.in_class() && st.posix_inner.is_none() {
+            if ch == '\\' {
+                if let Some((lowered, consumed)) = gnu_bracket_escape(&chars[i + 1..]) {
+                    out.push_str(&lowered);
+                    i += 1 + consumed;
+                    st.step_escape();
+                } else {
+                    out.push_str("\\\\");
+                    st.step('\\', next);
+                    i += 1;
+                }
+                continue;
+            }
+            let opens_posix = ch == '[' && matches!(next, Some(':' | '.' | '='));
+            if (ch == '[' && !opens_posix) || ch == '&' || ch == '~' {
+                out.push('\\');
+            }
+        }
+        st.step(ch, next);
+        out.push(ch);
+        i += 1;
     }
     out
 }
@@ -1116,13 +1540,9 @@ fn parse_sed_script(
                         .clone()
                         .ok_or_else(|| "sed: no previous regular expression".to_string())?
                 } else {
-                    let ere = if extended {
-                        pat.clone()
-                    } else {
-                        bre_to_ere_parens(&pat)
-                    };
-                    *last_regex = Some(ere.clone());
-                    ere
+                    let lowered = sed_pattern_to_rust_regex(&pat, extended);
+                    *last_regex = Some(lowered.clone());
+                    lowered
                 };
                 let matcher = RegexMatcherBuilder::new()
                     .case_insensitive(case_insensitive)
@@ -1816,6 +2236,206 @@ mod tests {
         assert_eq!(lines[0], "_", "{}", r.stdout);
         assert!(lines[1].eq_ignore_ascii_case("a") && lines[2].eq_ignore_ascii_case("a"));
         assert!(lines[3].eq_ignore_ascii_case("b") && lines[4].eq_ignore_ascii_case("b"));
+    }
+
+    #[test]
+    fn version_cmp_matches_gnu_filevercmp_ordering() {
+        use super::version_cmp;
+        use std::cmp::Ordering;
+        assert_eq!(version_cmp(b"1.0", b"1.0"), Ordering::Equal);
+        assert_eq!(version_cmp(b"1.0", b"1.0.1"), Ordering::Less);
+        assert_eq!(version_cmp(b"1.9", b"1.10"), Ordering::Less);
+        assert_eq!(version_cmp(b"1.10", b"1.9"), Ordering::Greater);
+        assert_eq!(version_cmp(b"1.0~rc1", b"1.0"), Ordering::Less);
+        assert_eq!(version_cmp(b"1.0~rc1", b"1.0~rc2"), Ordering::Less);
+        // Leading zeros are not significant for the version part.
+        assert_eq!(version_cmp(b"1.01", b"1.1"), Ordering::Equal);
+        assert_eq!(version_cmp(b"foo-1.2", b"foo-1.10"), Ordering::Less);
+        // File suffixes only break ties after suffix-less prefixes compare equal.
+        assert_eq!(version_cmp(b"a.tar.gz", b"a.zip"), Ordering::Less);
+        assert_eq!(version_cmp(b"a-1.0.tar.gz", b"a-1.0.zip"), Ordering::Less);
+        // Dotfiles sort before ordinary names.
+        assert_eq!(version_cmp(b".a", b"a"), Ordering::Less);
+        assert_eq!(version_cmp(b"", b"0"), Ordering::Less);
+        // Uneven non-digit runs never index past the end.
+        assert_eq!(version_cmp(b"a", b"ab"), Ordering::Less);
+        assert_eq!(version_cmp(b"a~", b"a"), Ordering::Less);
+    }
+
+    #[tokio::test]
+    async fn sort_version_orders_naturally_and_keeps_unsupported_modifiers_an_error() {
+        let r = crate::shell::run_command(
+            "printf '1.10\\n1.9\\n1.0~rc1\\n1.0\\n1.0.1\\n' | sort -V",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        let lines: Vec<&str> = r.stdout.lines().collect();
+        assert_eq!(
+            lines,
+            ["1.0~rc1", "1.0", "1.0.1", "1.9", "1.10"],
+            "{}",
+            r.stdout
+        );
+
+        let r_long =
+            crate::shell::run_command("printf 'v1.10\\nv1.9\\n' | sort --version-sort", None, None)
+                .await
+                .unwrap();
+        assert_eq!(r_long.exit_code, 0, "{}", r_long.stderr);
+        assert_eq!(r_long.stdout, "v1.9\nv1.10\n", "{}", r_long.stderr);
+
+        let r_key = crate::shell::run_command(
+            "printf 'x 1.10\\ny 1.9\\nz 1.10\\n' | sort -k2V",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_key.exit_code, 0, "{}", r_key.stderr);
+        assert_eq!(r_key.stdout, "y 1.9\nx 1.10\nz 1.10\n", "{}", r_key.stderr);
+
+        let r_uniq = crate::shell::run_command("printf '1.01\\n1.1\\n' | sort -V -u", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_uniq.exit_code, 0, "{}", r_uniq.stderr);
+        assert_eq!(r_uniq.stdout, "1.01\n", "{}", r_uniq.stderr);
+
+        let r_bad = crate::shell::run_command("printf 'a\\n' | sort -k1Z", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_bad.exit_code, 2, "{}", r_bad.stdout);
+        assert!(
+            r_bad.stderr.contains("unsupported key modifier"),
+            "{}",
+            r_bad.stderr
+        );
+    }
+
+    #[test]
+    fn split_lines_with_eol_keeps_each_record_ending() {
+        use super::split_lines_with_eol;
+        let got: Vec<_> = split_lines_with_eol("a\r\nb\nc").collect();
+        assert_eq!(got, [("a", "\r\n"), ("b", "\n"), ("c", "")]);
+        let got: Vec<_> = split_lines_with_eol("x\n\r\n").collect();
+        assert_eq!(got, [("x", "\n"), ("", "\r\n")]);
+        let got: Vec<_> = split_lines_with_eol("lone\rcr\n").collect();
+        assert_eq!(got, [("lone\rcr", "\n")]);
+        assert_eq!(split_lines_with_eol("").count(), 0);
+        assert_eq!(super::dominant_eol("a\r\nb\r\nc\n"), "\r\n");
+        assert_eq!(super::dominant_eol("a\r\nb\n"), "\n");
+        assert_eq!(super::dominant_eol("no-eol"), "\n");
+    }
+
+    #[tokio::test]
+    async fn sort_and_uniq_preserve_per_line_crlf_and_never_glue_unterminated_records() {
+        let dir = temp_dir("crlf_lines");
+        let cwd_s = dir.to_string_lossy().into_owned();
+        let run = |cmd: &'static str| {
+            let cwd_s = cwd_s.clone();
+            async move {
+                let r = crate::shell::run_command(cmd, Some(&cwd_s), None)
+                    .await
+                    .unwrap();
+                assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+                r.stdout
+            }
+        };
+
+        // Mixed endings keep each record's own ending; the unterminated record
+        // gets the dominant ending (tie -> `\n`) instead of being glued on.
+        fs::write(dir.join("mixed.txt"), "b\r\na\nc").unwrap();
+        assert_eq!(run("sort mixed.txt").await, "a\nb\r\nc\n");
+
+        // All-CRLF input: the unterminated last record sorts first and still
+        // gets a CRLF, so it never concatenates with the next record.
+        fs::write(dir.join("crlf.txt"), "z\r\ny\r\nx").unwrap();
+        assert_eq!(run("sort crlf.txt").await, "x\r\ny\r\nz\r\n");
+        assert_eq!(run("sort -r crlf.txt").await, "z\r\ny\r\nx\r\n");
+
+        // CRLF never leaks into sort keys (`a\r` must equal `a` for -u).
+        fs::write(dir.join("dups.txt"), "a\r\na\nb\r\n").unwrap();
+        assert_eq!(run("sort -u dups.txt").await, "a\r\nb\r\n");
+
+        // uniq: a group keeps the ending of its first record.
+        fs::write(dir.join("u.txt"), "a\r\na\r\nb\nb").unwrap();
+        assert_eq!(run("uniq u.txt").await, "a\r\nb\n");
+        assert_eq!(run("uniq -c u.txt").await, "      2 a\r\n      2 b\n");
+
+        // In-place uniq keeps CRLF exactly once (no `\r\r\n`).
+        fs::write(dir.join("ip.txt"), "q\r\nq\r\nr\r\n").unwrap();
+        let _ = run("uniq ip.txt ip.txt").await;
+        assert_eq!(fs::read(dir.join("ip.txt")).unwrap(), b"q\r\nr\r\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sed_bracket_lowering_doubles_literal_backslash_exactly_once() {
+        use super::sed_pattern_to_rust_regex as lower;
+        assert_eq!(lower(r"[\]", false), r"[\\]");
+        assert_eq!(lower(r"[\.]\(a\)", false), r"[\\.](a)");
+        assert_eq!(lower(r"[\t ]*$", false), r"[\t ]*$");
+        assert_eq!(
+            lower(r"[\x41\o102\d67\cA]", true),
+            r"[\x{41}\x{42}\x{43}\x{01}]"
+        );
+        assert_eq!(lower(r"[a[]", true), r"[a\[]");
+        assert_eq!(lower(r"[[:space:]]x", true), r"[[:space:]]x");
+        assert_eq!(lower(r"[^]\]", true), r"[^]\\]");
+        assert_eq!(lower(r"[a&&b]", true), r"[a\&\&b]");
+        // Outside brackets escapes pass through untouched.
+        assert_eq!(lower(r"\.\[x", true), r"\.\[x");
+    }
+
+    #[test]
+    fn regex_class_state_modes_differ_only_for_backslash_inside_brackets() {
+        use super::{RegexClassMode, RegexClassState};
+        // Awk: `\]` is an escape unit and never closes the class.
+        let mut awk = RegexClassState::new(RegexClassMode::AwkEscapeBackslash);
+        awk.step('[', Some('a'));
+        awk.step('a', Some('\\'));
+        assert!(awk.backslash_escapes_next());
+        awk.step_escape();
+        assert!(awk.in_class());
+        awk.step(']', None);
+        assert!(!awk.in_class());
+
+        // Sed (the default): `\` is a member; the `]` after it closes.
+        let mut sed = RegexClassState::default();
+        sed.step('[', Some('\\'));
+        assert!(!sed.backslash_escapes_next());
+        sed.step('\\', Some(']'));
+        sed.step(']', None);
+        assert!(!sed.in_class());
+        assert!(sed.backslash_escapes_next());
+    }
+
+    #[tokio::test]
+    async fn sed_gnu_bracket_backslash_semantics() {
+        let dir = temp_dir("sed_brackets");
+        let cwd_s = dir.to_string_lossy().into_owned();
+        fs::write(dir.join("bs.txt"), "a\\b\n").unwrap();
+        fs::write(dir.join("dot.txt"), "x.a\ny\\a\nza\n").unwrap();
+        fs::write(dir.join("ws.txt"), "cat \t \nhat\n").unwrap();
+        fs::write(dir.join("sl.txt"), "a/b\nc\\d\n").unwrap();
+        let cases: [(&str, &str); 6] = [
+            (r"sed 's/[\]/X/' bs.txt", "aXb\n"),
+            (r"sed 's/[\.]\(a\)/\1/' dot.txt", "xa\nya\nza\n"),
+            (r"sed 's/[\t ]*$//' ws.txt", "cat\nhat\n"),
+            (r"sed 's/[\/]/X/' sl.txt", "aXb\nc\\d\n"),
+            (r"sed -n '/[\]/p' bs.txt", "a\\b\n"),
+            (r"sed -E 's/[\.]+/_/g' dot.txt", "x_a\ny_a\nza\n"),
+        ];
+        for (cmd, want) in cases {
+            let r = crate::shell::run_command(cmd, Some(&cwd_s), None)
+                .await
+                .unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert_eq!(r.stdout, want, "{cmd}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

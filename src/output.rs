@@ -15,6 +15,7 @@ pub const DEFAULT_CONSERVATIVE_MCP_MTU_BYTES: usize = 8_800;
 // The model wrote the command, so a header only needs enough of it to tell jobs apart.
 const MAX_CMD_HEADER_CHARS: usize = 40;
 const COMPACT_CMD_HEADER_CHARS: usize = 24;
+pub const ANTIGRAVITY_MAX_WIRE_BYTES: usize = 9_200;
 const NO_OUTPUT: &str = "(no output)\n";
 const OVERFLOW_RETENTION_SECS: u64 = 6 * 3600;
 const OVERFLOW_MAX_FILES: usize = 256;
@@ -42,6 +43,129 @@ pub fn host_default_run_mtu(client: &str) -> usize {
         "claude-code" | "claude-desktop" | "codex" | "cursor" => DEFAULT_RUN_MAX_OUTPUT_BYTES,
         _ => DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
     }
+}
+
+/// Exact JSON string escape byte length (without surrounding quotes), matching
+/// `serde_json::to_string(s).unwrap().len() - 2`.
+pub(crate) fn json_escaped_len(s: &str) -> usize {
+    let mut total = 0usize;
+    for b in s.bytes() {
+        total += match b {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0C => 2,
+            0x00..=0x1F => 6,
+            _ => 1,
+        };
+    }
+    total
+}
+
+/// Returns the Antigravity JSON-escaped wire byte ceiling (`Some(9200)`) when `raw_cap` is
+/// enabled and at or below the default conservative `8,800 B` cap, or `None` when capping is
+/// disabled (`0`) or the caller explicitly requested `> 8,800 B`.
+#[allow(dead_code)]
+pub(crate) fn antigravity_wire_cap(raw_cap: usize) -> Option<usize> {
+    if raw_cap > 0 && raw_cap <= DEFAULT_CONSERVATIVE_MCP_MTU_BYTES {
+        Some(ANTIGRAVITY_MAX_WIRE_BYTES)
+    } else {
+        None
+    }
+}
+
+#[allow(dead_code)]
+fn max_prefix_within_wire_budget(s: &str, limit_wire: usize) -> usize {
+    let mut used = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let mut buf = [0u8; 4];
+        let enc = ch.encode_utf8(&mut buf);
+        let w = json_escaped_len(enc);
+        if used + w > limit_wire {
+            return idx;
+        }
+        used += w;
+    }
+    s.len()
+}
+
+#[allow(dead_code)]
+fn trim_utf8_fence_safe_to_wire_budget(text: &str, max_wire_bytes: usize) -> String {
+    if max_wire_bytes == 0 {
+        return String::new();
+    }
+    if json_escaped_len(text) <= max_wire_bytes && scan_unclosed_fence(text).is_none() {
+        return text.to_string();
+    }
+    let idx = max_prefix_within_wire_budget(text, max_wire_bytes);
+    let prefix = text[..idx].trim_end_matches('\r');
+    let Some((open_start, close)) = scan_unclosed_fence(prefix) else {
+        return prefix.to_string();
+    };
+    let close_wire = 2 + json_escaped_len(&close);
+    let trimmed = prefix.trim_end_matches(['\r', '\n']);
+    if json_escaped_len(trimmed) + close_wire <= max_wire_bytes {
+        return format!("{trimmed}\n{close}");
+    }
+    if max_wire_bytes > close_wire {
+        let idx2 = max_prefix_within_wire_budget(prefix, max_wire_bytes - close_wire);
+        let prefix2 = prefix[..idx2].trim_end_matches(['\r', '\n']);
+        match scan_unclosed_fence(prefix2) {
+            None => return prefix2.to_string(),
+            Some((_, close2)) => {
+                let close2_wire = 2 + json_escaped_len(&close2);
+                if json_escaped_len(prefix2) + close2_wire <= max_wire_bytes {
+                    return format!("{prefix2}\n{close2}");
+                }
+            }
+        }
+    }
+    prefix[..open_start]
+        .trim_end_matches(['\r', '\n'])
+        .to_string()
+}
+
+/// Converges `render(budget)` in up to 3 passes so `json_escaped_len(&out) <= max_wire_bytes`
+/// without penalizing clean prose, with a UTF-8 + code-fence-safe final trim guarantee.
+#[allow(dead_code)]
+pub(crate) fn enforce_wire_budget<F: FnMut(usize) -> String>(
+    raw_cap: usize,
+    max_wire_bytes: usize,
+    mut render: F,
+) -> String {
+    if max_wire_bytes == 0 {
+        return String::new();
+    }
+    let mut budget = raw_cap;
+    let mut out = render(budget);
+    let mut escaped = json_escaped_len(&out);
+    if escaped <= max_wire_bytes {
+        return if scan_unclosed_fence(&out).is_some() {
+            trim_utf8_fence_safe_to_wire_budget(&out, max_wire_bytes)
+        } else {
+            out
+        };
+    }
+    if budget == 0 {
+        budget = out.len().max(1);
+    }
+    for _ in 0..3 {
+        let effective_base = budget.min(out.len());
+        let scaled =
+            ((effective_base as u128 * max_wire_bytes as u128) / escaped.max(1) as u128) as usize;
+        let next_budget = scaled.min(budget.saturating_sub(1));
+        if next_budget == 0 {
+            break;
+        }
+        budget = next_budget;
+        out = render(budget);
+        escaped = json_escaped_len(&out);
+        if escaped <= max_wire_bytes {
+            return if scan_unclosed_fence(&out).is_some() {
+                trim_utf8_fence_safe_to_wire_budget(&out, max_wire_bytes)
+            } else {
+                out
+            };
+        }
+    }
+    trim_utf8_fence_safe_to_wire_budget(&out, max_wire_bytes)
 }
 
 fn is_fastsh_overflow_filename(name: &str) -> bool {
@@ -2056,26 +2180,80 @@ fn parse_slice_sections<'a>(lines: &[&'a str]) -> Vec<SliceSection<'a>> {
     sections
 }
 
-fn take_lossless_line_prefix(lines: &[&str], byte_cap: usize) -> (usize, String) {
+pub(crate) fn split_lines_with_eol(s: &str) -> Vec<(&str, &str)> {
+    s.split_inclusive('\n')
+        .map(|seg| {
+            if let Some(body) = seg.strip_suffix("\r\n") {
+                (body, "\r\n")
+            } else if let Some(body) = seg.strip_suffix('\n') {
+                (body, "\n")
+            } else {
+                (seg, "")
+            }
+        })
+        .collect()
+}
+
+fn render_lines_with_eol(lines: &[(&str, &str)]) -> String {
+    let cap: usize = lines.iter().map(|(b, e)| b.len() + e.len()).sum();
+    let mut out = String::with_capacity(cap);
+    for &(b, e) in lines {
+        out.push_str(b);
+        out.push_str(e);
+    }
+    out
+}
+
+fn join_body_and_footer(body: &str, marker: &str, spill_footer: &str) -> String {
+    if body.is_empty() {
+        if !marker.is_empty() {
+            format!("{marker}{spill_footer}")
+        } else {
+            spill_footer.trim_start_matches('\n').to_string()
+        }
+    } else if body.ends_with('\n') {
+        if !marker.is_empty() {
+            format!("{body}{marker}{spill_footer}")
+        } else if spill_footer.is_empty() {
+            body.to_string()
+        } else {
+            format!("{body}{}", spill_footer.trim_start_matches('\n'))
+        }
+    } else if !marker.is_empty() {
+        format!("{body}\n{marker}{spill_footer}")
+    } else {
+        format!("{body}{spill_footer}")
+    }
+}
+
+fn take_lossless_line_prefix(lines: &[(&str, &str)], byte_cap: usize) -> (usize, String) {
     if byte_cap == 0 || lines.is_empty() {
         return (0, String::new());
     }
     let mut out = String::new();
     let mut kept = 0usize;
-    for line in lines {
-        let add = line.len() + usize::from(kept > 0);
+    let mut line_end_offsets = Vec::new();
+    for &(body, eol) in lines {
+        let add = body.len() + eol.len();
         if out.len() + add > byte_cap {
             break;
         }
-        if kept > 0 {
-            out.push('\n');
-        }
-        out.push_str(line);
+        out.push_str(body);
+        out.push_str(eol);
         kept += 1;
+        line_end_offsets.push(out.len());
     }
     if kept == 0 {
-        let head = fit_head_utf8_fence_safe(lines[0], byte_cap);
-        return (usize::from(!head.is_empty()), head);
+        if !lines[0].0.is_empty() && lines[0].0.len() <= byte_cap {
+            let full_first = fit_head_utf8_fence_safe(lines[0].0, byte_cap);
+            if full_first.len() == lines[0].0.len() && scan_unclosed_fence(&full_first).is_none() {
+                return (1, full_first);
+            }
+        }
+        // A clipped first line is NOT a fully kept line: keep `kept == 0` so `continue: slice`
+        // never skips undisplayed content on line 1.
+        let head = fit_head_utf8_fence_safe(lines[0].0, byte_cap);
+        return (0, head);
     }
     // Close any open markdown code fence without exceeding `byte_cap`.
     if (out.contains("```") || out.contains("~~~")) && scan_unclosed_fence(&out).is_some() {
@@ -2083,23 +2261,25 @@ fn take_lossless_line_prefix(lines: &[&str], byte_cap: usize) -> (usize, String)
             match scan_unclosed_fence(&out) {
                 None => break,
                 Some((_, close)) => {
-                    if out.len() + 1 + close.len() <= byte_cap {
-                        out.push('\n');
+                    let sep = if out.ends_with('\n') { "" } else { "\n" };
+                    if out.len() + sep.len() + close.len() <= byte_cap {
+                        out.push_str(sep);
                         out.push_str(&close);
                         break;
                     }
                     kept -= 1;
-                    if let Some(nl) = out.rfind('\n') {
-                        out.truncate(nl);
+                    let prev_end = if kept > 0 {
+                        line_end_offsets[kept - 1]
                     } else {
-                        out.clear();
-                    }
+                        0
+                    };
+                    out.truncate(prev_end);
                 }
             }
         }
         if out.is_empty() {
-            let head = fit_head_utf8_fence_safe(lines[0], byte_cap);
-            return (usize::from(!head.is_empty()), head);
+            let head = fit_head_utf8_fence_safe(lines[0].0, byte_cap);
+            return (0, head);
         }
     }
     (kept, out)
@@ -2185,7 +2365,8 @@ fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
     if budget == 0 || text.len() <= budget {
         return text.to_string();
     }
-    let lines: Vec<&str> = text.lines().collect();
+    let lines_with_eol = split_lines_with_eol(text);
+    let lines: Vec<&str> = lines_with_eol.iter().map(|&(b, _)| b).collect();
     let sections = parse_slice_sections(&lines);
     if sections.is_empty() {
         return format_exact_read_overflow(text, &ExactReadKind::Lines, None, budget, hint);
@@ -2200,7 +2381,7 @@ fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
         if body_cap < 24 {
             break;
         }
-        let (kept_raw, mut body) = take_lossless_line_prefix(&lines, body_cap);
+        let (kept_raw, mut body) = take_lossless_line_prefix(&lines_with_eol, body_cap);
         let (eff_kept, mut cursor) = build_slice_cursor(&sections, kept_raw, cursor_cap);
         // A section header fit but its first body line alone exceeds the budget (e.g. a minified
         // 10 KB line 1): dropping the orphan header would emit 0 body bytes plus a self-referential
@@ -2216,8 +2397,13 @@ fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
                     && s.body_start_idx < lines.len()
             })
             .and_then(|sec| {
-                let prefix = lines[..sec.body_start_idx].join("\n");
-                let line_cap = body_cap.checked_sub(prefix.len() + 1)?;
+                let prefix = render_lines_with_eol(&lines_with_eol[..sec.body_start_idx]);
+                let sep = if prefix.is_empty() || prefix.ends_with('\n') {
+                    ""
+                } else {
+                    "\n"
+                };
+                let line_cap = body_cap.checked_sub(prefix.len() + sep.len())?;
                 if line_cap < 16 {
                     return None;
                 }
@@ -2231,7 +2417,7 @@ fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
                     Some(rest) => format!("[L{} clipped mid-line; {rest}", sec.start_line),
                     None => format!("[truncated mid-line at {}:L{}]", sec.file, sec.start_line),
                 };
-                Some((format!("{prefix}\n{clipped}"), next_cursor))
+                Some((format!("{prefix}{sep}{clipped}"), next_cursor))
             });
         if let Some((clipped_body, next_cursor)) = clipped_first {
             body = clipped_body;
@@ -2242,30 +2428,22 @@ fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
             while trimmed_kept > 0 && lines[trimmed_kept - 1].is_empty() {
                 trimmed_kept -= 1;
             }
-            let (_, rebuilt) = take_lossless_line_prefix(&lines[..trimmed_kept], body_cap);
+            let (_, rebuilt) =
+                take_lossless_line_prefix(&lines_with_eol[..trimmed_kept], body_cap);
             body = rebuilt;
         }
-        let mut footer = String::new();
-        if !cursor.is_empty() {
-            footer.push('\n');
-            footer.push_str(&cursor);
-        }
-        footer.push_str(&spill_footer);
-        let candidate = if body.is_empty() {
-            footer.trim_start_matches('\n').to_string()
-        } else {
-            format!("{body}{footer}")
-        };
+        let candidate = join_body_and_footer(&body, &cursor, &spill_footer);
+        let footer_len = candidate.len().saturating_sub(body.len());
         if candidate.len() <= budget {
             // If we left noticeable slack because initial reserve was conservative, tighten once.
             let slack = budget - candidate.len();
-            if slack > 128 && reserve > footer.len() + 6 {
-                reserve = footer.len() + 6;
+            if slack > 128 && reserve > footer_len + 6 {
+                reserve = footer_len + 6;
                 continue;
             }
             return candidate;
         }
-        reserve = footer.len() + 12;
+        reserve = footer_len + 12;
     }
 
     let footer = if spill_footer.is_empty() {
@@ -2415,7 +2593,8 @@ fn format_search_overflow(text: &str, budget: usize, hint: &JumpHint) -> String 
     if budget == 0 || text.len() <= budget {
         return text.to_string();
     }
-    let lines: Vec<&str> = text.lines().collect();
+    let lines_with_eol = split_lines_with_eol(text);
+    let lines: Vec<&str> = lines_with_eol.iter().map(|&(b, _)| b).collect();
     let total_lines = lines.len();
     let file_prefixed = is_grep_file_prefixed(&lines);
     let spill_footer = spill_footer_for_hint(hint);
@@ -2430,7 +2609,7 @@ fn format_search_overflow(text: &str, budget: usize, hint: &JumpHint) -> String 
         (usable / 3).max(64)
     };
     let initial_prefix_cap = usable.saturating_sub(hist_cap + 2);
-    let (mut kept, mut body) = take_lossless_line_prefix(&lines, initial_prefix_cap);
+    let (mut kept, mut body) = take_lossless_line_prefix(&lines_with_eol, initial_prefix_cap);
     let mut summary = format_search_remaining_summary(
         &lines[kept.min(total_lines)..],
         kept,
@@ -2440,10 +2619,11 @@ fn format_search_overflow(text: &str, budget: usize, hint: &JumpHint) -> String 
     );
 
     // Reclaim unused histogram space when remaining files fit in a short summary.
-    let used = body.len() + usize::from(!summary.is_empty()) + summary.len();
+    let sep_len = usize::from(!body.is_empty() && !body.ends_with('\n') && !summary.is_empty());
+    let used = body.len() + sep_len + summary.len();
     if used + 128 < usable && kept < total_lines {
         let expanded_cap = usable.saturating_sub(summary.len() + 32);
-        let (k2, b2) = take_lossless_line_prefix(&lines, expanded_cap);
+        let (k2, b2) = take_lossless_line_prefix(&lines_with_eol, expanded_cap);
         if k2 > kept {
             let s2 = format_search_remaining_summary(
                 &lines[k2.min(total_lines)..],
@@ -2452,7 +2632,8 @@ fn format_search_overflow(text: &str, budget: usize, hint: &JumpHint) -> String 
                 file_prefixed,
                 usable.saturating_sub(b2.len() + 2),
             );
-            let cand_len = b2.len() + usize::from(!s2.is_empty()) + s2.len();
+            let sep2 = usize::from(!b2.is_empty() && !b2.ends_with('\n') && !s2.is_empty());
+            let cand_len = b2.len() + sep2 + s2.len();
             if cand_len <= usable {
                 kept = k2;
                 body = b2;
@@ -2461,21 +2642,350 @@ fn format_search_overflow(text: &str, budget: usize, hint: &JumpHint) -> String 
         }
     }
 
-    let mut out = body;
-    if !summary.is_empty() && kept < total_lines {
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(&summary);
-    }
-    if !spill_footer.is_empty() && out.len() + spill_footer.len() <= budget {
-        out.push_str(&spill_footer);
-    }
+    let active_summary = if kept < total_lines {
+        summary.as_str()
+    } else {
+        ""
+    };
+    let out = join_body_and_footer(&body, active_summary, &spill_footer);
     if out.len() > budget {
-        fit_head_utf8_fence_safe(&out, budget)
+        let without_spill = join_body_and_footer(&body, active_summary, "");
+        if without_spill.len() <= budget {
+            without_spill
+        } else {
+            fit_head_utf8_fence_safe(&out, budget)
+        }
     } else {
         out
     }
+}
+
+const MAX_OUTLINE_ITEMS: usize = 12;
+const MAX_DIFF_FILES: usize = 6;
+const MAX_SUMMARY_ITEM_CHARS: usize = 72;
+
+fn truncate_summary_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
+/// Summarizes code declarations found in omitted trailing lines of a `cat` spill.
+pub(crate) fn summarize_omitted_code_outline(
+    omitted_lines: &[&str],
+    file_path: &str,
+    first_omitted_line: usize,
+    max_bytes: usize,
+) -> Option<String> {
+    if omitted_lines.is_empty() || max_bytes < 64 {
+        return None;
+    }
+    let ext = std::path::Path::new(file_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)?;
+    // The omitted suffix alone cannot tell whether a Markdown fence was open.
+    if !crate::builtins_code::has_outline_rules(&ext) || matches!(ext.as_str(), "md" | "markdown") {
+        return None;
+    }
+
+    let mut items: Vec<String> = Vec::new();
+    let mut total_found = 0usize;
+    for (idx, &raw) in omitted_lines.iter().enumerate() {
+        if !crate::builtins_code::is_outline_line(&ext, raw) {
+            continue;
+        }
+        total_found += 1;
+        if items.len() < MAX_OUTLINE_ITEMS {
+            let line_no = first_omitted_line + idx;
+            let trimmed = truncate_summary_chars(raw.trim(), MAX_SUMMARY_ITEM_CHARS);
+            items.push(format!("L{line_no}: {trimmed}"));
+        }
+    }
+    if items.is_empty() {
+        return None;
+    }
+
+    let mut out = format!("[omitted outline ({total_found} symbols):");
+    let mut shown = 0usize;
+    for item in &items {
+        let sep = if shown == 0 { " " } else { " | " };
+        if out.len() + sep.len() + item.len() + 16 > max_bytes {
+            break;
+        }
+        out.push_str(sep);
+        out.push_str(item);
+        shown += 1;
+    }
+    if shown == 0 {
+        return None;
+    }
+    let remaining = total_found.saturating_sub(shown);
+    if remaining > 0 {
+        out.push_str(&format!(" (+{remaining} more)"));
+    }
+    out.push(']');
+    if out.len() <= max_bytes {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+#[derive(Default)]
+struct DiffFileStat<'a> {
+    path: &'a str,
+    adds: usize,
+    dels: usize,
+}
+
+fn parse_unified_hunk_counts(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (ranges, _) = rest.split_once(" @@")?;
+    let (old_spec, new_spec) = ranges.split_once(" +")?;
+    let parse_count = |spec: &str| -> Option<usize> {
+        match spec.split_once(',') {
+            Some((start, cnt)) => {
+                let _ = start.parse::<usize>().ok()?;
+                cnt.parse::<usize>().ok()
+            }
+            None => {
+                let _ = spec.parse::<usize>().ok()?;
+                Some(1)
+            }
+        }
+    };
+    Some((parse_count(old_spec)?, parse_count(new_spec)?))
+}
+
+fn clean_diff_header_path(raw: &str) -> &str {
+    let before_tab = raw.split('\t').next().unwrap_or(raw).trim();
+    let unquoted = before_tab
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(before_tab);
+    unquoted.strip_prefix("b/").unwrap_or(unquoted)
+}
+
+fn parse_git_diff_b_path(rest: &str) -> &str {
+    if let Some((_, b_side)) = rest.rsplit_once(" b/") {
+        return b_side.trim_end_matches('"');
+    }
+    let tok = rest.split_whitespace().nth(1).unwrap_or(rest);
+    clean_diff_header_path(tok)
+}
+
+fn select_or_push_diff_file<'a>(files: &mut Vec<DiffFileStat<'a>>, path: &'a str) {
+    if files.last().is_some_and(|f| f.path == path) {
+        return;
+    }
+    if let Some(pos) = files.iter().position(|f| f.path == path) {
+        if pos + 1 != files.len() {
+            let item = files.remove(pos);
+            files.push(item);
+        }
+        return;
+    }
+    files.push(DiffFileStat {
+        path,
+        adds: 0,
+        dels: 0,
+    });
+}
+
+#[allow(dead_code)]
+pub(crate) fn summarize_omitted_diff(omitted_lines: &[&str], max_bytes: usize) -> Option<String> {
+    summarize_omitted_diff_from(omitted_lines, 0, max_bytes)
+}
+
+/// Summarizes omitted unified diff lines (`kept..all_lines.len()`), tracking active file headers
+/// and exact hunk line counts from line 0 so SQL `--- comment` lines inside hunks are never
+/// misread as file headers and both `git diff` and fastsh plain `---`/`+++` headers are counted.
+fn summarize_omitted_diff_from(
+    all_lines: &[&str],
+    kept: usize,
+    max_bytes: usize,
+) -> Option<String> {
+    if kept >= all_lines.len() || max_bytes < 48 {
+        return None;
+    }
+    let mut files: Vec<DiffFileStat<'_>> = Vec::new();
+    let mut active_file: Option<&str> = None;
+    let mut pending_git_header = false;
+    let mut old_rem = 0usize;
+    let mut new_rem = 0usize;
+    let mut orphan_adds = 0usize;
+    let mut orphan_dels = 0usize;
+    let mut omitted_hunks = 0usize;
+
+    let mut i = 0usize;
+    while i < all_lines.len() {
+        let line = all_lines[i];
+        let in_omitted = i >= kept;
+        let in_hunk = old_rem > 0 || new_rem > 0;
+
+        if !in_hunk {
+            if let Some(rest) = line.strip_prefix("diff --git ") {
+                let path = parse_git_diff_b_path(rest);
+                active_file = Some(path);
+                pending_git_header = true;
+                if in_omitted {
+                    select_or_push_diff_file(&mut files, path);
+                }
+                i += 1;
+                continue;
+            }
+            if let (Some(old_hdr), Some(new_hdr)) = (
+                line.strip_prefix("--- "),
+                all_lines.get(i + 1).and_then(|s| s.strip_prefix("+++ ")),
+            ) {
+                let candidate = clean_diff_header_path(new_hdr);
+                let path = if candidate == "/dev/null" {
+                    let old_clean = clean_diff_header_path(old_hdr);
+                    old_clean.strip_prefix("a/").unwrap_or(old_clean)
+                } else {
+                    candidate
+                };
+                if !path.is_empty() {
+                    active_file = Some(path);
+                    pending_git_header = false;
+                    if in_omitted || (i + 1) >= kept {
+                        select_or_push_diff_file(&mut files, path);
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(new_hdr) = pending_git_header
+                .then(|| line.strip_prefix("+++ "))
+                .flatten()
+            {
+                let candidate = clean_diff_header_path(new_hdr);
+                if candidate != "/dev/null" && !candidate.is_empty() {
+                    active_file = Some(candidate);
+                    if in_omitted {
+                        select_or_push_diff_file(&mut files, candidate);
+                    }
+                }
+                pending_git_header = false;
+                i += 1;
+                continue;
+            }
+            if let Some((o, n)) = parse_unified_hunk_counts(line) {
+                old_rem = o;
+                new_rem = n;
+                pending_git_header = false;
+                if in_omitted {
+                    omitted_hunks += 1;
+                    if let Some(path) = active_file {
+                        select_or_push_diff_file(&mut files, path);
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            // Fallback for truncated or headerless unified diff fragments starting mid-hunk.
+            if in_omitted && line.starts_with('+') && !line.starts_with("+++") {
+                if let Some(path) = active_file {
+                    select_or_push_diff_file(&mut files, path);
+                    files.last_mut().unwrap().adds += 1;
+                } else {
+                    orphan_adds += 1;
+                }
+            } else if in_omitted && line.starts_with('-') && !line.starts_with("---") {
+                if let Some(path) = active_file {
+                    select_or_push_diff_file(&mut files, path);
+                    files.last_mut().unwrap().dels += 1;
+                } else {
+                    orphan_dels += 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        // Inside an active `@@ -old +new @@` hunk: lines beginning with `-` (even `--- sql`)
+        // or `+` (even `+++ divider`) are content lines, never file headers!
+        if line.starts_with("\\ ") {
+            i += 1;
+            continue;
+        }
+        if line.starts_with('-') && old_rem > 0 {
+            old_rem -= 1;
+            if in_omitted {
+                if let Some(path) = active_file {
+                    select_or_push_diff_file(&mut files, path);
+                    files.last_mut().unwrap().dels += 1;
+                } else {
+                    orphan_dels += 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if line.starts_with('+') && new_rem > 0 {
+            new_rem -= 1;
+            if in_omitted {
+                if let Some(path) = active_file {
+                    select_or_push_diff_file(&mut files, path);
+                    files.last_mut().unwrap().adds += 1;
+                } else {
+                    orphan_adds += 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if (line.starts_with(' ') || line.is_empty()) && old_rem > 0 && new_rem > 0 {
+            old_rem -= 1;
+            new_rem -= 1;
+            i += 1;
+            continue;
+        }
+        // Unexpected line before hunk counts reached zero (e.g. truncated diff): exit hunk and re-evaluate.
+        old_rem = 0;
+        new_rem = 0;
+    }
+
+    if files.is_empty() {
+        if orphan_adds == 0 && orphan_dels == 0 && omitted_hunks == 0 {
+            return None;
+        }
+        let s = format!(
+            "[omitted diff summary: +{orphan_adds}/-{orphan_dels} lines across {omitted_hunks} hunk(s)]"
+        );
+        return (s.len() <= max_bytes).then_some(s);
+    }
+
+    let mut out = if omitted_hunks > 0 {
+        format!(
+            "[omitted diff summary: {} file(s), {omitted_hunks} hunk(s) — ",
+            files.len()
+        )
+    } else {
+        format!("[omitted diff summary: {} file(s) — ", files.len())
+    };
+    let mut shown = 0usize;
+    for stat in files.iter().take(MAX_DIFF_FILES) {
+        let entry = format!("{} (+{}/-{})", stat.path, stat.adds, stat.dels);
+        let sep = if shown == 0 { "" } else { ", " };
+        if out.len() + sep.len() + entry.len() + 14 > max_bytes {
+            break;
+        }
+        out.push_str(sep);
+        out.push_str(&entry);
+        shown += 1;
+    }
+    if shown == 0 {
+        return None;
+    }
+    let extra = files.len().saturating_sub(shown);
+    if extra > 0 {
+        out.push_str(&format!(", +{extra} more"));
+    }
+    out.push(']');
+    (out.len() <= max_bytes).then_some(out)
 }
 
 fn format_exact_read_overflow(
@@ -2488,95 +2998,132 @@ fn format_exact_read_overflow(
     if budget == 0 || text.len() <= budget {
         return text.to_string();
     }
-    let lines: Vec<&str> = text.lines().collect();
+    let lines_with_eol = split_lines_with_eol(text);
+    let lines: Vec<&str> = lines_with_eol.iter().map(|&(b, _)| b).collect();
     let total_lines = lines.len();
     let spill_footer = spill_footer_for_hint(hint);
-    let mut reserve = spill_footer.len() + 140;
 
-    for _ in 0..3 {
+    // Reserve `continue: slice` + spill path FIRST. Optional summary slack (`min(budget/5, 420)`)
+    // is reserved only when the budget has comfortable room for real body content + base footer;
+    // if the combined candidate overflows, the summary is ALWAYS dropped first.
+    let summary_slack_cap = (budget / 5).min(420);
+    let base_reserve_est = spill_footer.len() + 96;
+    let mut want_summary = matches!(kind, ExactReadKind::Cat | ExactReadKind::Diff)
+        && summary_slack_cap >= 64
+        && budget >= base_reserve_est + summary_slack_cap + 64;
+    let mut reserve = if want_summary {
+        base_reserve_est + summary_slack_cap
+    } else {
+        spill_footer.len() + 112
+    };
+
+    for _ in 0..4 {
         let body_cap = budget.saturating_sub(reserve);
-        if body_cap < 24 {
+        if body_cap < 16 {
+            if want_summary {
+                want_summary = false;
+                reserve = spill_footer.len() + 96;
+                continue;
+            }
             break;
         }
-        let (kept, body) = take_lossless_line_prefix(&lines, body_cap);
+        let (kept, body) = take_lossless_line_prefix(&lines_with_eol, body_cap);
         let rem = total_lines.saturating_sub(kept);
-        let marker = if rem == 0 {
+        let base_marker = if rem == 0 {
             String::new()
         } else {
             match (kind, single_file) {
-                (ExactReadKind::Cat, Some(file)) if kept > 0 => {
+                (ExactReadKind::Cat, Some(file)) => {
                     let target = shell_quote_slice_target(file, kept + 1, total_lines);
-                    let mut marker = format!("[truncated at L{kept}/{total_lines} — continue: slice {target}]");
-                    if let Some(hint) = crate::output_summary::summarize_omitted_code_outline(
-                        &lines[kept..], file, kept + 1, (budget / 5).min(420),
-                    ) {
-                        marker.push('\n');
-                        marker.push_str(&hint);
-                    }
-                    marker
-                }
-                (ExactReadKind::Diff, _) => {
-                    let mut rem_files: Vec<&str> = Vec::new();
-                    for l in &lines[kept..] {
-                        if let Some(rest) = l.strip_prefix("diff --git ") {
-                            let f = rest
-                                .split_whitespace()
-                                .nth(1)
-                                .unwrap_or(rest)
-                                .trim_start_matches("b/");
-                            if !rem_files.contains(&f) {
-                                rem_files.push(f);
-                            }
-                        } else if let Some(f) = l.strip_prefix("+++ b/") {
-                            if !rem_files.contains(&f) {
-                                rem_files.push(f);
-                            }
-                        }
-                    }
-                    if rem_files.is_empty() {
-                        format!("[truncated at line {kept}/{total_lines} (+{rem} more lines)]")
+                    if kept > 0 {
+                        format!("[truncated at L{kept}/{total_lines} — continue: slice {target}]")
+                    } else if !body.is_empty() {
+                        format!(
+                            "[L1 clipped mid-line (0/{total_lines} full lines) — continue: slice {target}]"
+                        )
                     } else {
-                        let shown: Vec<&str> = rem_files.iter().copied().take(6).collect();
-                        let extra = rem_files.len().saturating_sub(shown.len());
-                        if extra > 0 {
-                            format!(
-                                "[truncated at line {kept}/{total_lines} (+{rem} more lines); +{} more file(s) in diff: {}, +{extra} more]",
-                                rem_files.len(),
-                                shown.join(", ")
-                            )
-                        } else {
-                            format!(
-                                "[truncated at line {kept}/{total_lines} (+{rem} more lines); +{} more file(s) in diff: {}]",
-                                rem_files.len(),
-                                shown.join(", ")
-                            )
-                        }
+                        format!("[truncated before L1/{total_lines} — continue: slice {target}]")
                     }
                 }
                 _ => format!("[truncated at line {kept}/{total_lines} (+{rem} more lines)]"),
             }
         };
 
-        let mut footer = String::new();
-        if !marker.is_empty() {
-            footer.push('\n');
-            footer.push_str(&marker);
+        let base_cand = join_body_and_footer(&body, &base_marker, &spill_footer);
+        let base_footer_len = base_cand.len().saturating_sub(body.len());
+        if base_cand.len() > budget {
+            // Base candidate itself exceeded budget: drop any summary ambition and reserve exact base footer.
+            want_summary = false;
+            reserve = base_footer_len + 12;
+            continue;
         }
-        footer.push_str(&spill_footer);
-        let cand = if body.is_empty() {
-            footer.trim_start_matches('\n').to_string()
-        } else {
-            format!("{body}{footer}")
-        };
-        if cand.len() <= budget {
-            let slack = budget - cand.len();
-            if slack > 128 && reserve > footer.len() + 6 {
-                reserve = footer.len() + 6;
-                continue;
+
+        // Base (`continue: slice` + spill path) fits! Now attach summary ONLY if it fits within slack.
+        let avail_for_summary = (budget - base_cand.len())
+            .saturating_sub(1)
+            .min(summary_slack_cap);
+        let summary_opt = if rem > 0 && avail_for_summary >= 48 {
+            match (kind, single_file) {
+                (ExactReadKind::Cat, Some(file)) => summarize_omitted_code_outline(
+                    &lines[kept..],
+                    file,
+                    kept + 1,
+                    avail_for_summary,
+                ),
+                (ExactReadKind::Diff, _) => {
+                    summarize_omitted_diff_from(&lines, kept, avail_for_summary)
+                }
+                _ => None,
             }
-            return cand;
+        } else {
+            None
+        };
+
+        if let Some(summary) = summary_opt {
+            let combined_marker = if base_marker.is_empty() {
+                summary
+            } else {
+                format!("{base_marker}\n{summary}")
+            };
+            let with_summary = join_body_and_footer(&body, &combined_marker, &spill_footer);
+            if with_summary.len() <= budget {
+                let full_footer_len = with_summary.len().saturating_sub(body.len());
+                let slack = budget - with_summary.len();
+                if slack > 128 && reserve > full_footer_len + 6 {
+                    reserve = full_footer_len + 6;
+                    continue;
+                }
+                return with_summary;
+            }
+            // Summary overflowed -> drop summary FIRST; `base_cand` already fits `<= budget`!
+            return base_cand;
         }
-        reserve = footer.len() + 12;
+
+        // No summary produced (or no room for summary): reclaim any over-reserved summary slack for body!
+        let slack = budget - base_cand.len();
+        if (want_summary || slack > 128) && reserve > base_footer_len + 6 {
+            want_summary = false;
+            reserve = base_footer_len + 6;
+            continue;
+        }
+        return base_cand;
+    }
+
+    if let (ExactReadKind::Cat, Some(file)) = (kind, single_file) {
+        let target = shell_quote_slice_target(file, 1, total_lines);
+        let min_marker = format!("[truncated at L0/{total_lines} — continue: slice {target}]");
+        let min_with_spill = format!("{min_marker}{spill_footer}");
+        if min_with_spill.len() <= budget {
+            return BudgetFrame {
+                header: "",
+                body: text.trim_end_matches(['\r', '\n']),
+                footer: &format!("\n{min_with_spill}"),
+            }
+            .render(budget, CutMode::Head);
+        }
+        if min_marker.len() <= budget {
+            return min_marker;
+        }
     }
 
     BudgetFrame {
@@ -3064,6 +3611,46 @@ fn allocate_batch_body_budgets(
     BatchBudgetPlan { alloc, reserved }
 }
 
+/// Error-weighted variant: failed jobs are funded before passing jobs (passing jobs keep a
+/// visibility floor first), falling back to plain fairness when reservations exist or no job failed.
+fn allocate_batch_body_budgets_weighted(
+    body_lens: &[usize],
+    requests: &[usize],
+    body_budget: usize,
+    failed: &[bool],
+) -> BatchBudgetPlan {
+    let n = body_lens.len();
+    let any_failed = failed.iter().any(|&f| f);
+    let total_need: usize = body_lens
+        .iter()
+        .zip(requests.iter())
+        .map(|(&len, &req)| req.min(len))
+        .fold(0usize, usize::saturating_add);
+    if !any_failed || total_need > 0 || n == 0 {
+        return allocate_batch_body_budgets(body_lens, requests, body_budget);
+    }
+    let mut alloc = vec![0usize; n];
+    // Visibility floor for passing jobs: up to 128 B each, at most a quarter of budget.
+    let passing: Vec<usize> = (0..n).filter(|&i| !failed[i] && body_lens[i] > 0).collect();
+    let floor_caps: Vec<usize> = body_lens
+        .iter()
+        .enumerate()
+        .map(|(i, &len)| if failed[i] { 0 } else { len.min(128) })
+        .collect();
+    let floor_budget = floor_caps.iter().sum::<usize>().min(body_budget / 4);
+    let floor_left = water_fill_budget(&mut alloc, &floor_caps, passing.clone(), floor_budget);
+    // Fund failed jobs next (fair among themselves) with everything except the spent floor.
+    let failed_idx: Vec<usize> = (0..n).filter(|&i| failed[i]).collect();
+    let after_floor = body_budget.saturating_sub(floor_budget - floor_left);
+    let fail_left = water_fill_budget(&mut alloc, body_lens, failed_idx, after_floor);
+    // Leftover goes to passing jobs.
+    water_fill_budget(&mut alloc, body_lens, passing, fail_left);
+    BatchBudgetPlan {
+        alloc,
+        reserved: vec![0; n],
+    }
+}
+
 /// Raises the lowest `alloc[i]` among `idx` first (max-min fairness), never past `caps[i]`,
 /// until `rem` is spent or every job in `idx` is capped. Returns the unspent bytes.
 fn water_fill_budget(alloc: &mut [usize], caps: &[usize], idx: Vec<usize>, mut rem: usize) -> usize {
@@ -3161,7 +3748,8 @@ pub fn format_budgeted_batch_measured(
         let codec = codecs.get(idx).unwrap_or(&OutputCodec::Auto);
         match res {
             Ok(run) => {
-                let failed = crate::metrics::is_mcp_failure(&jobs[idx].cmd, run);
+                let job_cmd = jobs.get(idx).map(|j| j.cmd.as_str()).unwrap_or("");
+                let failed = crate::metrics::is_command_failure(job_cmd, run);
                 if failed {
                     error_count += 1;
                 }
@@ -3207,6 +3795,53 @@ pub fn format_budgeted_batch_measured(
         + jobs.len().saturating_sub(1) * 2
         + batch_footer.len();
 
+    // Intra-batch dedup (`[same as #k]`) for byte-identical successful jobs and identical
+    // non-skipped validation errors: applied ONLY when `compact == true` or under batch overflow,
+    // never altering fitting default (`compact == false`) output.
+    let mut dup_of: Vec<Option<usize>> = vec![None; streams_list.len()];
+    let use_batch_dedup = compact || (total_budget > 0 && raw_len > total_budget);
+    if use_batch_dedup {
+        for i in 0..streams_list.len() {
+            if streams_list[i].combined_len() <= "[same as #1]\n".len() {
+                continue;
+            }
+            match batch.results.get(i) {
+                Some(Ok(_)) if !exit_failed_flags[i] => {
+                    for j in 0..i {
+                        if !exit_failed_flags[j]
+                            && matches!(batch.results.get(j), Some(Ok(_)))
+                            && streams_list[j].combined_len() == streams_list[i].combined_len()
+                            && streams_list[j].stdout == streams_list[i].stdout
+                            && streams_list[j].stderr == streams_list[i].stderr
+                        {
+                            let marker_len = format!("[same as #{}]\n", j + 1).len();
+                            if streams_list[i].combined_len() > marker_len {
+                                dup_of[i] = Some(j);
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some(Err(err_i))
+                    if !err_i.starts_with("skipped:")
+                        && err_i != "cancelled"
+                        && !err_i.starts_with("invalid batch (see #") =>
+                {
+                    for j in 0..i {
+                        if matches!(batch.results.get(j), Some(Err(err_j)) if err_j == err_i) {
+                            let marker_len = format!("[same as #{}]\n", j + 1).len();
+                            if streams_list[i].combined_len() > marker_len {
+                                dup_of[i] = Some(j);
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     let assemble_with = |hdrs: &[String], cur_bodies: &[String], extra_note: Option<&str>| -> String {
         let mut out = String::new();
         for i in 0..jobs.len() {
@@ -3242,14 +3877,22 @@ pub fn format_budgeted_batch_measured(
                 text.push_str("\n\n");
             }
             text.push_str(&headers[i]);
-            streams_list[i].push_combined_into(&mut text, !footers[i].is_empty());
+            let trailing_lf = !footers[i].is_empty();
+            if let Some(k) = dup_of[i] {
+                text.push_str(&format!("[same as #{}]", k + 1));
+                if trailing_lf {
+                    text.push('\n');
+                }
+            } else {
+                streams_list[i].push_combined_into(&mut text, trailing_lf);
+            }
             text.push_str(&footers[i]);
         }
         text.push_str(&batch_footer);
         let len = text.len();
         return FormattedOutput {
             text,
-            raw_bytes: len,
+            raw_bytes: raw_len.max(len),
             sent_bytes: len,
             spilled: false,
         };
@@ -3307,7 +3950,18 @@ pub fn format_budgeted_batch_measured(
         .iter()
         .map(|j| j.reserve_output_bytes.unwrap_or(0))
         .collect();
-    let mut plan = allocate_batch_body_budgets(&body_lens, &requests, body_budget);
+    let effective_body_lens: Vec<usize> = (0..jobs.len())
+        .map(|i| match dup_of.get(i).copied().flatten() {
+            Some(k) => format!("[same as #{}]\n", k + 1).len(),
+            None => body_lens[i],
+        })
+        .collect();
+    let mut plan = allocate_batch_body_budgets_weighted(
+        &effective_body_lens,
+        &requests,
+        body_budget,
+        &exit_failed_flags,
+    );
     let has_reservations = plan.reserved.iter().any(|&r| r > 0);
     let hint = match spill_path_str {
         Some(path) => JumpHint::SpillFile {
@@ -3317,6 +3971,13 @@ pub fn format_budgeted_batch_measured(
         None => JumpHint::None,
     };
     let render_body = |i: usize, share: usize| {
+        if let Some(k) = dup_of.get(i).copied().flatten() {
+            let marker = format!("[same as #{}]", k + 1);
+            if share >= marker.len() {
+                return format!("{marker}\n");
+            }
+            return String::new();
+        }
         let s = &streams_list[i];
         let codec = codecs.get(i).unwrap_or(&OutputCodec::Auto);
         if body_lens[i] <= share {
@@ -3364,7 +4025,7 @@ pub fn format_budgeted_batch_measured(
     for (i, &share) in plan.alloc.iter().enumerate() {
         if requests[i] > 0
             && requests[i] <= share
-            && share < body_lens[i].min(BATCH_MIN_VISIBLE_BYTES)
+            && share < effective_body_lens[i].min(BATCH_MIN_VISIBLE_BYTES)
         {
             deferred.push(i);
             capped_bodies.push(String::new());
@@ -3376,7 +4037,7 @@ pub fn format_budgeted_batch_measured(
     }
     if !deferred.is_empty() {
         if spare > 0 {
-            let caps: Vec<_> = body_lens
+            let caps: Vec<_> = effective_body_lens
                 .iter()
                 .map(|&len| len.min(BATCH_MIN_VISIBLE_BYTES))
                 .collect();
@@ -3447,9 +4108,11 @@ pub fn format_budgeted_batch_measured(
         .enumerate()
         .map(|(i, b)| {
             if (plan.reserved[i] > 0 && b.len() <= plan.reserved[i])
-                || (body_lens[i] <= plan.alloc[i] && b.len() <= BATCH_MIN_VISIBLE_BYTES)
+                || (effective_body_lens[i] <= plan.alloc[i] && b.len() <= BATCH_MIN_VISIBLE_BYTES)
             {
                 b.clone()
+            } else if exit_failed_flags[i] && b.len() > 512 {
+                truncate_head_tail_strict(b, 512, "")
             } else if b.len() > 128 {
                 truncate_head_tail_strict(b, 128, "")
             } else {
@@ -5250,5 +5913,486 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
         assert!(rendered3.len() <= 1024, "exceeded budget: {}", rendered3.len());
         assert!(rendered3.contains("aaaaaaaaaa"), "{rendered3}");
         assert!(rendered3.contains("[truncated mid-line at one.js:L1]"), "{rendered3}");
+    }
+
+    #[test]
+    fn json_escaped_len_matches_serde_json_across_ascii_utf8_and_control_bytes() {
+        let samples = [
+            "",
+            "clean ascii prose without escapes",
+            "🦀αβγ…日本語\u{10348}",
+            "\"quoted\" and \\backslash\\ C:\\Users\\Windows 11\\fastsh.exe",
+            "line1\r\nline2\nline3\tcol2",
+            "\x08backspace\x0Cformfeed",
+            "\x00\x01\x02\x1b\x1f\x7f",
+            "mixed \"quote\" \\\r\n\t\x08\x0C\x01\x1F — UTF-8 漢字 🚀!",
+        ];
+        for s in samples {
+            let expected = serde_json::to_string(s).unwrap().len() - 2;
+            assert_eq!(
+                json_escaped_len(s),
+                expected,
+                "mismatch for sample {s:?}"
+            );
+        }
+        // Exhaustively verify every single ASCII byte 0x00..=0x7F individually.
+        for b in 0u8..=0x7F {
+            let ch = b as char;
+            let s = ch.to_string();
+            let expected = serde_json::to_string(&s).unwrap().len() - 2;
+            assert_eq!(
+                json_escaped_len(&s),
+                expected,
+                "mismatch for byte 0x{b:02X}"
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_wire_cap_and_enforce_wire_budget_preserve_clean_prose_and_cap_escaped_payloads() {
+        assert_eq!(antigravity_wire_cap(0), None);
+        assert_eq!(antigravity_wire_cap(4_000), Some(9_200));
+        assert_eq!(antigravity_wire_cap(8_800), Some(9_200));
+        assert_eq!(antigravity_wire_cap(8_801), None);
+        assert_eq!(antigravity_wire_cap(16_384), None);
+
+        // 1. 8,500 B clean prose stays 100% whole without any re-render penalty.
+        let mut clean_prose = String::new();
+        while clean_prose.len() + 85 <= 8_500 {
+            clean_prose.push_str(
+                "Clean technical prose sentence without dense quotes or control characters here!!\n",
+            );
+        }
+        while clean_prose.len() < 8_500 {
+            clean_prose.push('a');
+        }
+        assert_eq!(clean_prose.len(), 8_500);
+        assert!(json_escaped_len(&clean_prose) <= 9_200);
+        let mut prose_calls = 0usize;
+        let kept_prose = enforce_wire_budget(8_800, 9_200, |cap| {
+            prose_calls += 1;
+            format_capped_run(&mk_run(&clean_prose), cap, false)
+        });
+        assert_eq!(prose_calls, 1, "clean prose should fit on pass 1");
+        assert!(
+            kept_prose.starts_with(&clean_prose),
+            "8,500 B clean prose must stay whole"
+        );
+        assert!(json_escaped_len(&kept_prose) <= 9_200);
+
+        // 2. 7,600 B quote-heavy JSON (`"` x 2,500): fits raw 8,800 B cap, exceeds 9,500 B escaped!
+        let mut quote_heavy = String::from("{");
+        for i in 0..625 {
+            if i > 0 {
+                quote_heavy.push(',');
+            }
+            quote_heavy.push_str(&format!("\"k{i:03}\":\"v\""));
+        }
+        quote_heavy.push('}');
+        while quote_heavy.len() < 7_600 {
+            quote_heavy.push('"');
+        }
+        assert!(quote_heavy.len() <= 8_000);
+        assert!(
+            json_escaped_len(&quote_heavy) > 9_500,
+            "fixture must cross 9,500 B escaped: {}",
+            json_escaped_len(&quote_heavy)
+        );
+        let capped_quotes = enforce_wire_budget(8_800, 9_200, |cap| {
+            format_capped_run(&mk_run(&quote_heavy), cap, false)
+        });
+        assert!(
+            json_escaped_len(&capped_quotes) <= 9_200,
+            "quote-heavy escaped len exceeded 9200: {}",
+            json_escaped_len(&capped_quotes)
+        );
+
+        // 3. CRLF-heavy logs (`\r\n` = 4 escaped bytes) + Windows backslash paths (`\\`).
+        let mut crlf_paths = String::new();
+        for i in 0..400 {
+            crlf_paths.push_str(&format!(
+                "C:\\Users\\Dev\\Project\\subdir_{i:03}\\src\\module\\file.rs\r\n"
+            ));
+        }
+        let capped_crlf = enforce_wire_budget(8_800, 9_200, |cap| {
+            format_capped_run_for_cmd(&mk_run(&crlf_paths), "cat paths.txt", cap, false)
+        });
+        assert!(
+            json_escaped_len(&capped_crlf) <= 9_200,
+            "CRLF/path escaped len exceeded 9200: {}",
+            json_escaped_len(&capped_crlf)
+        );
+
+        // 4. Control-character payload (`\x01` = 6 escaped bytes each) + fenced code safety.
+        let ctrl_payload = format!("```rust\n{}\n```\n", "\x01\x02abc".repeat(2_000));
+        let capped_ctrl = enforce_wire_budget(8_800, 9_200, |cap| {
+            ctrl_payload[..floor_char_boundary(&ctrl_payload, cap.min(ctrl_payload.len()))]
+                .to_string()
+        });
+        assert!(
+            json_escaped_len(&capped_ctrl) <= 9_200,
+            "control-char escaped len exceeded 9200: {}",
+            json_escaped_len(&capped_ctrl)
+        );
+        assert!(
+            scan_unclosed_fence(&capped_ctrl).is_none(),
+            "wire trim left unclosed code fence:\n{capped_ctrl}"
+        );
+    }
+
+    #[test]
+    fn overflow_formatters_preserve_mixed_crlf_and_lf_and_clipped_first_line_does_not_skip_l1() {
+        // Mixed CRLF and LF lines: neither uniform LF nor uniform CRLF conversion can pass!
+        let mut mixed = String::from("alpha_crlf\r\nbeta_lf\ngamma_crlf\r\ndelta_lf\n");
+        for i in 0..80 {
+            if i % 2 == 0 {
+                mixed.push_str(&format!("tail_crlf_{i:02}_padding_text\r\n"));
+            } else {
+                mixed.push_str(&format!("tail_lf_{i:02}_padding_text\n"));
+            }
+        }
+
+        let exact = format_exact_read_overflow(
+            &mixed,
+            &ExactReadKind::Cat,
+            Some("mixed.txt"),
+            320,
+            &JumpHint::None,
+        );
+        assert!(exact.len() <= 320);
+        assert!(
+            exact.starts_with("alpha_crlf\r\nbeta_lf\ngamma_crlf\r\ndelta_lf\n"),
+            "exact-read overflow altered mixed EOLs:\n{exact:?}"
+        );
+        assert!(!exact.contains("beta_lf\r\n"), "LF was falsely converted to CRLF");
+
+        let slice_in = format!("==> mixed.txt:1-84 (of 84) <==\r\n{mixed}");
+        let sliced = format_slice_overflow(&slice_in, 360, &JumpHint::None);
+        assert!(sliced.len() <= 360);
+        assert!(
+            sliced.starts_with(
+                "==> mixed.txt:1-84 (of 84) <==\r\nalpha_crlf\r\nbeta_lf\ngamma_crlf\r\ndelta_lf\n"
+            ),
+            "slice overflow altered mixed EOLs:\n{sliced:?}"
+        );
+
+        let mut search_mixed = String::from(
+            "a.rs:1:first_crlf\r\na.rs:2:second_lf\nb.rs:3:third_crlf\r\nb.rs:4:fourth_lf\n",
+        );
+        for i in 5..90 {
+            search_mixed.push_str(&format!("c.rs:{i}:extra_match_padding_{i}\r\n"));
+        }
+        let searched = format_search_overflow(&search_mixed, 360, &JumpHint::None);
+        assert!(searched.len() <= 360);
+        assert!(
+            searched.starts_with(
+                "a.rs:1:first_crlf\r\na.rs:2:second_lf\nb.rs:3:third_crlf\r\n"
+            ),
+            "search overflow altered mixed EOLs:\n{searched:?}"
+        );
+
+        // Clipped first line bugfix: kept must be 0 so `continue: slice` starts at L1, not L2!
+        let huge_first = format!("{}\r\nline_two\r\n", "x".repeat(4_000));
+        let split = split_lines_with_eol(&huge_first);
+        let (kept, prefix) = take_lossless_line_prefix(&split, 200);
+        assert_eq!(kept, 0, "clipped first line must not count as a full kept line");
+        assert!(!prefix.is_empty() && prefix.len() <= 200);
+
+        let cat_clipped = format_exact_read_overflow(
+            &huge_first,
+            &ExactReadKind::Cat,
+            Some("big.rs"),
+            300,
+            &JumpHint::None,
+        );
+        assert!(cat_clipped.len() <= 300);
+        assert!(
+            cat_clipped.contains("continue: slice big.rs:1-2"),
+            "clipped L1 must continue from L1, not L2:\n{cat_clipped}"
+        );
+
+        // Even a 1-line oversized file must still emit a truncation marker instead of rem == 0!
+        let single_huge = "z".repeat(4_000);
+        let one_line_out = format_exact_read_overflow(
+            &single_huge,
+            &ExactReadKind::Cat,
+            Some("one.json"),
+            300,
+            &JumpHint::None,
+        );
+        assert!(
+            one_line_out.contains("continue: slice one.json:1-1"),
+            "1-line clipped file lost truncation marker:\n{one_line_out}"
+        );
+    }
+
+    #[test]
+    fn summarizes_omitted_rust_and_java_outline() {
+        let lines = vec![
+            "    let x = 1;",
+            "pub fn alpha(a: i32) -> i32 {",
+            "    a + 1",
+            "}",
+            "pub struct Beta {",
+            "    field: String,",
+            "}",
+        ];
+        let summary = summarize_omitted_code_outline(&lines, "src/demo.rs", 50, 400).unwrap();
+        assert!(summary.contains("omitted outline (2 symbols)"), "{summary}");
+        assert!(summary.contains("L51: pub fn alpha"), "{summary}");
+        assert!(summary.contains("L54: pub struct Beta"), "{summary}");
+    }
+
+    #[test]
+    fn exact_read_overflow_summaries_prioritize_continue_and_parse_diffs_accurately() {
+        let mut rs_file = String::new();
+        for i in 0..30 {
+            rs_file.push_str(&format!("// header comment line {i:02}\n"));
+        }
+        rs_file.push_str("pub fn alpha_handler(x: i32) -> i32 {\n    x + 1\n}\n");
+        rs_file.push_str("pub struct BetaConfig {\n    pub port: u16,\n}\n");
+
+        let spill_hint = JumpHint::SpillFile {
+            path: r"C:\Temp\fastsh-out-1-2-3.txt".into(),
+            is_batch: false,
+        };
+
+        // (a) Comfortable slack -> omitted outline summary appears alongside continue + spill.
+        let with_outline = format_exact_read_overflow(
+            &rs_file,
+            &ExactReadKind::Cat,
+            Some("src/demo.rs"),
+            750,
+            &spill_hint,
+        );
+        assert!(with_outline.len() <= 750, "{}", with_outline.len());
+        assert!(with_outline.contains("continue: slice src/demo.rs:"), "{with_outline}");
+        assert!(with_outline.contains("[omitted outline (2 symbols):"), "{with_outline}");
+        assert!(with_outline.contains("pub fn alpha_handler"), "{with_outline}");
+        assert!(with_outline.contains("pub struct BetaConfig"), "{with_outline}");
+        assert!(with_outline.contains("full output saved to:"), "{with_outline}");
+
+        // (b) Tight budget -> summary drops FIRST while `continue: slice` survives!
+        let tight = format_exact_read_overflow(
+            &rs_file,
+            &ExactReadKind::Cat,
+            Some("src/demo.rs"),
+            190,
+            &spill_hint,
+        );
+        assert!(tight.len() <= 190, "{}", tight.len());
+        assert!(
+            tight.contains("continue: slice src/demo.rs:"),
+            "tight budget evicted continue cursor:\n{tight}"
+        );
+        assert!(
+            !tight.contains("[omitted outline"),
+            "tight budget failed to drop summary first:\n{tight}"
+        );
+
+        // (c) SQL `--- comment` (and `+++ comment`) inside a hunk are NOT miscounted as headers!
+        let sql_diff = "\
+diff --git a/migrations/01.sql b/migrations/01.sql
+--- a/migrations/01.sql
++++ b/migrations/01.sql
+@@ -1,4 +1,4 @@
+ SELECT 1;
+--- old SQL section divider comment
++++ new SQL section divider comment
+-DROP TABLE old_items;
++CREATE TABLE new_items (id INT);
+ SELECT 2;
+diff --git a/migrations/02.sql b/migrations/02.sql
+--- a/migrations/02.sql
++++ b/migrations/02.sql
+@@ -10,1 +10,2 @@
+ SELECT 3;
++INSERT INTO new_items VALUES (1);
+";
+        let sql_lines: Vec<&str> = sql_diff.lines().collect();
+        let sql_summary = summarize_omitted_diff_from(&sql_lines, 0, 400).unwrap();
+        assert!(
+            sql_summary.contains("2 file(s), 2 hunk(s)"),
+            "SQL comments corrupted file/hunk counts: {sql_summary}"
+        );
+        assert!(
+            sql_summary.contains("migrations/01.sql (+2/-2)"),
+            "expected +2/-2 in 01.sql: {sql_summary}"
+        );
+        assert!(
+            sql_summary.contains("migrations/02.sql (+1/-0)"),
+            "expected +1/-0 in 02.sql: {sql_summary}"
+        );
+
+        // Mid-hunk split (`kept = 4`, right before `--- old SQL section divider comment`) still
+        // knows we are inside `migrations/01.sql`'s active hunk!
+        let mid_hunk = summarize_omitted_diff_from(&sql_lines, 4, 400).unwrap();
+        assert!(
+            mid_hunk.contains("2 file(s), 1 hunk(s)"),
+            "mid-hunk split miscounted SQL comment as file header: {mid_hunk}"
+        );
+        assert!(
+            mid_hunk.contains("migrations/01.sql (+2/-2)"),
+            "mid-hunk 01.sql stats wrong: {mid_hunk}"
+        );
+
+        // (d) fastsh plain `--- fileA` / `+++ fileB` unified diff headers (per `text_ops.rs:1782`).
+        let plain_diff = [
+            "--- old/config.toml",
+            "+++ new/config.toml",
+            "@@ -1,2 +1,3 @@",
+            " port = 8080",
+            "-host = \"0.0.0.0\"",
+            "+host = \"127.0.0.1\"",
+            "+tls = true",
+        ];
+        let plain_summary = summarize_omitted_diff(&plain_diff, 400).unwrap();
+        assert!(
+            plain_summary.contains("1 file(s), 1 hunk(s) — new/config.toml (+2/-1)"),
+            "fastsh plain unified diff header not recognized: {plain_summary}"
+        );
+    }
+
+    #[test]
+    fn batch_failure_count_weighted_overflow_and_conditional_dedup() {
+        let mk_job = |cmd: &str| BatchJob {
+            id: None,
+            cmd: cmd.to_string(),
+            cwd: None,
+            timeout_ms: None,
+            after: Vec::new(),
+            after_any: Vec::new(),
+            reserve_output_bytes: None,
+        };
+
+        // 1. `#142`: exit-1 `rg`/`test`/`diff` misses with empty stderr are NOT counted as failed.
+        let mut rg_miss = mk_run("");
+        rg_miss.exit_code = 1;
+        let mut test_false = mk_run("");
+        test_false.exit_code = 1;
+        let mut real_fail = mk_run("");
+        real_fail.exit_code = 2;
+        real_fail.stderr = "rg: invalid pattern\n".into();
+
+        let no_fail_batch = BatchOutput {
+            results: vec![Ok(rg_miss.clone()), Ok(test_false.clone())],
+            total_elapsed_ms: 4,
+        };
+        let no_fail_jobs = vec![mk_job("rg needle src"), mk_job("test a = b")];
+        let rendered_ok = format_budgeted_batch(&no_fail_batch, &no_fail_jobs, 8_800, false);
+        assert!(
+            !rendered_ok.contains("failed"),
+            "exit-1 search/test misses must not report failed:\n{rendered_ok}"
+        );
+
+        let one_fail_batch = BatchOutput {
+            results: vec![Ok(rg_miss), Ok(real_fail)],
+            total_elapsed_ms: 4,
+        };
+        let one_fail_jobs = vec![mk_job("rg needle src"), mk_job("rg '(' src")];
+        let rendered_fail = format_budgeted_batch(&one_fail_batch, &one_fail_jobs, 8_800, false);
+        assert!(
+            rendered_fail.contains("1 of 2 failed"),
+            "expected exactly 1 failed:\n{rendered_fail}"
+        );
+
+        // 2. Default fitting output (`compact == false`, fits budget) NEVER alters identical jobs!
+        let repeated_body = "identical non-trivial line of output from command\n";
+        let dup_jobs = vec![mk_job("echo a"), mk_job("echo b")];
+        let dup_batch = BatchOutput {
+            results: vec![Ok(mk_run(repeated_body)), Ok(mk_run(repeated_body))],
+            total_elapsed_ms: 3,
+        };
+        let default_fit = format_budgeted_batch(&dup_batch, &dup_jobs, 8_800, false);
+        assert_eq!(
+            default_fit,
+            format!("=== [1] echo a\n{repeated_body}\n=== [2] echo b\n{}", repeated_body.trim_end_matches('\n')),
+            "default fitting batch must keep both bodies with compact separators"
+        );
+
+        // With `compact == true`, `[same as #1]` deduplicates both identical successes and identical validation errors.
+        let compact_fit = format_budgeted_batch(&dup_batch, &dup_jobs, 8_800, true);
+        assert_eq!(compact_fit.matches(repeated_body).count(), 1, "{compact_fit}");
+        assert!(compact_fit.contains("[same as #1]"), "{compact_fit}");
+
+        let val_err = "duplicate job id 'dup' in run_batch".to_string();
+        let err_batch = BatchOutput {
+            results: vec![Err(val_err.clone()), Err(val_err.clone()), Err(val_err.clone())],
+            total_elapsed_ms: 0,
+        };
+        let err_jobs = vec![mk_job("echo 1"), mk_job("echo 2"), mk_job("echo 3")];
+        let default_err = format_budgeted_batch(&err_batch, &err_jobs, 8_800, false);
+        assert_eq!(default_err.matches(&val_err).count(), 3, "{default_err}");
+        let compact_err = format_budgeted_batch(&err_batch, &err_jobs, 8_800, true);
+        assert_eq!(compact_err.matches(&val_err).count(), 1, "{compact_err}");
+        assert_eq!(compact_err.matches("[same as #1]").count(), 2, "{compact_err}");
+
+        // 3. Overflowing batch weights budget toward failed job AND collapses duplicate passing jobs.
+        let big_pass = "passing verbose output line padding 1234567890\n".repeat(60);
+        let mut fail_diag = mk_run("");
+        fail_diag.exit_code = 101;
+        fail_diag.stderr = format!(
+            "{}error[E0308]: CRITICAL_ROOT_CAUSE_TOKEN mismatched types\n",
+            "context line before error\n".repeat(25)
+        );
+        let overflow_batch = BatchOutput {
+            results: vec![
+                Ok(mk_run(&big_pass)),
+                Ok(mk_run(&big_pass)),
+                Ok(mk_run(&big_pass)),
+                Ok(fail_diag),
+            ],
+            total_elapsed_ms: 12,
+        };
+        let overflow_jobs = vec![
+            mk_job("cat a.log"),
+            mk_job("cat b.log"),
+            mk_job("cat c.log"),
+            mk_job("cargo check"),
+        ];
+        let overflow_out = format_budgeted_batch(&overflow_batch, &overflow_jobs, 2_200, false);
+        // Clean up spill file created by overflow test.
+        if let Some(path_str) = overflow_out
+            .split("full batch saved to: ")
+            .nth(1)
+            .and_then(|after| after.split(']').next())
+        {
+            let _ = std::fs::remove_file(path_str.trim());
+        }
+        assert!(overflow_out.len() <= 2_200, "{}", overflow_out.len());
+        assert!(
+            overflow_out.contains("CRITICAL_ROOT_CAUSE_TOKEN"),
+            "weighted budget lost failed job diagnostic:\n{overflow_out}"
+        );
+        assert_eq!(
+            overflow_out.matches("[same as #1]").count(),
+            2,
+            "overflowing batch should collapse duplicate passing jobs:\n{overflow_out}"
+        );
+    }
+
+    #[test]
+    fn under_cap_fetch_keeps_readme_example_and_query_signature() {
+        let mut readme = String::from(
+            "# Serde\n\nbadges\n\n## Serde in action\n\n```rust\nstruct Point { x: i32, y: i32 }\nfn main() { let _ = Point { x: 1, y: 2 }; }\n```\n\n",
+        );
+        for i in 0..70 {
+            readme.push_str(&format!("more prose line {i} about serialize and deserialize.\n"));
+        }
+        assert!(readme.len() > 3_000 && readme.len() < 8_000);
+        let mut run = mk_run(&readme);
+        run.source_ref = Some(SourceRef {
+            url: "https://raw.githubusercontent.com/serde-rs/serde/master/README.md".into(),
+            cache_path: None,
+            kind: "md".into(),
+            query: None,
+            keep_links: false,
+            filtered: false,
+        });
+        let kept = format_capped_run_measured(&run, 8_800, false);
+        assert!(kept.text.contains("struct Point"), "{}", kept.text);
+        assert!(kept.text.contains("fn main()"), "{}", kept.text);
+        assert!(!kept.text.contains("--- map"), "{}", kept.text);
+        assert!(!kept.spilled);
     }
 }

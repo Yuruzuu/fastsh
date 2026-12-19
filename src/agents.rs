@@ -1277,100 +1277,74 @@ pub fn parent_exe_basename() -> Option<String> {
 
 #[cfg(windows)]
 mod parent_exe_os {
-    use std::ffi::{c_void, OsString};
+    use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW,
-        PROCESS_QUERY_LIMITED_INFORMATION,
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
     };
-
-    /// `PROCESS_BASIC_INFORMATION` from `winternl.h`. Every field is either a 32-bit `LONG`
-    /// or pointer-sized (`PVOID` / `ULONG_PTR`), and Windows x86_64 and aarch64 share the
-    /// same LLP64 C layout, so `repr(C)` matches the SDK struct on both (48 bytes; 24 on
-    /// 32-bit targets). The assertion below pins that layout at compile time.
-    #[repr(C)]
-    #[allow(dead_code)] // Written by ntdll; only the PID fields are read.
-    struct ProcessBasicInformation {
-        exit_status: i32,
-        peb_base_address: *mut c_void,
-        affinity_mask: usize,
-        base_priority: i32,
-        unique_process_id: usize,
-        inherited_from_unique_process_id: usize,
-    }
-
-    const _: () = assert!(
-        std::mem::size_of::<ProcessBasicInformation>() == 6 * std::mem::size_of::<usize>()
-            && std::mem::align_of::<ProcessBasicInformation>() == std::mem::align_of::<usize>()
-    );
-
-    const PROCESS_BASIC_INFORMATION_CLASS: u32 = 0;
-
-    // `raw-dylib` binds straight to ntdll.dll's export: no import library is needed on
-    // either x86_64-pc-windows-msvc or aarch64-pc-windows-msvc.
-    #[link(name = "ntdll", kind = "raw-dylib")]
-    extern "system" {
-        fn NtQueryInformationProcess(
-            process_handle: HANDLE,
-            process_information_class: u32,
-            process_information: *mut c_void,
-            process_information_length: u32,
-            return_length: *mut u32,
-        ) -> i32;
-    }
-
-    fn parent_process_id() -> Option<u32> {
-        let mut info = ProcessBasicInformation {
-            exit_status: 0,
-            peb_base_address: std::ptr::null_mut(),
-            affinity_mask: 0,
-            base_priority: 0,
-            unique_process_id: 0,
-            inherited_from_unique_process_id: 0,
-        };
-        let len = u32::try_from(std::mem::size_of::<ProcessBasicInformation>()).ok()?;
-        // SAFETY: the pseudo-handle from GetCurrentProcess needs no closing, `info` is a
-        // writable buffer of exactly `len` bytes, and a null ReturnLength is permitted.
-        let status = unsafe {
-            NtQueryInformationProcess(
-                GetCurrentProcess(),
-                PROCESS_BASIC_INFORMATION_CLASS,
-                std::ptr::addr_of_mut!(info).cast::<c_void>(),
-                len,
-                std::ptr::null_mut(),
-            )
-        };
-        // NTSTATUS: any negative value (high bit set) is an error.
-        if status < 0 {
-            return None;
-        }
-        let pid = info.inherited_from_unique_process_id;
-        if pid == 0 || pid == info.unique_process_id {
-            return None;
-        }
-        u32::try_from(pid).ok()
-    }
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess,
+        QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
 
     struct OwnedHandle(HANDLE);
 
+    impl OwnedHandle {
+        fn is_valid(&self) -> bool {
+            !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE
+        }
+    }
+
     impl Drop for OwnedHandle {
         fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: the handle came from a successful OpenProcess and is closed once.
+            if self.is_valid() {
+                // The snapshot or process handle is owned exclusively by this wrapper.
                 unsafe { CloseHandle(self.0) };
             }
         }
     }
 
-    pub(super) fn parent_exe_basename() -> Option<String> {
-        let pid = parent_process_id()?;
-        // SAFETY: plain Win32 call; a null result is handled below.
-        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if raw.is_null() {
+    fn parent_process_id() -> Option<u32> {
+        let snapshot = OwnedHandle(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) });
+        if !snapshot.is_valid() {
             return None;
         }
-        let handle = OwnedHandle(raw);
+        let current = unsafe { GetCurrentProcessId() };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found = unsafe { Process32FirstW(snapshot.0, &mut entry) };
+        while found != 0 {
+            if entry.th32ProcessID == current {
+                let parent = entry.th32ParentProcessID;
+                return (parent != 0 && parent != current).then_some(parent);
+            }
+            found = unsafe { Process32NextW(snapshot.0, &mut entry) };
+        }
+        None
+    }
+
+    fn creation_time(process: HANDLE) -> Option<u64> {
+        let [mut created, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+        let ok =
+            unsafe { GetProcessTimes(process, &mut created, &mut exit, &mut kernel, &mut user) };
+        (ok != 0)
+            .then_some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+    }
+
+    pub(super) fn parent_exe_basename() -> Option<String> {
+        let pid = parent_process_id()?;
+        let handle = OwnedHandle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) });
+        if !handle.is_valid() {
+            return None;
+        }
+        // Windows can reuse the PID after the original parent exits.
+        if creation_time(handle.0)? > creation_time(unsafe { GetCurrentProcess() })? {
+            return None;
+        }
         // Long-path aware: retry once with the 32K-character NT path limit.
         for cap in [1024usize, 32_768] {
             let mut buf = vec![0u16; cap];
@@ -1392,6 +1366,31 @@ mod parent_exe_os {
             return (!base.is_empty()).then_some(base);
         }
         None
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn invalid_snapshot_and_process_handles_are_never_closed() {
+            for raw in [std::ptr::null_mut(), INVALID_HANDLE_VALUE] {
+                let handle = OwnedHandle(raw);
+                assert!(!handle.is_valid());
+                drop(handle);
+            }
+        }
+
+        #[test]
+        fn snapshot_finds_the_test_runner_parent() {
+            let pid = parent_process_id().expect("test process has a parent");
+            assert_ne!(pid, 0);
+            assert_ne!(pid, std::process::id());
+            let name = parent_exe_basename().expect("test runner parent is accessible");
+            assert!(!name.is_empty());
+            assert!(!name.contains(['/', '\\']));
+            assert_eq!(name, name.to_ascii_lowercase());
+        }
     }
 }
 

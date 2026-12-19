@@ -41,7 +41,9 @@ Paste into rules/instructions for Cursor, Windsurf, Codex CLI, Claude Desktop, o
 # Prefer `fastsh` MCP for Local Commands, Parallel Batches & Web Docs
 
 - Default to `fastsh` MCP (`run`, `run_batch`, `session`) over PowerShell/Bash for searches, file counts, log/JSON inspection, multi-step checks, and web docs.
-- Batch independent commands in `run_batch` with top-level `cwd` + `cmds: [...]` (or `jobs: [{id, cmd, after: ["prev"]}]` via `$OUT_prev` / `$FILE_prev`). Keep the default `8,800 B` cap unless you need more.
+- Batch independent commands in `run_batch` with top-level `cwd` + `cmds: [...]` (or `jobs: [{id, cmd, after: ["prev"]}]` via `$OUT_prev` / `"$FILE_prev"`). Keep the default `8,800 B` cap unless you need more.
+- If `$OUT_prev_TRUNCATED` is `1`, use `"$FILE_prev"` for the full captured text. A strict `after` still requires exit 0 even for ordinary search misses.
+- Include `_meta.progressToken` on long `run` and `run_batch` requests to receive progress every 15 seconds.
 - Use zero-spawn built-ins instead of `python -c`: `rg` (`--counts`, `-N -I`), `fd -H --no-ignore -t f`, `fd ... | xargs wc -l | grep -v ' total$' | sort -rn`, `outline`, `slice a:1-8,20-25`, `slice src/main.rs#main`, `awk`, `jq`, `sed`, `diff`, `stat`, `du`, `compact`.
 - Keep payloads under context budgets: pass `compact: true` for builds/tests/logs/diffs, set explicit `max_output_bytes` (e.g. `4000`–`8000`) on large reads, and narrow reads with `outline --match`, `slice file:a-b`, or `rg --counts`.
 - Read web pages in 2 steps: `fetch <url>` for the `L...` map (1-hour cache), then `--query`, `--section`, `--find`, or `--lines A-B` (< 10 ms; `--fresh` bypasses cache).

@@ -1498,6 +1498,7 @@ mod tests {
                     external: 1,
                     failed: 1,
                     timed_out: 0,
+                    cancelled: false,
                     reaped: 0,
                     web_hits: 0,
                     web_cached: 0,
@@ -1956,6 +1957,7 @@ mod tests {
             external: 0,
             failed: 0,
             timed_out: 0,
+            cancelled: false,
             reaped: 0,
             dag: false,
             web_hits: 0,
@@ -2156,5 +2158,73 @@ mod tests {
 
         srv.stop_and_join();
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn snapshot_exposes_cancelled_metrics_localized_in_all_builtin_locales_and_honest_token_labels() {
+        let tmp = std::env::temp_dir().join(format!(
+            "fastsh-ui-cancelled-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+        let now = metrics::now_unix_ms();
+        let ev = metrics::MetricEvent {
+            v: 2,
+            ts: now.saturating_sub(500),
+            client: "antigravity".into(),
+            project: "fastsh".into(),
+            tool: "run".into(),
+            ops: vec!["sleep".into()],
+            op_sig: "sig_cancel".into(),
+            jobs: 1,
+            builtin: 1,
+            external: 0,
+            failed: 0,
+            timed_out: 0,
+            cancelled: true,
+            reaped: 0,
+            dag: false,
+            web_hits: 0,
+            web_cached: 0,
+            effective_raw_b: 64,
+            web_raw_b: 0,
+            sent_b: 64,
+            spilled: false,
+            host_spill_risk: false,
+            ms: 15,
+            slowest_ms: 15,
+            slowest_op: Some("sleep".into()),
+            ext: None,
+        };
+        metrics::record_event_to_path(&tmp, &ev);
+
+        let mut srv = start_ui_server_background(0, Some(tmp.clone())).unwrap();
+        let port = srv.addr.port();
+        let (code, body) = send_raw_http(
+            srv.addr,
+            &format!("GET /api/snapshot?window=24h HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(code, 200);
+        let val: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(val["totals"]["cancelled"], 1);
+        assert_eq!(val["totals"]["timed_out_jobs"], 0);
+        assert_eq!(val["recent"][0]["cancelled"], true);
+
+        srv.stop_and_join();
+        let _ = fs::remove_file(&tmp);
+
+        // Localized in all 3 built-in locales (en, ja, zh) and registered in KNOWN_EN_LOCALE_KEYS.
+        assert_eq!(UI_HTML_TEMPLATE.matches("\"est.measCancelled\":").count(), 3);
+        assert_eq!(UI_HTML_TEMPLATE.matches("\"trace.detailCancelled\":").count(), 3);
+        assert!(UI_HTML_TEMPLATE.contains("data-i18n=\"est.measCancelled\""));
+        assert!(UI_HTML_TEMPLATE.contains("tr(\"trace.detailCancelled\")"));
+        assert!(known_en_locale_keys().contains("est.measCancelled"));
+        assert!(known_en_locale_keys().contains("trace.detailCancelled"));
+
+        // Every heuristic token figure in ui.html is honestly labeled as estimated, never measured.
+        let lower_html = UI_HTML_TEMPLATE.to_ascii_lowercase();
+        assert!(!lower_html.contains("tok measured"));
+        assert!(!lower_html.contains("tokens (measured)"));
+        assert!(UI_HTML_TEMPLATE.contains("est. tok"));
     }
 }

@@ -114,6 +114,32 @@ mod tests {
     }
 
     #[test]
+    fn literal_wire_spill_retains_exact_bytes_and_obeys_zero_cap() {
+        let mut out = sample();
+        out.stdout = "\"\t\\\n".repeat(2000);
+        let render = |cap| crate::format_mcp_response(cap, |limit| run(&out, limit));
+        assert_eq!(render(0).text, out.stdout);
+        let limited = render(8800);
+        assert!(limited.spilled);
+        assert_eq!(limited.sent_bytes, limited.text.len());
+        assert_eq!(limited.raw_bytes, out.stdout.len());
+        assert!(
+            crate::output::json_escaped_len(&limited.text)
+                <= crate::output::ANTIGRAVITY_MAX_WIRE_BYTES
+        );
+        let path = limited
+            .text
+            .split_once("full output saved to: ")
+            .unwrap()
+            .1
+            .split_once("] ...")
+            .unwrap()
+            .0;
+        assert_eq!(std::fs::read_to_string(path).unwrap(), out.stdout);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn batch_spills_without_mapping_or_folding() {
         let mut out = sample();
         out.stdout = "fn testing() { /* ✨ */ }\n".repeat(200);

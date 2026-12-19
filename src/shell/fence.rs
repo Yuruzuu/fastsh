@@ -368,6 +368,8 @@ fn is_windows_reserved_device_name(stem: &str, allow_nul: bool) -> bool {
     if allow_nul && stem.eq_ignore_ascii_case("NUL") {
         return false;
     }
+    // Win32 also maps the superscript digits `¹ ² ³` (U+00B9, U+00B2, U+00B3) onto
+    // `COM1..3` / `LPT1..3`; `to_ascii_uppercase` leaves them untouched.
     matches!(
         stem.to_ascii_uppercase().as_str(),
         "CON"
@@ -385,6 +387,9 @@ fn is_windows_reserved_device_name(stem: &str, allow_nul: bool) -> bool {
             | "COM7"
             | "COM8"
             | "COM9"
+            | "COM\u{00B9}"
+            | "COM\u{00B2}"
+            | "COM\u{00B3}"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -394,7 +399,136 @@ fn is_windows_reserved_device_name(stem: &str, allow_nul: bool) -> bool {
             | "LPT7"
             | "LPT8"
             | "LPT9"
+            | "LPT\u{00B9}"
+            | "LPT\u{00B2}"
+            | "LPT\u{00B3}"
     )
+}
+
+/// How [`resolve_safe_write_target`] treats a target that is, or must be, a directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirTargetPolicy {
+    /// Shell redirects: `> dir`, `> dir/`, `> file/` fail like bash (`Is a directory` /
+    /// `Not a directory`).
+    Error,
+    /// `cp`/`mv` destinations: a directory (or `dir/` spelling) means "into that directory";
+    /// the caller joins the source file name.
+    IntoDir,
+    /// Callers that accept an existing directory as-is (no directory diagnostics).
+    // Part of the cross-track contract; no caller in this crate yet.
+    #[allow(dead_code)]
+    AllowExisting,
+}
+
+/// How [`resolve_safe_write_target`] treats the null device (`/dev/null`, `NUL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NullDevicePolicy {
+    /// Writes are discarded (`> /dev/null`, `cp src /dev/null`).
+    AllowSink,
+    /// Operations that destroy their source (`mv src /dev/null`) are refused.
+    RefuseDestructive,
+}
+
+/// Where a validated write operand points.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResolvedWriteTarget {
+    /// `/dev/null`, `NUL`, `\\.\NUL`: discard the bytes.
+    NullSink,
+    /// `/dev/stdout` (or `/dev/fd/1`): the command's own stdout stream.
+    Stdout,
+    /// `/dev/stderr` (or `/dev/fd/2`): the command's own stderr stream.
+    Stderr,
+    /// A real file-system path, already root-checked and component-validated.
+    File(PathBuf),
+}
+
+fn is_dev_stdout(raw: &str) -> bool {
+    raw.eq_ignore_ascii_case("/dev/stdout") || raw == "/dev/fd/1"
+}
+
+fn is_dev_stderr(raw: &str) -> bool {
+    raw.eq_ignore_ascii_case("/dev/stderr") || raw == "/dev/fd/2"
+}
+
+/// Returns `true` for the POSIX stream aliases `/dev/stdout`, `/dev/stderr`, `/dev/fd/1`,
+/// `/dev/fd/2`: they name the command's own streams, never a file under `--root`.
+pub(crate) fn is_std_stream_device(raw: &str) -> bool {
+    is_dev_stdout(raw) || is_dev_stderr(raw)
+}
+
+/// Single validation point for every write operand (shell output redirects, `cp`/`mv`
+/// destinations). In order:
+/// 1. null device → [`ResolvedWriteTarget::NullSink`] or refusal per `null_policy`;
+/// 2. `/dev/stdout` / `/dev/stderr` → the matching stream variant;
+/// 3. Win32 trailing dot/space segments, NTFS alternate data streams and reserved device
+///    names in the user-supplied path are refused (they write somewhere other than named);
+/// 4. `--root` containment (`root` must already be canonical);
+/// 5. directory semantics per `dir_policy`.
+///
+/// Error strings carry no command prefix; callers add `cp: ` / `redirect: ` etc.
+pub(crate) fn resolve_safe_write_target(
+    raw_path: &str,
+    cwd: &Path,
+    root: Option<&Path>,
+    dir_policy: DirTargetPolicy,
+    null_policy: NullDevicePolicy,
+) -> Result<ResolvedWriteTarget, String> {
+    if raw_path.is_empty() {
+        return Err("'': No such file or directory".to_string());
+    }
+    if is_null_device(raw_path) {
+        return match null_policy {
+            NullDevicePolicy::AllowSink => Ok(ResolvedWriteTarget::NullSink),
+            NullDevicePolicy::RefuseDestructive => Err(format!(
+                "refusing to use the null device '{raw_path}' as a destination (the source would be lost)"
+            )),
+        };
+    }
+    if is_dev_stdout(raw_path) {
+        return Ok(ResolvedWriteTarget::Stdout);
+    }
+    if is_dev_stderr(raw_path) {
+        return Ok(ResolvedWriteTarget::Stderr);
+    }
+    let implies_dir = raw_implies_dir_target(raw_path);
+    // `cp f .` / `cp f dir/..` legitimately name directories; only non-directory spellings
+    // can alias another file through Win32 trailing dot/space stripping.
+    if !(implies_dir && dir_policy != DirTargetPolicy::Error) {
+        if let Some(bad) = raw_win32_trailing_dot_or_space_segment(raw_path) {
+            return Err(format!(
+                "refusing to write unsafe Win32 path segment '{bad}' in '{raw_path}'"
+            ));
+        }
+    }
+    // Validate only the user-supplied spelling: `cwd` components are not the caller's to fix.
+    validate_safe_write_path_components(&normalize_windows_path(raw_path), false)
+        .map_err(|e| format!("{raw_path}: {e}"))?;
+    let candidate = resolve_arg_path(cwd, raw_path);
+    let resolved = match root {
+        Some(r) => check_path_within_clean_root(r, &candidate, PathAccess::Write)
+            .map_err(|_| blocked_root_path_err(raw_path, r))?,
+        None => candidate,
+    };
+    if dir_policy == DirTargetPolicy::Error {
+        let meta = fs::metadata(&resolved).ok();
+        let is_dir = meta.as_ref().is_some_and(fs::Metadata::is_dir);
+        if is_dir {
+            return Err(format!("{raw_path}: Is a directory"));
+        }
+        if implies_dir {
+            // bash: `> file/` on an existing non-directory is ENOTDIR; a missing `dir/`
+            // can never be created by a file redirect (EISDIR). Win32 refuses to stat
+            // `file\`, so probe the spelling without trailing separators.
+            let exists = meta.is_some()
+                || fs::symlink_metadata(resolved.components().collect::<PathBuf>()).is_ok();
+            return Err(if exists {
+                format!("{raw_path}: Not a directory")
+            } else {
+                format!("{raw_path}: Is a directory")
+            });
+        }
+    }
+    Ok(ResolvedWriteTarget::File(resolved))
 }
 
 pub(super) fn blocked_root_err() -> String {
@@ -620,6 +754,91 @@ pub(crate) fn resolve_arg_path(cwd: &Path, raw: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fence_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fastsh_fence_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("file.txt"), "x").unwrap();
+        canonicalize_clean(&dir).unwrap()
+    }
+
+    #[test]
+    fn write_target_resolver_maps_devices_and_directory_policies() {
+        use DirTargetPolicy::{AllowExisting, Error, IntoDir};
+        use NullDevicePolicy::{AllowSink, RefuseDestructive};
+        let dir = fence_dir("resolver");
+        let r = |raw: &str, d, n| resolve_safe_write_target(raw, &dir, Some(&dir), d, n);
+
+        assert_eq!(
+            r("/dev/null", Error, AllowSink),
+            Ok(ResolvedWriteTarget::NullSink)
+        );
+        assert_eq!(
+            r("NUL", IntoDir, AllowSink),
+            Ok(ResolvedWriteTarget::NullSink)
+        );
+        assert!(r("/dev/null", IntoDir, RefuseDestructive)
+            .unwrap_err()
+            .contains("null device"));
+        assert_eq!(
+            r("/dev/stdout", Error, AllowSink),
+            Ok(ResolvedWriteTarget::Stdout)
+        );
+        assert_eq!(
+            r("/dev/fd/2", Error, AllowSink),
+            Ok(ResolvedWriteTarget::Stderr)
+        );
+
+        assert_eq!(
+            r("sub", Error, AllowSink),
+            Err("sub: Is a directory".to_string())
+        );
+        assert_eq!(
+            r("sub/", Error, AllowSink),
+            Err("sub/: Is a directory".to_string())
+        );
+        assert_eq!(
+            r("file.txt/", Error, AllowSink),
+            Err("file.txt/: Not a directory".to_string())
+        );
+        assert_eq!(
+            r("missing/", Error, AllowSink),
+            Err("missing/: Is a directory".to_string())
+        );
+        assert_eq!(
+            r("sub", IntoDir, AllowSink),
+            Ok(ResolvedWriteTarget::File(dir.join("sub")))
+        );
+        assert_eq!(
+            r("sub/", AllowExisting, AllowSink),
+            Ok(ResolvedWriteTarget::File(dir.join("sub")))
+        );
+        assert_eq!(
+            r("new.txt", Error, AllowSink),
+            Ok(ResolvedWriteTarget::File(dir.join("new.txt")))
+        );
+
+        assert_eq!(
+            r("", Error, AllowSink),
+            Err("'': No such file or directory".to_string())
+        );
+        assert!(r("../escape.txt", Error, AllowSink)
+            .unwrap_err()
+            .starts_with("[blocked by --root"));
+        for bad in [
+            "out.txt.",
+            "out.txt ",
+            "out.txt:ads",
+            "CON",
+            "com1.txt",
+            "COM\u{00B9}",
+            "lpt\u{00B3}.log",
+        ] {
+            assert!(r(bad, Error, AllowSink).is_err(), "{bad:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn null_device_operands_never_join_cwd() {

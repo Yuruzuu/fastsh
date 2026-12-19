@@ -70,6 +70,9 @@ pub struct MetricEvent {
     pub external: u32,
     pub failed: u32,
     pub timed_out: u32,
+    /// MCP request token cancelled before the handler completed (independent of per-job timeouts).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancelled: bool,
     pub reaped: u32,
     pub dag: bool,
     pub web_hits: u32,
@@ -87,6 +90,22 @@ pub struct MetricEvent {
     /// absent on records written before this field existed (those carry no arguments to classify).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ext: Option<ExternalSummary>,
+}
+
+impl MetricEvent {
+    /// Marks this event as cancelled by the MCP caller (`ctx.ct.is_cancelled()`).
+    #[allow(dead_code)]
+    pub fn mark_cancelled(&mut self) -> &mut Self {
+        self.cancelled = true;
+        self
+    }
+
+    /// Sets `self.cancelled` from a sampled cancellation flag and returns `self` for chaining.
+    #[allow(dead_code)]
+    pub fn with_cancelled(mut self, cancelled: bool) -> Self {
+        self.cancelled = cancelled;
+        self
+    }
 }
 
 /// External invocations that a fastsh built-in can replace, keyed `"<external verb>:<built-in>"`
@@ -354,6 +373,7 @@ pub struct MeasuredTotals {
     pub builtin_pct: f64,
     pub failed_jobs: u64,
     pub timed_out_jobs: u64,
+    pub cancelled: u64,
     pub reaped_helpers: u64,
     pub web_hits: u64,
     pub web_cached: u64,
@@ -1162,6 +1182,8 @@ struct MetricEventShape<'a> {
     external: u32,
     failed: u32,
     timed_out: u32,
+    #[serde(default)]
+    cancelled: bool,
     reaped: u32,
     dag: bool,
     web_hits: u32,
@@ -2663,9 +2685,86 @@ pub fn hash_op_sig(project: &str, cmd: &str) -> String {
     format!("{h:016x}")
 }
 
-/// Returns the command verb of the final non-empty command segment in `cmd`, looking through
-/// wrappers and skipping comment-only / keyword-only trailing segments (`[` and `[[` report as `test`).
-fn last_command_verb(cmd: &str) -> Option<String> {
+/// Returns true if `cmd` contains any unquoted `&&`, `||`, or `;` list separator (or a second
+/// executable command line after `\n`), meaning short-circuit or multi-command evaluation could
+/// make the final syntactic verb NOT be the command that actually exited 1.
+fn has_unquoted_list_operator(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    let mut i = 0;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut saw_cmd_token = false;
+    let mut after_newline = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_sq = true;
+                if after_newline && saw_cmd_token {
+                    return true;
+                }
+                saw_cmd_token = true;
+            }
+            b'"' => {
+                in_dq = true;
+                if after_newline && saw_cmd_token {
+                    return true;
+                }
+                saw_cmd_token = true;
+            }
+            b'\\' if i + 1 < bytes.len() => {
+                i += 2;
+                continue;
+            }
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b';' => return true,
+            b'&' if bytes.get(i + 1) == Some(&b'&') => return true,
+            b'|' if bytes.get(i + 1) == Some(&b'|') => return true,
+            b'\n' => {
+                after_newline = true;
+            }
+            b' ' | b'\t' | b'\r' => {}
+            _ => {
+                if after_newline && saw_cmd_token {
+                    return true;
+                }
+                saw_cmd_token = true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns the final pipeline verb ONLY when `cmd` is a single command or single pipeline
+/// (no unquoted `&&`, `||`, `;`, or multi-line command lists).
+fn single_command_verb(cmd: &str) -> Option<String> {
+    if has_unquoted_list_operator(cmd) {
+        return None;
+    }
     split_unquoted_commands(cmd)
         .iter()
         .rev()
@@ -2674,8 +2773,8 @@ fn last_command_verb(cmd: &str) -> Option<String> {
 
 /// Classifies whether a command result is an actual execution failure.
 ///
-/// For POSIX search/compare/predicate commands (`rg`, `grep`, `diff`, `test`, `[`), exit code `1`
-/// with empty stderr is a normal non-match/differ/false result (exit `>= 2` or stderr is an error).
+/// For unambiguous single POSIX search/compare/predicate commands (`rg`, `grep`, `diff`, `test`, `[`),
+/// exit code `1` with empty stderr is a normal non-match/differ/false result (exit `>= 2` or stderr is an error).
 pub(crate) fn is_command_failure(cmd: &str, out: &RunOutput) -> bool {
     if out.timed_out {
         return true;
@@ -2686,19 +2785,13 @@ pub(crate) fn is_command_failure(cmd: &str, out: &RunOutput) -> bool {
     if out.exit_code == 1
         && out.stderr.trim().is_empty()
         && matches!(
-            last_command_verb(cmd).as_deref(),
+            single_command_verb(cmd).as_deref(),
             Some("rg" | "grep" | "diff" | "test" | "[")
         )
     {
         return false;
     }
     true
-}
-
-/// A short circuit may have skipped the final search. Keep ambiguous exits as errors.
-pub(crate) fn is_mcp_failure(cmd: &str, out: &RunOutput) -> bool {
-    is_command_failure(cmd, out)
-        || (out.exit_code == 1 && (cmd.contains("&&") || cmd.contains("||")))
 }
 
 pub fn build_run_event(
@@ -2730,6 +2823,7 @@ pub fn build_run_event(
         external: u32::from(out.used_external),
         failed: u32::from(is_command_failure(cmd, out)),
         timed_out: u32::from(out.timed_out),
+        cancelled: false,
         reaped: out.reaped_helpers as u32,
         dag: false,
         web_hits,
@@ -2851,6 +2945,7 @@ pub fn build_batch_event(
         external,
         failed,
         timed_out,
+        cancelled: false,
         reaped,
         dag,
         web_hits,
@@ -2876,13 +2971,14 @@ pub fn build_session_event(
     failed: bool,
 ) -> MetricEvent {
     let project = sanitize_project(cwd);
-    let act_clean: String = action
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(12)
-        .collect();
+    let act_clean = match action.trim().to_ascii_lowercase().as_str() {
+        "start" => "start",
+        "read" => "read",
+        "write" => "write",
+        "kill" => "kill",
+        "list" => "list",
+        _ => "unknown",
+    };
     let op = format!("session:{act_clean}");
     let op_sig = hash_op_sig(&project, &op);
     MetricEvent {
@@ -2898,6 +2994,7 @@ pub fn build_session_event(
         external: 0,
         failed: u32::from(failed),
         timed_out: 0,
+        cancelled: false,
         reaped: 0,
         dag: false,
         web_hits: 0,
@@ -3085,6 +3182,7 @@ fn aggregate_inner(
         totals.external_jobs += e.external as u64;
         totals.failed_jobs += e.failed as u64;
         totals.timed_out_jobs += e.timed_out as u64;
+        totals.cancelled += u64::from(e.cancelled);
         totals.reaped_helpers += e.reaped as u64;
         totals.web_hits += e.web_hits as u64;
         totals.web_cached += e.web_cached as u64;
@@ -3897,7 +3995,7 @@ pub fn format_stats_cli(snap: &DashboardSnapshot) -> String {
     } else {
         let t = &snap.totals;
         out.push_str(&format!(
-            "Context Trimmed [MEASURED]:  {} -> {} ({:.1}x smaller; {} saved, ~{} tok)\n",
+            "Context Trimmed [MEASURED]:  {} -> {} ({:.1}x smaller; {} saved, ~{} est. tok)\n",
             fmt_bytes(t.effective_raw_b),
             fmt_bytes(t.sent_b),
             t.compression_ratio,
@@ -3918,10 +4016,15 @@ pub fn format_stats_cli(snap: &DashboardSnapshot) -> String {
             t.web_hits,
             t.web_cached
         ));
-        if t.reaped_helpers > 0 || t.spills > 0 || t.host_spill_risks > 0 || t.failed_jobs > 0 {
+        if t.reaped_helpers > 0
+            || t.spills > 0
+            || t.host_spill_risks > 0
+            || t.failed_jobs > 0
+            || t.cancelled > 0
+        {
             out.push_str(&format!(
-                "Safety & Health [MEASURED]:  {} failed · {} reaped orphans · {} fastsh spills · {} oversized payloads\n",
-                t.failed_jobs, t.reaped_helpers, t.spills, t.host_spill_risks
+                "Safety & Health [MEASURED]:  {} failed · {} cancelled · {} reaped orphans · {} fastsh spills · {} oversized payloads\n",
+                t.failed_jobs, t.cancelled, t.reaped_helpers, t.spills, t.host_spill_risks
             ));
         }
 
@@ -5905,6 +6008,7 @@ mod tests {
             external: 0,
             failed: 0,
             timed_out: 0,
+            cancelled: false,
             reaped: 0,
             dag: false,
             web_hits: 0,
@@ -6090,6 +6194,12 @@ mod tests {
                 m.insert("slowest_op".into(), serde_json::json!(null));
             }),
             variant(&|m| {
+                m.insert("cancelled".into(), serde_json::json!(true));
+            }),
+            variant(&|m| {
+                m.insert("cancelled".into(), serde_json::json!("bogus"));
+            }),
+            variant(&|m| {
                 m.insert("unknown_future_field".into(), serde_json::json!({ "x": 1 }));
             }),
             "{\"v\":1,\"broken_torn_write\":".to_string(),
@@ -6244,5 +6354,51 @@ mod tests {
         assert_eq!(snap.recent.len(), 50);
         assert!(snap.recent.windows(2).all(|w| w[0].ts >= w[1].ts));
         assert_eq!(snap.recent[0].ts, now - 1_000);
+    }
+
+    #[test]
+    fn cancelled_events_serialize_compactly_aggregate_into_totals_and_label_tokens_estimated() {
+        let now = 2_000_000_000_000u64;
+        let normal = make_dated_event(now - 2_000, "antigravity", "demo");
+        let normal_json = serde_json::to_string(&normal).unwrap();
+        assert!(
+            !normal_json.contains("cancelled"),
+            "false `cancelled` must be omitted on disk: {normal_json}"
+        );
+
+        let mut cancelled_ev = make_dated_event(now - 1_000, "antigravity", "demo");
+        cancelled_ev.mark_cancelled();
+        assert!(cancelled_ev.cancelled);
+        let cancelled_json = serde_json::to_string(&cancelled_ev).unwrap();
+        assert!(cancelled_json.contains("\"cancelled\":true"), "{cancelled_json}");
+        let roundtrip: MetricEvent = serde_json::from_str(&cancelled_json).unwrap();
+        assert!(roundtrip.cancelled);
+
+        let chained = make_dated_event(now - 500, "antigravity", "demo").with_cancelled(true);
+        assert!(chained.cancelled);
+
+        let mut timeout_ev = make_dated_event(now - 300, "antigravity", "demo");
+        timeout_ev.timed_out = 1;
+        timeout_ev.failed = 1;
+
+        let snap = aggregate(
+            &[normal, cancelled_ev, chained, timeout_ev],
+            TimeWindow::H24,
+            None,
+            None,
+            Vec::new(),
+            now,
+        );
+        assert_eq!(snap.totals.cancelled, 2);
+        assert_eq!(snap.totals.timed_out_jobs, 1);
+        assert_eq!(snap.totals.failed_jobs, 1);
+
+        let cli = format_stats_cli(&snap);
+        assert!(cli.contains("2 cancelled"), "missing cancelled in CLI stats:\n{cli}");
+        assert!(cli.contains("est. tok"), "missing est. tok label in CLI stats:\n{cli}");
+        assert!(
+            !cli.to_ascii_lowercase().contains("tokens trimmed  [measured]"),
+            "heuristic token counts must never be labeled measured:\n{cli}"
+        );
     }
 }

@@ -10,7 +10,7 @@ use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 
 use super::exec::{is_builtin_name, is_control_flow_builtin};
 use super::fence::{
-    canonicalize_clean, check_path_within_root_access, is_null_device,
+    canonicalize_clean, check_path_within_root_access, is_null_device, is_std_stream_device,
     normalize_lexical_components, normalize_windows_path, raw_win32_trailing_dot_or_space_segment,
     resolve_arg_path, validate_safe_write_path_components, PathAccess,
 };
@@ -171,7 +171,7 @@ fn unquote_simple_word(token: &str) -> Cow<'_, str> {
 }
 
 fn is_grep_value_short_flag(is_rg: bool, ch: char) -> bool {
-    matches!(ch, 'g' | 't' | 'T' | 'A' | 'B' | 'C' | 'm' | 'd') || (is_rg && ch == 'E')
+    matches!(ch, 'g' | 't' | 'T' | 'A' | 'B' | 'C' | 'm' | 'd') || (is_rg && matches!(ch, 'E' | 'M'))
 }
 
 fn path_rewrite_policy(state: &LexState, word_preview: Option<&str>) -> PathRewritePolicy {
@@ -534,8 +534,21 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                     *need_pat = false;
                 } else if matches!(
                     word,
-                    "--glob" | "--type" | "--type-not" | "--encoding" | "--enc" | "--after-context"
-                        | "--before-context" | "--context" | "--max-count" | "--max-depth"
+                    "--glob"
+                        | "--type"
+                        | "--type-not"
+                        | "--type-add"
+                        | "--encoding"
+                        | "--enc"
+                        | "--after-context"
+                        | "--before-context"
+                        | "--context"
+                        | "--max-count"
+                        | "--max-depth"
+                        | "--max-columns"
+                        | "--include"
+                        | "--exclude"
+                        | "--exclude-dir"
                 ) {
                     *next_arg = GrepNextArg::OtherArg;
                 }
@@ -1108,11 +1121,6 @@ impl ShellScanFrame {
     }
 }
 
-/// User-facing error for heredoc input: `deno_task_shell` 0.33 has no heredoc support and
-/// would otherwise report the opaque `Expected redirect path`.
-pub(super) const HEREDOC_UNSUPPORTED_MSG: &str =
-    "shell parse error: heredocs (<<) are not supported; pass via -c/-e or a temp file";
-
 /// A parsed `<<WORD` / `<<-WORD` heredoc redirect operator.
 struct HeredocRedirect {
     /// Unquoted delimiter bytes (empty when no delimiter word follows `<<`).
@@ -1226,7 +1234,9 @@ fn scan_heredoc_body(bytes: &[u8], start: usize, delim: &[u8], strip_tabs: bool)
 
 /// Lexer-aware scan for a real heredoc redirect (`<<D`, `<<'D'`, `<<-"D"`, …) outside single
 /// quotes, double quotes, comments, `${...}`, and `$((...))` arithmetic. `<<<` herestrings and
-/// `<<` in arithmetic (`$((1 << 2))`) or quotes do not count.
+/// `<<` in arithmetic (`$((1 << 2))`) or quotes do not count. Test oracle for
+/// [`extract_heredocs`], which replaced the old "heredocs are not supported" error.
+#[cfg(test)]
 pub(super) fn contains_heredoc_redirect(cmd: &str) -> bool {
     let bytes = cmd.as_bytes();
     if memchr::memmem::find(bytes, b"<<").is_none() {
@@ -1424,6 +1434,17 @@ pub(super) enum MultiRedirOp {
     Input,
     Output { fd: u8, append: bool },
     Dup { from: u8, to: u8 },
+    /// `<<EOF` body (leading tabs already stripped for `<<-`); `expand` is `false`
+    /// when any part of the delimiter was quoted.
+    Heredoc {
+        body: String,
+        expand: bool,
+    },
+    /// `<<<word`: the raw shell word, expanded at run time without word
+    /// splitting or globbing; a trailing newline is appended.
+    Herestring {
+        word: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1439,6 +1460,8 @@ struct RawMultiRedir {
     op: MultiRedirOp,
     raw_target: Option<String>,
     unsupported: Option<String>,
+    /// `RewriteTable` index of a heredoc/herestring payload (`<<__fastsh_here_N`).
+    here_idx: Option<usize>,
 }
 
 fn mr_next_len(s: &str, i: usize) -> usize {
@@ -1705,6 +1728,7 @@ fn mr_unsupported(start: usize, end: usize, seg: &str) -> RawMultiRedir {
             "shell parse error: unsupported redirection `{}` with multiple redirects; supported forms are >file, >>file, <file, 2>file, 2>>file, >file 2>&1, 1>&2, &>file and &>>file",
             &seg[start..end]
         )),
+        here_idx: None,
     }
 }
 
@@ -1762,6 +1786,7 @@ fn mr_parse_redirect(
                             },
                             raw_target: None,
                             unsupported: None,
+                            here_idx: None,
                         },
                         _ => mr_unsupported(span_start, e, seg),
                     },
@@ -1798,6 +1823,7 @@ fn mr_parse_redirect(
                 op: MultiRedirOp::Output { fd: 1, append },
                 raw_target: Some(target.to_string()),
                 unsupported: None,
+                here_idx: None,
             },
             Some(2) => RawMultiRedir {
                 start: span_start,
@@ -1810,6 +1836,7 @@ fn mr_parse_redirect(
                 op: MultiRedirOp::Output { fd: 2, append },
                 raw_target: Some(target.to_string()),
                 unsupported: None,
+                here_idx: None,
             },
             Some(_) => mr_unsupported(span_start, tend, seg),
         }
@@ -1822,6 +1849,7 @@ fn mr_parse_redirect(
                 op: MultiRedirOp::Input,
                 raw_target: Some(target.to_string()),
                 unsupported: None,
+                here_idx: None,
             },
             Some(_) => mr_unsupported(span_start, tend, seg),
         }
@@ -1903,10 +1931,46 @@ fn mr_scan_segment(seg: &str) -> Option<MrSegScan> {
                 op: MultiRedirOp::Output { fd: 12, append },
                 raw_target: Some(target.to_string()),
                 unsupported: None,
+                here_idx: None,
             });
             token_start = None;
             token_digits = false;
             i = tend;
+            continue;
+        }
+        if seg[i..].starts_with(HERE_MARKER) {
+            let num_start = i + HERE_MARKER.len();
+            let mut e = num_start;
+            while e < bytes.len() && bytes[e].is_ascii_digit() {
+                e += 1;
+            }
+            let fd = if token_start.is_some() && token_digits {
+                token_start.and_then(|ts| seg[ts..i].parse::<u32>().ok())
+            } else {
+                None
+            };
+            let span_start = if fd.is_some() {
+                token_start.unwrap_or(i)
+            } else {
+                i
+            };
+            let idx = seg[num_start..e].parse::<usize>().ok();
+            if idx.is_none() || fd.is_some_and(|f| f != 0) {
+                redirs.push(mr_unsupported(span_start, e, seg));
+            } else {
+                redirs.push(RawMultiRedir {
+                    start: span_start,
+                    end: e,
+                    canonical: seg[i..e].to_string(),
+                    op: MultiRedirOp::Input,
+                    raw_target: None,
+                    unsupported: None,
+                    here_idx: idx,
+                });
+            }
+            token_start = None;
+            token_digits = false;
+            i = e;
             continue;
         }
         if b == b'>' || b == b'<' {
@@ -1999,9 +2063,22 @@ fn parse_redirect_target_word(raw_target: &str) -> Result<parser::Word, String> 
 
 fn mr_process_segment(seg: &str, table: &RewriteTable) -> Result<String, String> {
     let Some(scan) = mr_scan_segment(seg) else {
+        if seg.contains(HERE_MARKER) {
+            return Err(
+                "shell parse error: unsupported redirect combined with a heredoc/herestring"
+                    .to_string(),
+            );
+        }
         return Ok(seg.to_string());
     };
-    if scan.redirs.len() <= 1 || scan.redirs.len() > MAX_MULTI_REDIRECTS {
+    let has_here = scan.redirs.iter().any(|r| r.here_idx.is_some());
+    if has_here && scan.redirs.len() > MAX_MULTI_REDIRECTS {
+        return Err(format!(
+            "shell parse error: more than {MAX_MULTI_REDIRECTS} redirects on one command"
+        ));
+    }
+    // Heredocs/herestrings always need the rewrite: deno has no grammar for them.
+    if !has_here && (scan.redirs.len() <= 1 || scan.redirs.len() > MAX_MULTI_REDIRECTS) {
         return Ok(seg.to_string());
     }
     if let Some(err) = scan.redirs.iter().find_map(|r| r.unsupported.clone()) {
@@ -2026,12 +2103,24 @@ fn mr_process_segment(seg: &str, table: &RewriteTable) -> Result<String, String>
     }
     body.push_str(&code_part[last..]);
     if body.trim().is_empty() {
+        if has_here {
+            return Err(
+                "shell parse error: a heredoc/herestring needs a command to read it".to_string(),
+            );
+        }
         return Ok(seg.to_string());
     }
 
     let (prefix_end, head_kind) = mr_prefix_walk(&body);
     match head_kind {
+        MrHeadKind::None if has_here => Err(
+            "shell parse error: a heredoc/herestring needs a command to read it".to_string(),
+        ),
         MrHeadKind::None => Ok(seg.to_string()),
+        MrHeadKind::Subshell if has_here => Err(
+            "shell parse error: heredocs/herestrings on a `( ... )` group are not supported; put the redirect on a command inside the group"
+                .to_string(),
+        ),
         MrHeadKind::Subshell => {
             let mut wrapped = body.trim().to_string();
             for r in scan.redirs.iter().rev() {
@@ -2051,6 +2140,13 @@ fn mr_process_segment(seg: &str, table: &RewriteTable) -> Result<String, String>
         MrHeadKind::Command => {
             let mut specs = Vec::with_capacity(scan.redirs.len());
             for r in &scan.redirs {
+                if let Some(idx) = r.here_idx {
+                    let Some(RewriteEntry::Here(op)) = table.get(idx) else {
+                        return Err("shell parse error: internal heredoc entry missing".to_string());
+                    };
+                    specs.push(MultiRedirSpec { op, target: None });
+                    continue;
+                }
                 let target = match &r.raw_target {
                     Some(raw) => Some(parse_redirect_target_word(raw)?),
                     None => None,
@@ -2097,6 +2193,403 @@ fn mr_flush_segment(out: &mut String, seg: &mut String, table: &RewriteTable) ->
     Ok(())
 }
 
+// ============================================================================
+// Heredoc / herestring extraction (#172)
+// ============================================================================
+//
+// `deno_task_shell` 0.33 has no heredoc grammar. Before any other pass runs,
+// `extract_heredocs` walks the raw command with a small lexer (quotes, `$(...)`,
+// backticks, `${...}`, `$((...))`, comments), lifts every `<<WORD` body and
+// every `<<<word` herestring into the `RewriteTable` as a
+// `MultiRedirOp::Heredoc` / `MultiRedirOp::Herestring`, and leaves a
+// `<<__fastsh_here_<idx>` marker in place of the operator. The multi-redirect
+// pass then turns every command carrying a marker (even a single redirect)
+// into `__fastsh_multiredir <idx> cmd ...` with `target: None` specs, so the
+// `--root` redirect fence has no path to check and the payload is fed to the
+// command's stdin at run time.
+
+/// Marker prefix the extraction leaves where a heredoc/herestring operator was.
+pub(super) const HERE_MARKER: &str = "<<__fastsh_here_";
+const HERE_MARKER_RESERVED: &str = "__fastsh_here_";
+
+#[derive(Clone, Copy)]
+enum HdFrame {
+    /// Top-level command text.
+    Top,
+    /// Inside `$( ... )`; `parens` counts unbalanced `(` opened inside it.
+    Subst { parens: usize },
+    /// Inside a backtick command substitution.
+    Backtick,
+    /// Inside a double-quoted string.
+    Dq,
+}
+
+struct PendingHeredoc {
+    delim: Vec<u8>,
+    strip_tabs: bool,
+    quoted: bool,
+    table_idx: usize,
+}
+
+fn hd_char_len(s: &str, i: usize) -> usize {
+    s[i..].chars().next().map_or(1, char::len_utf8)
+}
+
+/// Reads heredoc body lines from `start` until the delimiter line. `<<-` strips
+/// leading tabs from body lines AND the delimiter line; a trailing `\r` before
+/// `\n` never prevents the delimiter from matching (CRLF command text). Returns
+/// the body and the index just past the delimiter line, or `None` when the
+/// delimiter line never appears.
+fn read_heredoc_body(
+    cmd: &str,
+    start: usize,
+    delim: &[u8],
+    strip_tabs: bool,
+) -> Option<(String, usize)> {
+    let bytes = cmd.as_bytes();
+    let mut body = String::new();
+    let mut i = start;
+    while i < bytes.len() {
+        let nl = memchr::memchr(b'\n', &bytes[i..]).map(|off| i + off);
+        let line_end = nl.unwrap_or(bytes.len());
+        let next = nl.map_or(bytes.len(), |n| n + 1);
+        let mut content_start = i;
+        if strip_tabs {
+            while content_start < line_end && bytes[content_start] == b'\t' {
+                content_start += 1;
+            }
+        }
+        let mut cmp_end = line_end;
+        if cmp_end > content_start && bytes[cmp_end - 1] == b'\r' {
+            cmp_end -= 1;
+        }
+        if &bytes[content_start..cmp_end] == delim {
+            return Some((body, next));
+        }
+        body.push_str(&cmd[content_start..next]);
+        i = next;
+    }
+    None
+}
+
+fn is_comment_start(bytes: &[u8], i: usize) -> bool {
+    i == 0
+        || matches!(
+            bytes[i - 1],
+            b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'(' | b')'
+        )
+}
+
+/// Lifts heredoc bodies and herestrings out of `cmd` (see the section comment).
+/// Borrows `cmd` unchanged when it holds no `<<` operator outside quotes,
+/// comments, and arithmetic.
+pub(super) fn extract_heredocs<'a>(
+    cmd: &'a str,
+    table: &RewriteTable,
+) -> Result<Cow<'a, str>, String> {
+    let bytes = cmd.as_bytes();
+    if memchr::memmem::find(bytes, b"<<").is_none() {
+        return Ok(Cow::Borrowed(cmd));
+    }
+    if cmd.contains(HERE_MARKER_RESERVED) {
+        return Err(format!(
+            "shell parse error: `{HERE_MARKER_RESERVED}` is reserved for fastsh internals"
+        ));
+    }
+    let mut out = String::new();
+    let mut copied = 0usize;
+    let mut pending: Vec<PendingHeredoc> = Vec::new();
+    let mut frames = vec![HdFrame::Top];
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let top = *frames.last().unwrap_or(&HdFrame::Top);
+        if let HdFrame::Dq = top {
+            if b == b'"' {
+                frames.pop();
+                i += 1;
+            } else if b == b'\\' && i + 1 < bytes.len() {
+                i += 1 + hd_char_len(cmd, i + 1);
+            } else if b == b'`' {
+                frames.push(HdFrame::Backtick);
+                i += 1;
+            } else if bytes[i..].starts_with(b"$((") {
+                i = find_arith_close(cmd, i).unwrap_or(i + 3);
+            } else if bytes[i..].starts_with(b"${") {
+                i = find_param_close(cmd, i, true).unwrap_or(i + 2);
+            } else if bytes[i..].starts_with(b"$(") {
+                frames.push(HdFrame::Subst { parens: 0 });
+                i += 2;
+            } else {
+                i += hd_char_len(cmd, i);
+            }
+            continue;
+        }
+        // Code frames: Top, Subst, Backtick.
+        match b {
+            b'\'' => {
+                i = mr_skip_sq(cmd, i);
+            }
+            b'"' => {
+                frames.push(HdFrame::Dq);
+                i += 1;
+            }
+            b'\\' => {
+                // `\<newline>` is a line continuation, never the end of a command line.
+                i += 1;
+                if i < bytes.len() {
+                    i += hd_char_len(cmd, i);
+                }
+            }
+            b'`' => {
+                if matches!(top, HdFrame::Backtick) {
+                    frames.pop();
+                } else {
+                    frames.push(HdFrame::Backtick);
+                }
+                i += 1;
+            }
+            b'#' if is_comment_start(bytes, i) => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'$' if bytes[i..].starts_with(b"$((") => {
+                i = find_arith_close(cmd, i).unwrap_or(i + 3);
+            }
+            b'$' if bytes[i..].starts_with(b"${") => {
+                i = find_param_close(cmd, i, false).unwrap_or(i + 2);
+            }
+            b'$' if bytes[i..].starts_with(b"$(") => {
+                frames.push(HdFrame::Subst { parens: 0 });
+                i += 2;
+            }
+            b'(' => {
+                if let Some(HdFrame::Subst { parens }) = frames.last_mut() {
+                    *parens += 1;
+                }
+                i += 1;
+            }
+            b')' => {
+                match frames.last_mut() {
+                    Some(HdFrame::Subst { parens }) if *parens == 0 => {
+                        frames.pop();
+                    }
+                    Some(HdFrame::Subst { parens }) => *parens -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            b'<' if bytes[i..].starts_with(b"<<<") => {
+                let word_start = mr_skip_ws(cmd, i + 3);
+                let word_end = mr_word_end(cmd, word_start);
+                if word_end == word_start {
+                    return Err(
+                        "shell parse error: herestring `<<<` needs a word after it".to_string()
+                    );
+                }
+                let idx = table.push(RewriteEntry::Here(MultiRedirOp::Herestring {
+                    word: cmd[word_start..word_end].to_string(),
+                }));
+                out.push_str(&cmd[copied..i]);
+                out.push_str(HERE_MARKER);
+                out.push_str(&idx.to_string());
+                copied = word_end;
+                i = word_end;
+            }
+            b'<' if bytes[i..].starts_with(b"<<") => {
+                let hd = parse_heredoc_redirect(bytes, i);
+                if hd.delim.is_empty() {
+                    return Err(
+                        "shell parse error: heredoc `<<` needs a delimiter word".to_string()
+                    );
+                }
+                let idx = table.push(RewriteEntry::Here(MultiRedirOp::Heredoc {
+                    body: String::new(),
+                    expand: !hd.quoted,
+                }));
+                pending.push(PendingHeredoc {
+                    delim: hd.delim,
+                    strip_tabs: hd.strip_tabs,
+                    quoted: hd.quoted,
+                    table_idx: idx,
+                });
+                out.push_str(&cmd[copied..i]);
+                out.push_str(HERE_MARKER);
+                out.push_str(&idx.to_string());
+                copied = hd.end;
+                i = hd.end;
+            }
+            b'\n' if !pending.is_empty() => {
+                // Bodies follow the line holding their operators, in operator order.
+                out.push_str(&cmd[copied..=i]);
+                let mut pos = i + 1;
+                for p in pending.drain(..) {
+                    let Some((body, next)) = read_heredoc_body(cmd, pos, &p.delim, p.strip_tabs)
+                    else {
+                        return Err(format!(
+                            "shell parse error: heredoc delimited by `{}` has no terminator line",
+                            String::from_utf8_lossy(&p.delim)
+                        ));
+                    };
+                    table.replace(
+                        p.table_idx,
+                        RewriteEntry::Here(MultiRedirOp::Heredoc {
+                            body,
+                            expand: !p.quoted,
+                        }),
+                    );
+                    pos = next;
+                }
+                copied = pos;
+                i = pos;
+            }
+            _ => {
+                i += hd_char_len(cmd, i);
+            }
+        }
+    }
+    if let Some(p) = pending.first() {
+        return Err(format!(
+            "shell parse error: heredoc delimited by `{}` has no body (expected lines after the command)",
+            String::from_utf8_lossy(&p.delim)
+        ));
+    }
+    if copied == 0 && out.is_empty() {
+        return Ok(Cow::Borrowed(cmd));
+    }
+    out.push_str(&cmd[copied..]);
+    Ok(Cow::Owned(out))
+}
+
+/// One piece of an unquoted-delimiter heredoc body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum HeredocPiece {
+    /// Literal text, with `\$`, `` \` ``, `\\` and `\<newline>` already applied.
+    Literal(String),
+    /// One expansion to evaluate as if inside double quotes: `$NAME`, `$1`, `$?`,
+    /// `${...}`, `$(...)`, `$((...))`, or a backtick body rewritten as `$(...)`.
+    Expand(String),
+}
+
+/// Splits an unquoted heredoc body into literal text and expansions with bash
+/// heredoc rules: `\` only escapes `$`, `` ` ``, `\` and a newline; every other
+/// backslash (including `\"`) stays literal, and quotes are plain characters.
+pub(super) fn split_heredoc_body(body: &str) -> Vec<HeredocPiece> {
+    let bytes = body.as_bytes();
+    let mut pieces = Vec::new();
+    let mut lit = String::new();
+    let mut i = 0usize;
+    let flush = |lit: &mut String, pieces: &mut Vec<HeredocPiece>| {
+        if !lit.is_empty() {
+            pieces.push(HeredocPiece::Literal(std::mem::take(lit)));
+        }
+    };
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            match bytes.get(i + 1) {
+                Some(b'$' | b'`' | b'\\') => {
+                    lit.push(bytes[i + 1] as char);
+                    i += 2;
+                }
+                Some(b'\n') => i += 2,
+                Some(b'\r') if bytes.get(i + 2) == Some(&b'\n') => i += 3,
+                _ => {
+                    lit.push('\\');
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'$' {
+            let end = if bytes[i..].starts_with(b"$((") {
+                find_arith_close(body, i)
+            } else if bytes[i..].starts_with(b"${") {
+                find_param_close(body, i, true)
+            } else if bytes[i..].starts_with(b"$(") {
+                find_cmd_subst_close(body, i + 1)
+            } else {
+                match bytes.get(i + 1) {
+                    Some(c) if c.is_ascii_alphabetic() || *c == b'_' => {
+                        let mut e = i + 2;
+                        while e < bytes.len()
+                            && (bytes[e].is_ascii_alphanumeric() || bytes[e] == b'_')
+                        {
+                            e += 1;
+                        }
+                        Some(e)
+                    }
+                    Some(c)
+                        if c.is_ascii_digit()
+                            || matches!(c, b'?' | b'#' | b'$' | b'!' | b'@' | b'*' | b'-') =>
+                    {
+                        Some(i + 2)
+                    }
+                    _ => None,
+                }
+            };
+            match end {
+                Some(e) => {
+                    flush(&mut lit, &mut pieces);
+                    pieces.push(HeredocPiece::Expand(body[i..e].to_string()));
+                    i = e;
+                }
+                None => {
+                    lit.push('$');
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'`' {
+            let start = i + 1;
+            let mut j = start;
+            let mut esc = false;
+            let mut close = None;
+            while j < bytes.len() {
+                if bytes[j] == b'`' && !esc {
+                    close = Some(j);
+                    break;
+                }
+                esc = !esc && bytes[j] == b'\\';
+                j += 1;
+            }
+            if let Some(end) = close {
+                flush(&mut lit, &mut pieces);
+                let inner = unescape_backtick_body(&body[start..end], false);
+                pieces.push(HeredocPiece::Expand(format!("$({inner})")));
+                i = end + 1;
+                continue;
+            }
+            lit.push('`');
+            i += 1;
+            continue;
+        }
+        let len = hd_char_len(body, i);
+        lit.push_str(&body[i..i + len]);
+        i += len;
+    }
+    flush(&mut lit, &mut pieces);
+    pieces
+}
+
+/// `true` when `w` is exactly `$FILE_<id>` (optionally double-quoted) for a
+/// `FILE_<ID>` variable the caller injected (batch `$FILE_<dep>` spill paths).
+/// Suffixes, prefixes, globs, and other variables never match.
+fn is_declared_file_dep_word(w: &parser::Word, extra_env_upper: &HashSet<String>) -> bool {
+    let name = match w.parts().as_slice() {
+        [WordPart::Variable(name)] => name,
+        [WordPart::Quoted(inner)] => match inner.as_slice() {
+            [WordPart::Variable(name)] => name,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let upper = name.to_ascii_uppercase();
+    upper.len() > "FILE_".len() && upper.starts_with("FILE_") && extra_env_upper.contains(&upper)
+}
+
 pub(super) fn preprocess_multiple_redirects(
     cmd: &str,
     table: &RewriteTable,
@@ -2137,6 +2630,16 @@ fn mr_transform_list(input: &str, table: &RewriteTable) -> Result<String, String
                 seg.push('(');
                 i += 1;
             }
+            continue;
+        }
+        if input[i..].starts_with(HERE_MARKER) {
+            // Extracted heredoc/herestring: one redirect token of this segment.
+            let mut e = i + HERE_MARKER.len();
+            while e < bytes.len() && bytes[e].is_ascii_digit() {
+                e += 1;
+            }
+            seg.push_str(&input[i..e]);
+            i = e;
             continue;
         }
         if b == b'<' && bytes.get(i + 1) == Some(&b'<') {
@@ -4081,7 +4584,7 @@ pub(super) struct AstWalkInfo {
 
 fn record_output_redirect_word(w: &parser::Word, info: &mut AstWalkInfo) {
     if let Some(raw) = literal_argv_word(w) {
-        if raw.is_empty() || is_null_device(&raw) {
+        if raw.is_empty() || is_null_device(&raw) || is_std_stream_device(&raw) {
             return;
         }
         let p = normalize_windows_path(&raw);
@@ -4116,7 +4619,7 @@ fn record_output_redirect(redirect: &Option<parser::Redirect>, info: &mut AstWal
 /// dot/space segments (`out.` aliases `out`), NTFS alternate data streams (`f.txt:ads`), and
 /// reserved DOS device names (`CON`, `COM1`, ...). The null device stays allowed.
 pub(super) fn check_output_redirect_target_safe(raw: &str) -> Result<(), String> {
-    if raw.is_empty() || is_null_device(raw) {
+    if raw.is_empty() || is_null_device(raw) || is_std_stream_device(raw) {
         return Ok(());
     }
     if let Some(bad) = raw_win32_trailing_dot_or_space_segment(raw) {
@@ -4141,6 +4644,8 @@ fn check_redirect_within_root(
     redirect: &Option<parser::Redirect>,
     sim_cwd: Option<&Path>,
     root: Option<&Path>,
+    extra_env_upper: &HashSet<String>,
+    file_dep_ok: bool,
 ) -> Result<(), String> {
     let Some(redir) = redirect.as_ref() else {
         return Ok(());
@@ -4151,20 +4656,36 @@ fn check_redirect_within_root(
     let Some(r) = root else {
         return Ok(());
     };
+    let is_input = matches!(redir.op, parser::RedirectOp::Input(_));
     match &redir.io_file {
         IoFile::Fd(_) => Ok(()),
-        IoFile::Word(w) => check_redirect_word_within_root(w, sim_cwd, Some(r)),
+        IoFile::Word(w) => check_redirect_word_within_root(
+            w,
+            sim_cwd,
+            Some(r),
+            is_input && file_dep_ok,
+            extra_env_upper,
+        ),
     }
 }
 
+/// `--root` fence for one redirect word. Direction-aware: an INPUT redirect whose
+/// word is exactly `$FILE_<declared dep>` passes here and is re-checked at open
+/// time against `ExecCtx::allowed_read_files`; every other dynamic word, glob, or
+/// output target follows the literal-path rules below.
 fn check_redirect_word_within_root(
     w: &parser::Word,
     sim_cwd: Option<&Path>,
     root: Option<&Path>,
+    is_input: bool,
+    extra_env_upper: &HashSet<String>,
 ) -> Result<(), String> {
     let Some(r) = root else {
         return Ok(());
     };
+    if is_input && is_declared_file_dep_word(w, extra_env_upper) {
+        return Ok(());
+    }
     let Some(raw) = literal_word_text(w) else {
         return Err(
             "[blocked by --root: dynamic shell redirection is not allowed under --root]"
@@ -4183,7 +4704,7 @@ fn check_redirect_word_within_root(
                 .to_string(),
         );
     }
-    if is_null_device(&raw) {
+    if is_null_device(&raw) || (!is_input && is_std_stream_device(&raw)) {
         return Ok(());
     }
     let p = normalize_windows_path(&raw);
@@ -4504,7 +5025,13 @@ fn collect_pipeline_inner(
 ) -> Result<(), String> {
     match inner {
         PipelineInner::Command(c) => {
-            check_redirect_within_root(&c.redirect, info.sim_cwd.as_deref(), root)?;
+            check_redirect_within_root(
+                &c.redirect,
+                info.sim_cwd.as_deref(),
+                root,
+                &info.extra_env_upper,
+                matches!(c.inner, CommandInner::Simple(_)),
+            )?;
             record_output_redirect(&c.redirect, info);
             if let CommandInner::Simple(s) = &c.inner {
                 let first_lower = s
@@ -4520,7 +5047,13 @@ fn collect_pipeline_inner(
         }
         PipelineInner::PipeSequence(ps) => {
             let saved_cwd = info.sim_cwd.clone();
-            check_redirect_within_root(&ps.current.redirect, saved_cwd.as_deref(), root)?;
+            check_redirect_within_root(
+                &ps.current.redirect,
+                saved_cwd.as_deref(),
+                root,
+                &info.extra_env_upper,
+                matches!(ps.current.inner, CommandInner::Simple(_)),
+            )?;
             record_output_redirect(&ps.current.redirect, info);
             if let CommandInner::Simple(s) = &ps.current.inner {
                 let first_lower = s
@@ -4651,11 +5184,25 @@ fn collect_multiredir_inner(
         return Ok(());
     };
     for spec in &specs {
+        if matches!(
+            spec.op,
+            MultiRedirOp::Herestring { .. } | MultiRedirOp::Heredoc { expand: true, .. }
+        ) {
+            // Expansions inside the payload are parsed and root-fenced at run time
+            // (`eval_param_sub_snippet`); register every built-in they may name.
+            info.has_dynamic_command = true;
+        }
         if let Some(ref w) = spec.target {
             if matches!(spec.op, MultiRedirOp::Output { .. }) {
                 check_output_redirect_word_safe(w)?;
             }
-            check_redirect_word_within_root(w, info.sim_cwd.as_deref(), root)?;
+            check_redirect_word_within_root(
+                w,
+                info.sim_cwd.as_deref(),
+                root,
+                matches!(spec.op, MultiRedirOp::Input),
+                &info.extra_env_upper,
+            )?;
             collect_word_subcommands(w, cwd, root, table, info)?;
             if matches!(spec.op, MultiRedirOp::Output { .. }) {
                 record_output_redirect_word(w, info);
@@ -4900,6 +5447,9 @@ pub(super) enum RewriteEntry {
         redirect: Option<parser::Redirect>,
     },
     MultiRedir(Vec<MultiRedirSpec>),
+    /// Heredoc/herestring payload lifted by `extract_heredocs`, referenced by a
+    /// `<<__fastsh_here_N` marker until the multi-redirect pass consumes it.
+    Here(MultiRedirOp),
 }
 
 #[derive(Clone, Default)]
@@ -4921,6 +5471,12 @@ impl RewriteTable {
         let idx = guard.len();
         guard.push(entry);
         idx
+    }
+
+    fn replace(&self, idx: usize, entry: RewriteEntry) {
+        if let Some(slot) = self.entries.lock().get_mut(idx) {
+            *slot = entry;
+        }
     }
 }
 
@@ -5035,6 +5591,11 @@ fn word_needs_assign_eval(w: &parser::Word) -> bool {
 fn redirect_needs_bash_eval(redir: &parser::Redirect) -> bool {
     if let IoFile::Word(w) = &redir.io_file {
         if word_needs_bash_eval(w) || word_needs_assign_eval(w) {
+            return true;
+        }
+        // Dynamic input targets (`< $FILE_dep`) open through `open_input_redirect_async`,
+        // which re-checks the evaluated path against `--root` / allowed read files.
+        if matches!(redir.op, parser::RedirectOp::Input(_)) && literal_word_text(w).is_none() {
             return true;
         }
         if matches!(redir.op, parser::RedirectOp::Output(_)) {
@@ -5352,6 +5913,123 @@ mod tests {
         assert!(!contains_heredoc_redirect("echo 'a << b'"));
         assert!(!contains_heredoc_redirect("echo a # x <<EOF"));
         assert!(!contains_heredoc_redirect("echo plain"));
+    }
+
+    fn here_op(table: &RewriteTable, out: &str, nth: usize) -> MultiRedirOp {
+        let pos = out
+            .match_indices(HERE_MARKER)
+            .nth(nth)
+            .unwrap_or_else(|| panic!("marker #{nth} missing in {out:?}"))
+            .0;
+        let digits: String = out[pos + HERE_MARKER.len()..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        match table.get(digits.parse().unwrap()) {
+            Some(RewriteEntry::Here(op)) => op,
+            _ => panic!("no Here entry for {out:?}"),
+        }
+    }
+
+    fn heredoc(op: MultiRedirOp) -> (String, bool) {
+        match op {
+            MultiRedirOp::Heredoc { body, expand } => (body, expand),
+            other => panic!("expected heredoc, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extract_heredocs_lifts_bodies_in_order_and_keeps_command_text() {
+        let table = RewriteTable::default();
+        let out = extract_heredocs(
+            "cat <<'A' | tr a b; cat <<-B\nx $y\nA\n\tq\n\tB\necho done",
+            &table,
+        )
+        .unwrap();
+        assert!(!out.contains("x $y") && !out.contains("\tq"), "{out}");
+        assert!(
+            out.contains("| tr a b; cat ") && out.ends_with("echo done"),
+            "{out}"
+        );
+        assert_eq!(
+            heredoc(here_op(&table, &out, 0)),
+            ("x $y\n".to_string(), false)
+        );
+        assert_eq!(heredoc(here_op(&table, &out, 1)), ("q\n".to_string(), true));
+
+        let table = RewriteTable::default();
+        let out = extract_heredocs("cat <<EOF\r\nline\r\nEOF\r\n", &table).unwrap();
+        let (body, expand) = heredoc(here_op(&table, &out, 0));
+        assert!(expand);
+        assert_eq!(body.trim_end_matches(['\r', '\n']), "line", "{body:?}");
+
+        let table = RewriteTable::default();
+        let out = extract_heredocs("cat <<< \"a b\"", &table).unwrap();
+        match here_op(&table, &out, 0) {
+            MultiRedirOp::Herestring { word } => assert_eq!(word, "\"a b\""),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn extract_heredocs_ignores_non_redirect_shift_operators() {
+        let table = RewriteTable::default();
+        for cmd in [
+            "echo $((1 << 2))",
+            "echo 'a <<EOF'",
+            "echo \"a <<EOF\"",
+            "echo a # <<EOF",
+            "echo ${X:-<<}",
+            "echo plain",
+        ] {
+            let out = extract_heredocs(cmd, &table).unwrap();
+            assert_eq!(out, cmd, "{cmd}");
+            assert!(matches!(out, Cow::Borrowed(_)), "{cmd}");
+        }
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn extract_heredocs_reports_malformed_input() {
+        for cmd in [
+            "cat <<EOF\nno terminator",
+            "cat <<EOF",
+            "cat <<",
+            "cat <<<",
+            "echo <<__fastsh_here_0",
+        ] {
+            let table = RewriteTable::default();
+            assert!(extract_heredocs(cmd, &table).is_err(), "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn split_heredoc_body_applies_dq_escapes_and_isolates_expansions() {
+        use HeredocPiece::{Expand, Literal};
+        assert_eq!(
+            split_heredoc_body(
+                "a \\$x \\\\ \\\" $HOME ${y:-z} $(echo q) `echo r` $((1+2)) $?\\\nend"
+            ),
+            vec![
+                Literal("a $x \\ \\\" ".to_string()),
+                Expand("$HOME".to_string()),
+                Literal(" ".to_string()),
+                Expand("${y:-z}".to_string()),
+                Literal(" ".to_string()),
+                Expand("$(echo q)".to_string()),
+                Literal(" ".to_string()),
+                Expand("$(echo r)".to_string()),
+                Literal(" ".to_string()),
+                Expand("$((1+2))".to_string()),
+                Literal(" ".to_string()),
+                Expand("$?".to_string()),
+                Literal("end".to_string()),
+            ]
+        );
+        assert_eq!(
+            split_heredoc_body("cost: $ 5"),
+            vec![Literal("cost: $ 5".to_string())]
+        );
     }
 
     #[test]

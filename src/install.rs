@@ -73,6 +73,8 @@ pub struct HomePaths {
     pub strata_home: PathBuf,
     /// AtomCode home directory: `ATOMCODE_HOME` (with `~` expansion), else `%USERPROFILE%\.atomcode`.
     pub atomcode_home: PathBuf,
+    /// T3 Code home directory: `T3CODE_HOME` (with `~` expansion), else `%USERPROFILE%\.t3`.
+    pub t3code_home: PathBuf,
     /// Optional explicit DSH profile name (`DSH_PROFILE` or `--profile <name>`).
     pub dsh_profile: Option<String>,
 }
@@ -423,6 +425,11 @@ impl HomePaths {
             std::env::var("ATOMCODE_HOME").ok().as_deref(),
             ".atomcode",
         );
+        let t3code_home = resolve_env_home(
+            &user_profile,
+            std::env::var("T3CODE_HOME").ok().as_deref(),
+            ".t3",
+        );
         let dsh_profile = std::env::var("DSH_PROFILE")
             .ok()
             .and_then(|v| validate_dsh_profile_name(&v));
@@ -447,6 +454,7 @@ impl HomePaths {
             qoder_home,
             strata_home,
             atomcode_home,
+            t3code_home,
             dsh_profile,
         })
     }
@@ -491,6 +499,12 @@ impl HomePaths {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum TargetConfigKind {
+    Spec(ConfigKindSpec),
+    T3Stdio { path: &'static [&'static str] },
+}
+
 #[derive(Debug, Clone)]
 struct AgentTarget {
     id: &'static str,
@@ -499,7 +513,7 @@ struct AgentTarget {
     default_preset: Option<&'static str>,
     config_path: PathBuf,
     detected: bool,
-    kind: ConfigKindSpec,
+    kind: TargetConfigKind,
 }
 
 /// Picks `preferred_alt` if it exists, else `file_name` if it exists, else `legacy` if it exists,
@@ -562,7 +576,7 @@ fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Ve
                     default_preset: spec.default_preset,
                     config_path: agy_cfg_file,
                     detected,
-                    kind: cfg.kind,
+                    kind: TargetConfigKind::Spec(cfg.kind),
                 });
                 if agy_legacy_file.is_file() {
                     targets.push(AgentTarget {
@@ -572,7 +586,7 @@ fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Ve
                         default_preset: spec.default_preset,
                         config_path: agy_legacy_file,
                         detected: true,
-                        kind: cfg.kind,
+                        kind: TargetConfigKind::Spec(cfg.kind),
                     });
                 }
             }
@@ -593,7 +607,7 @@ fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Ve
                         default_preset: spec.default_preset,
                         config_path: path,
                         detected,
-                        kind: cfg.kind,
+                        kind: TargetConfigKind::Spec(cfg.kind),
                     });
                 }
             }
@@ -612,7 +626,7 @@ fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Ve
                     default_preset: spec.default_preset,
                     detected: cfg_path.is_file(),
                     config_path: cfg_path,
-                    kind: cfg.kind,
+                    kind: TargetConfigKind::Spec(cfg.kind),
                 });
             }
             DetectMode::FileOrDir => {
@@ -637,10 +651,27 @@ fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Ve
                     default_preset: spec.default_preset,
                     detected: cfg_path.is_file() || detect_dir.is_dir(),
                     config_path: cfg_path,
-                    kind: cfg.kind,
+                    kind: TargetConfigKind::Spec(cfg.kind),
                 });
             }
         }
+    }
+
+    if !targets.iter().any(|t| t.id == "t3-code") {
+        let t3_cfg_dir = homes.t3code_home.join("userdata");
+        let t3_cfg_path = t3_cfg_dir.join("settings.json");
+        let detected = t3_cfg_path.is_file() || t3_cfg_dir.is_dir();
+        targets.push(AgentTarget {
+            id: "t3-code",
+            canonical_name: "T3 Code",
+            name: Cow::Borrowed("T3 Code"),
+            default_preset: None,
+            config_path: t3_cfg_path,
+            detected,
+            kind: TargetConfigKind::T3Stdio {
+                path: &["mcpServers"],
+            },
+        });
     }
 
     targets
@@ -673,6 +704,9 @@ fn render_antigravity_always_on_rule(always_on_frontmatter: bool, include_allow_
     ));
     out.push_str(
         "- Batch independent lookups in 1 `run_batch` call; pass `compact: true` or `max_output_bytes`, and narrow reads with `outline`/`slice`/`rg --counts`.\n",
+    );
+    out.push_str(
+        "- Prefer built-in `which` over `where`, and `fetch` over `curl`/`Invoke-WebRequest` for plain HTTP GETs only (POST, custom headers, auth, and binary downloads still use `curl`).\n",
     );
     out.push_str(&format!(
         "- Subagents & `/swarm` workers: set `EnableMCPTools: true` (or `TypeName: \"self\"`) and use `call_mcp_tool` (`ServerName: \"fastsh\"`); without MCP tools, {FASTSH_CLI_FALLBACK}.\n"
@@ -803,14 +837,15 @@ fn render_rule_content(
     out.push_str(RULE_CONTENT_HEADING);
     out.push('\n');
     out.push_str(&format!(
-        "- Use `fastsh` MCP ({tools_list}) instead of {native_list} for searches, reads, listings, counts, git, builds, tests and web docs (`fetch <url>`).\n"
+        "- Use `fastsh` MCP ({tools_list}) instead of {native_list} for searches, reads, git, builds and tests.\n"
     ));
     out.push_str(&format!(
-        "- Batch first: put independent commands in one {batch_name} call. Chain dependent steps with `jobs` and `after`.\n"
+        "- Batch first with {batch_name}. Chain `jobs` with `after`.\n"
     ));
     out.push_str(
-        "- Use `compact: true` for builds/tests and `max_output_bytes` for large reads.\n\
-         - Subset POSIX parser: no if/for/while/case, functions or cmdlets like `Get-ChildItem`. Use `xargs` or batch. `ls` omits `total` header lines. On `shell parse error` or `unsupported flag`, use the native shell or `FASTSH_NO_BUILTIN=<tool>`.\n",
+        "- Use `compact: true` for builds/tests, `max_output_bytes` for large reads.\n\
+         - Prefer built-in `which` over `where`. Use `fetch` for plain HTTP GETs only. POST, custom headers, auth, and binary downloads still use `curl`.\n\
+         - Subset POSIX parser: no loops, functions or `Get-ChildItem`. `ls` omits `total` header lines. On `shell parse error` or `unsupported flag`, use the native shell or `FASTSH_NO_BUILTIN=<tool>`.\n",
     );
     if include_allow_shell {
         out.push_str(
@@ -886,16 +921,30 @@ function envFlagEnabled(name: string): boolean {
   return Boolean(v && v !== "0" && v !== "false" && v !== "no" && v !== "off");
 }
 
+const CODEMODE_TOOL_RE = /(?:^|[_:/-])codemode(?:$|[_:/-])/i;
+
 function fastshActive(pi: PiApi): boolean {
-  try {
-    if (typeof pi.getActiveTools === "function") {
-      return pi.getActiveTools().includes("mcp__fastsh__run");
+  const registered =
+    typeof pi.getAllTools === "function"
+    && (() => {
+      try {
+        return pi.getAllTools().some((tool) => tool?.name === "mcp__fastsh__run");
+      } catch {
+        return false;
+      }
+    })();
+  if (typeof pi.getActiveTools === "function") {
+    try {
+      const active = pi.getActiveTools();
+      if (Array.isArray(active)) {
+        if (active.includes("mcp__fastsh__run")) return true;
+        return registered && active.some((name) => typeof name === "string" && CODEMODE_TOOL_RE.test(name));
+      }
+    } catch {
+      return registered;
     }
-    return typeof pi.getAllTools === "function"
-      && pi.getAllTools().some((tool) => tool.name === "mcp__fastsh__run");
-  } catch {
-    return false;
   }
+  return registered;
 }
 
 export default function fastshGuard(pi: PiApi) {
@@ -951,16 +1000,30 @@ function envFlagEnabled(name: string): boolean {
   return Boolean(v && v !== "0" && v !== "false" && v !== "no" && v !== "off");
 }
 
+const CODEMODE_TOOL_RE = /(?:^|[_:/-])codemode(?:$|[_:/-])/i;
+
 function fastshActive(omp: OmpApi): boolean {
-  try {
-    if (typeof omp.getActiveTools === "function") {
-      return omp.getActiveTools().some((name) => FASTSH_RUN_RE.test(name));
+  const registered =
+    typeof omp.getAllTools === "function"
+    && (() => {
+      try {
+        return omp.getAllTools().some((tool) => typeof tool?.name === "string" && FASTSH_RUN_RE.test(tool.name));
+      } catch {
+        return false;
+      }
+    })();
+  if (typeof omp.getActiveTools === "function") {
+    try {
+      const active = omp.getActiveTools();
+      if (Array.isArray(active)) {
+        if (active.some((name) => typeof name === "string" && FASTSH_RUN_RE.test(name))) return true;
+        return registered && active.some((name) => typeof name === "string" && CODEMODE_TOOL_RE.test(name));
+      }
+    } catch {
+      return registered;
     }
-    return typeof omp.getAllTools === "function"
-      && omp.getAllTools().some((tool) => FASTSH_RUN_RE.test(tool.name));
-  } catch {
-    return false;
   }
+  return registered;
 }
 
 export default function fastshGuard(omp: OmpApi) {
@@ -1501,11 +1564,11 @@ pub struct AgentStatus {
 // A disabled entry is still present for uninstall, but must not turn on rules
 // or enforcement. Read the flag before install as well, including dry runs.
 fn atomcode_mcp_disabled(t: &AgentTarget) -> bool {
-    let ConfigKindSpec::JsonServers {
+    let TargetConfigKind::Spec(ConfigKindSpec::JsonServers {
         path,
         shape: JsonServerShape::AtomCode,
         ..
-    } = t.kind
+    }) = t.kind
     else {
         return false;
     };
@@ -1525,12 +1588,15 @@ fn is_target_configured(t: &AgentTarget) -> bool {
         return false;
     };
     match t.kind {
-        ConfigKindSpec::JsonServers { path, shape, .. } => {
+        TargetConfigKind::Spec(ConfigKindSpec::JsonServers { path, shape, .. }) => {
             json_servers_has_fastsh(&raw, path, shape)
         }
-        ConfigKindSpec::TomlServers => has_codex_fastsh_section(&raw),
-        ConfigKindSpec::DshCordisYaml => dsh_cordis_has_fastsh(&raw),
-        ConfigKindSpec::YamlMapServers { section } => has_yaml_map_entry(&raw, section, "fastsh"),
+        TargetConfigKind::Spec(ConfigKindSpec::TomlServers) => has_codex_fastsh_section(&raw),
+        TargetConfigKind::Spec(ConfigKindSpec::DshCordisYaml) => dsh_cordis_has_fastsh(&raw),
+        TargetConfigKind::Spec(ConfigKindSpec::YamlMapServers { section }) => {
+            has_yaml_map_entry(&raw, section, "fastsh")
+        }
+        TargetConfigKind::T3Stdio { path } => json_t3_stdio_has_fastsh(&raw, path),
     }
 }
 
@@ -1908,9 +1974,13 @@ pub fn run_install_with_opts(
     run_install_filtered(homes, source_exe, dry_run, root, with_rules, no_hooks, None)
 }
 
-/// Agent ids accepted by `fastsh install --only` (the [`AGENTS`] registry ids).
+/// Agent ids accepted by `fastsh install --only` (the [`AGENTS`] registry ids + T3 Code).
 pub fn agent_ids() -> Vec<&'static str> {
-    AGENTS.iter().map(|a| a.id).collect()
+    let mut ids: Vec<&'static str> = AGENTS.iter().map(|a| a.id).collect();
+    if !ids.contains(&"t3-code") {
+        ids.push("t3-code");
+    }
+    ids
 }
 
 /// [`run_install_with_opts`] limited to the agent ids in `only` (all agents when `None`):
@@ -1949,10 +2019,11 @@ pub fn run_install_with_mode(
     binary_mode: &InstallBinaryMode,
 ) -> Result<String, String> {
     if let Some(ids) = only {
-        if let Some(bad) = ids.iter().find(|id| crate::agents::find_agent(id).is_none()) {
+        let valid = agent_ids();
+        if let Some(bad) = ids.iter().find(|id| !valid.contains(&id.as_str())) {
             return Err(format!(
                 "unknown agent '{bad}' in --only (valid: {})",
-                agent_ids().join(", ")
+                valid.join(", ")
             ));
         }
     }
@@ -2109,15 +2180,20 @@ pub fn run_install_with_mode(
                 t.name,
                 t.config_path.display()
             ));
+            if t.id == "t3-code" {
+                out.push_str(
+                    "    Note: running T3 Code may overwrite settings.json while open; close T3 Code first or re-run after closing.\n",
+                );
+            }
             continue;
         }
 
         let res = match t.kind {
-            ConfigKindSpec::JsonServers {
+            TargetConfigKind::Spec(ConfigKindSpec::JsonServers {
                 path,
                 shape,
                 ensure_schema_version,
-            } => upsert_json_servers(
+            }) => upsert_json_servers(
                 &t.config_path,
                 path,
                 shape,
@@ -2125,9 +2201,16 @@ pub fn run_install_with_mode(
                 &config_exe,
                 &args,
             ),
-            ConfigKindSpec::TomlServers => upsert_codex_toml_config(&t.config_path, &config_exe, &args),
-            ConfigKindSpec::DshCordisYaml => upsert_dsh_cordis_yaml(&t.config_path, &config_exe, &args),
-            ConfigKindSpec::YamlMapServers { section } => {
+            TargetConfigKind::T3Stdio { path } => {
+                upsert_json_t3_stdio(&t.config_path, path, &config_exe, &args)
+            }
+            TargetConfigKind::Spec(ConfigKindSpec::TomlServers) => {
+                upsert_codex_toml_config(&t.config_path, &config_exe, &args)
+            }
+            TargetConfigKind::Spec(ConfigKindSpec::DshCordisYaml) => {
+                upsert_dsh_cordis_yaml(&t.config_path, &config_exe, &args)
+            }
+            TargetConfigKind::Spec(ConfigKindSpec::YamlMapServers { section }) => {
                 upsert_yaml_map_entry(&t.config_path, section, "fastsh", &config_exe, &args)
             }
         };
@@ -2141,6 +2224,11 @@ pub fn run_install_with_mode(
                     t.config_path.display(),
                     bak_note
                 ));
+                if t.id == "t3-code" {
+                    out.push_str(
+                        "    Note: running T3 Code may overwrite settings.json while open; close T3 Code first or re-run after closing.\n",
+                    );
+                }
             }
             Err(e) => {
                 failed_count += 1;
@@ -2451,7 +2539,10 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
             continue;
         }
         if dry_run {
-            if matches!(t.kind, ConfigKindSpec::DshCordisYaml) {
+            if matches!(
+                t.kind,
+                TargetConfigKind::Spec(ConfigKindSpec::DshCordisYaml)
+            ) {
                 match check_marked_block(&t.config_path, DSH_MCP_START, DSH_MCP_END) {
                     Ok(true) => out.push_str(&format!(
                         "  ✔ {:<15} would remove fastsh from {}\n",
@@ -2489,10 +2580,15 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
         }
 
         let res = match t.kind {
-            ConfigKindSpec::JsonServers { path, .. } => remove_json_servers(&t.config_path, path),
-            ConfigKindSpec::TomlServers => remove_codex_toml_config(&t.config_path),
-            ConfigKindSpec::DshCordisYaml => remove_dsh_cordis_yaml(&t.config_path),
-            ConfigKindSpec::YamlMapServers { section } => {
+            TargetConfigKind::Spec(ConfigKindSpec::JsonServers { path, .. })
+            | TargetConfigKind::T3Stdio { path } => remove_json_servers(&t.config_path, path),
+            TargetConfigKind::Spec(ConfigKindSpec::TomlServers) => {
+                remove_codex_toml_config(&t.config_path)
+            }
+            TargetConfigKind::Spec(ConfigKindSpec::DshCordisYaml) => {
+                remove_dsh_cordis_yaml(&t.config_path)
+            }
+            TargetConfigKind::Spec(ConfigKindSpec::YamlMapServers { section }) => {
                 remove_yaml_map_entry(&t.config_path, section, "fastsh")
             }
         };
@@ -3728,6 +3824,125 @@ fn json_servers_has_fastsh(raw: &str, path: &[&str], shape: JsonServerShape) -> 
             entry.get("disabled").and_then(|b| b.as_bool()) != Some(true)
         }
     }
+}
+
+/// Validates T3 Code's nested stdio MCP shape (`{ "enabled": true, "transport": { "type": "stdio",
+/// "command": "<exe>", "args": [...], "env": [...] } }`).
+pub(crate) fn json_t3_stdio_has_fastsh(raw: &str, path: &[&str]) -> bool {
+    let Ok(val) = parse_json_str(raw) else {
+        return false;
+    };
+    let Some(entry) = json_get_path(&val, path).and_then(|s| s.get("fastsh")) else {
+        return false;
+    };
+    if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
+    let Some(transport) = entry.get("transport").and_then(Value::as_object) else {
+        return false;
+    };
+    let type_ok = transport.get("type").and_then(Value::as_str) == Some("stdio");
+    let cmd_ok = transport
+        .get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let args_ok = transport.get("args").is_none_or(|v| {
+        v.as_array()
+            .is_some_and(|args| args.iter().all(Value::is_string))
+    });
+    let env_ok = transport.get("env").is_none_or(|v| {
+        v.is_object()
+            || v.as_array().is_some_and(|arr| {
+                arr.iter().all(|item| {
+                    item.as_object().is_some_and(|o| {
+                        o.get("name").is_some_and(Value::is_string)
+                            && o.get("value").is_some_and(Value::is_string)
+                    })
+                })
+            })
+    });
+    type_ok && cmd_ok && args_ok && env_ok
+}
+
+pub(crate) fn upsert_json_t3_stdio(
+    file_path: &Path,
+    json_path: &[&str],
+    command: &Path,
+    args: &[String],
+) -> Result<bool, String> {
+    let existing_raw = if file_path.is_file() {
+        Some(fs::read_to_string(file_path).map_err(|e| format!("read error: {e}"))?)
+    } else {
+        None
+    };
+    let mut root_val = match existing_raw.as_deref() {
+        Some(raw) if !strip_bom(raw).trim().is_empty() => parse_json_str(strip_bom(raw).trim())?,
+        _ => Value::Object(Map::new()),
+    };
+    let _ = root_val
+        .as_object_mut()
+        .ok_or_else(|| "top-level JSON value must be an object".to_string())?;
+    let servers_obj = json_ensure_obj_path(&mut root_val, json_path)?;
+    let mut entry = servers_obj
+        .get("fastsh")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut transport = entry
+        .get("transport")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    transport.insert("type".to_string(), Value::String("stdio".to_string()));
+    transport.insert(
+        "command".to_string(),
+        Value::String(command.to_string_lossy().into_owned()),
+    );
+    transport.insert(
+        "args".to_string(),
+        Value::Array(args.iter().cloned().map(Value::String).collect()),
+    );
+    let valid_existing_env = transport.get("env").is_some_and(|v| {
+        v.is_object()
+            || v.as_array().is_some_and(|arr| {
+                arr.iter().all(|item| {
+                    item.as_object().is_some_and(|o| {
+                        o.get("name").is_some_and(Value::is_string)
+                            && o.get("value").is_some_and(Value::is_string)
+                    })
+                })
+            })
+    });
+    if !valid_existing_env {
+        transport.insert("env".to_string(), json!([]));
+    }
+    entry.insert("transport".to_string(), Value::Object(transport));
+    entry.insert("enabled".to_string(), Value::Bool(true));
+    entry.remove("command");
+    entry.remove("args");
+    entry.remove("type");
+    if entry.get("disabled").and_then(Value::as_bool) == Some(true) {
+        entry.remove("disabled");
+    }
+
+    let fastsh_val = Value::Object(entry);
+    servers_obj.insert("fastsh".to_string(), fastsh_val.clone());
+
+    if let Some(raw) = existing_raw.as_deref() {
+        let body = strip_bom(raw);
+        if !body.trim().is_empty() && should_preserve_jsonc(file_path, body) {
+            if let Some(patched) = patch_jsonc_upsert(body, json_path, &fastsh_val, None) {
+                if parse_json_str(&patched).ok().as_ref() == Some(&root_val) {
+                    let backed_up = ensure_backup(file_path)?;
+                    atomic_write_text(file_path, &patched)?;
+                    return Ok(backed_up);
+                }
+            }
+        }
+    }
+
+    write_json_pretty(file_path, &root_val)
 }
 
 fn upsert_json_servers(
@@ -5552,6 +5767,7 @@ mod tests {
                 qoder_home: up.join(".qoder"),
                 strata_home: up.join(".strata"),
                 atomcode_home: up.join(".atomcode"),
+                t3code_home: up.join(".t3"),
                 dsh_profile: None,
             },
         )
@@ -9072,5 +9288,296 @@ model:
         assert!(!skill.exists() && skill_dir.is_dir() && note.is_file());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn t3_stdio_upsert_preserves_settings_env_and_validates_transport_shape() {
+        let (base, _homes) = temp_homes("t3_stdio_upsert");
+        let cfg_dir = base.join("userdata");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("settings.json");
+        let initial = concat!(
+            "{\n",
+            "  \"ui\": { \"theme\": \"dark\" },\n",
+            "  \"mcpServers\": {\n",
+            "    \"other\": { \"enabled\": true, \"transport\": { \"type\": \"stdio\", \"command\": \"other.exe\", \"args\": [], \"env\": [] } }\n",
+            "  }\n",
+            "}\n"
+        );
+        fs::write(&cfg_path, initial).unwrap();
+        assert!(!json_t3_stdio_has_fastsh(initial, &["mcpServers"]));
+
+        upsert_json_t3_stdio(
+            &cfg_path,
+            &["mcpServers"],
+            Path::new(r"C:\fastsh\fastsh.exe"),
+            &["mcp".into()],
+        )
+        .unwrap();
+        let after = fs::read_to_string(&cfg_path).unwrap();
+        assert!(json_t3_stdio_has_fastsh(&after, &["mcpServers"]));
+        let val = parse_json_str(&after).unwrap();
+        assert_eq!(
+            val["mcpServers"]["fastsh"],
+            json!({
+                "enabled": true,
+                "transport": {
+                    "type": "stdio",
+                    "command": r"C:\fastsh\fastsh.exe",
+                    "args": ["mcp"],
+                    "env": []
+                }
+            })
+        );
+        assert_eq!(val["ui"]["theme"], "dark");
+        assert_eq!(val["mcpServers"]["other"]["transport"]["command"], "other.exe");
+
+        // Re-upsert preserves valid user transport env entries and updates command.
+        let mut val2 = val.clone();
+        val2["mcpServers"]["fastsh"]["transport"]["env"] =
+            json!([{ "name": "X_FASTSH", "value": "1" }]);
+        fs::write(&cfg_path, serde_json::to_string_pretty(&val2).unwrap()).unwrap();
+        upsert_json_t3_stdio(
+            &cfg_path,
+            &["mcpServers"],
+            Path::new(r"D:\tools\fastsh.exe"),
+            &["mcp".into()],
+        )
+        .unwrap();
+        let val3 = parse_json_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(
+            val3["mcpServers"]["fastsh"]["transport"]["command"],
+            r"D:\tools\fastsh.exe"
+        );
+        assert_eq!(
+            val3["mcpServers"]["fastsh"]["transport"]["env"],
+            json!([{ "name": "X_FASTSH", "value": "1" }])
+        );
+
+        // Disabled entry, wrong/missing transport type, non-string args, or malformed env are rejected.
+        let bad_cases: [fn(&mut Value); 5] = [
+            |v| v["mcpServers"]["fastsh"]["enabled"] = json!(false),
+            |v| v["mcpServers"]["fastsh"]["transport"]["type"] = json!("sse"),
+            |v| {
+                v["mcpServers"]["fastsh"]["transport"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("type");
+            },
+            |v| v["mcpServers"]["fastsh"]["transport"]["args"] = json!([1]),
+            |v| v["mcpServers"]["fastsh"]["transport"]["env"] = json!([123]),
+        ];
+        for mutate in bad_cases {
+            let mut bad = val3.clone();
+            mutate(&mut bad);
+            let raw_bad = serde_json::to_string_pretty(&bad).unwrap();
+            assert!(
+                !json_t3_stdio_has_fastsh(&raw_bad, &["mcpServers"]),
+                "accepted invalid T3 config:\n{raw_bad}"
+            );
+        }
+
+        let _ = remove_json_servers(&cfg_path, &["mcpServers"]).unwrap();
+        let val5 = parse_json_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert!(val5["mcpServers"].get("fastsh").is_none());
+        assert_eq!(val5["ui"]["theme"], "dark");
+        assert_eq!(val5["mcpServers"]["other"]["transport"]["command"], "other.exe");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn t3_code_install_uninstall_roundtrip_emits_overwrite_note_and_keeps_agy_hook_ask() {
+        let (base, homes) = temp_homes("t3_code_e2e");
+        let t3_dir = homes.t3code_home.join("userdata");
+        fs::create_dir_all(&t3_dir).unwrap();
+        let cfg_path = t3_dir.join("settings.json");
+        fs::write(
+            &cfg_path,
+            r#"{"ui":{"theme":"dark"},"mcpServers":{"other":{"enabled":true,"transport":{"type":"stdio","command":"other.exe","args":[],"env":[]}}}}"#,
+        )
+        .unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let out = run_install_filtered(
+            &homes,
+            &exe,
+            false,
+            None,
+            false,
+            false,
+            Some(&["t3-code".to_string()]),
+        )
+        .unwrap();
+        assert!(out.contains("T3 Code"), "out: {out}");
+        assert!(
+            out.contains("may overwrite settings.json while open"),
+            "missing running T3 Code overwrite note:\n{out}"
+        );
+        assert!(t3_dir.join("settings.json.fastsh.bak").is_file());
+        let raw = fs::read_to_string(&cfg_path).unwrap();
+        assert!(json_t3_stdio_has_fastsh(&raw, &["mcpServers"]));
+        let val = parse_json_str(&raw).unwrap();
+        let f = &val["mcpServers"]["fastsh"];
+        assert_eq!(f["enabled"], true);
+        assert_eq!(f["transport"]["type"], "stdio");
+        assert_eq!(f["transport"]["args"], json!(["mcp"]));
+        assert_eq!(f["transport"]["env"], json!([]));
+        assert_eq!(val["ui"]["theme"], "dark");
+        assert_eq!(val["mcpServers"]["other"]["transport"]["command"], "other.exe");
+
+        let un_out = run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(un_out.contains("T3 Code"), "un_out: {un_out}");
+        let val2 = parse_json_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert!(val2["mcpServers"].get("fastsh").is_none());
+        assert_eq!(val2["ui"]["theme"], "dark");
+
+        // Antigravity hook fallback must stay strictly `{"decision":"ask"}` (never `"allow"`).
+        assert_eq!(hook_fallback_json("antigravity"), r#"{"decision":"ask"}"#);
+        assert!(!hook_fallback_json("antigravity").contains("\"allow\""));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn strip_guard_ts_for_node(ts: &str) -> String {
+        let mut lines = Vec::new();
+        let mut in_type_block = false;
+        for line in ts.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("type ") && trimmed.ends_with('{') {
+                in_type_block = true;
+                continue;
+            }
+            if in_type_block {
+                if trimmed == "};" {
+                    in_type_block = false;
+                }
+                continue;
+            }
+            let replaced = line
+                .replace("(name: string): boolean", "(name)")
+                .replace("(pi: PiApi): boolean", "(pi)")
+                .replace("(omp: OmpApi): boolean", "(omp)")
+                .replace("export default function fastshGuard(pi: PiApi)", "function fastshGuard(pi)")
+                .replace("export default function fastshGuard(omp: OmpApi)", "function fastshGuard(omp)")
+                .replace("(input.launch as { enabled?: unknown }).enabled", "input.launch.enabled");
+            lines.push(replaced);
+        }
+        lines.join("\n")
+    }
+
+    #[test]
+    fn pi_and_omp_codemode_guards_enforce_exact_3_input_truth_table() {
+        for guard in [PI_GUARD_TS, OMP_GUARD_TS] {
+            assert!(guard.contains("CODEMODE_TOOL_RE"), "{guard}");
+            assert!(guard.contains("registered && active.some("), "{guard}");
+            assert!(guard.contains("return registered;"), "{guard}");
+        }
+
+        // Execute the actual rendered JS guard logic via `node` across all 8 (registered, active,
+        // codemode) combinations + missing/throwing `getActiveTools` (+ OMP single/double underscore).
+        let node_probe = std::process::Command::new("node").arg("--version").output();
+        if node_probe.is_ok_and(|probe| probe.status.success()) {
+            for (label, guard_ts, tool_names) in [
+                ("pi", PI_GUARD_TS, vec!["mcp__fastsh__run"]),
+                (
+                    "omp",
+                    OMP_GUARD_TS,
+                    vec!["mcp__fastsh_run", "mcp__fastsh__run"],
+                ),
+            ] {
+                let js_body = strip_guard_ts_for_node(guard_ts);
+                for fastsh_tool in tool_names {
+                    let harness = format!(
+                        r#"
+{js_body}
+delete process.env.FASTSH_DISABLE_HOOK;
+function isBlocked(api) {{
+  let handler = null;
+  api.on = (_ev, fn) => {{ handler = fn; }};
+  fastshGuard(api);
+  const res = handler({{ toolName: "bash", input: {{ command: "ls -la" }} }});
+  return Boolean(res && res.block === true);
+}}
+const TOOL = {fastsh_tool:?};
+for (const reg of [false, true]) {{
+  for (const act of [false, true]) {{
+    for (const cm of [false, true]) {{
+      const all = reg ? [{{ name: TOOL }}, {{ name: "read" }}] : [{{ name: "read" }}];
+      const active = [];
+      if (act) active.push(TOOL);
+      if (cm) active.push("codemode");
+      const got = isBlocked({{
+        getAllTools: () => all,
+        getActiveTools: () => active,
+      }});
+      const want = act || (reg && cm);
+      if (got !== want) {{
+        console.error(`FAIL ${{ {label:?} }} (${{TOOL}}) reg=${{reg}} act=${{act}} cm=${{cm}}: got=${{got}} want=${{want}}`);
+        process.exit(1);
+      }}
+    }}
+  }}
+  // Missing getActiveTools -> falls back to registered
+  const gotMissing = isBlocked({{
+    getAllTools: () => reg ? [{{ name: TOOL }}] : [{{ name: "other" }}],
+  }});
+  if (gotMissing !== reg) {{
+    console.error(`FAIL ${{ {label:?} }} missing getActiveTools reg=${{reg}}: got=${{gotMissing}}`);
+    process.exit(1);
+  }}
+  // Throwing getActiveTools -> falls back to registered
+  const gotThrow = isBlocked({{
+    getAllTools: () => reg ? [{{ name: TOOL }}] : [{{ name: "other" }}],
+    getActiveTools: () => {{ throw new Error("boom"); }},
+  }});
+  if (gotThrow !== reg) {{
+    console.error(`FAIL ${{ {label:?} }} throwing getActiveTools reg=${{reg}}: got=${{gotThrow}}`);
+    process.exit(1);
+  }}
+}}
+console.log("GUARD_TRUTH_TABLE_OK");
+"#
+                    );
+                    let out = std::process::Command::new("node")
+                        .arg("-e")
+                        .arg(&harness)
+                        .output()
+                        .expect("failed to execute node for guard test");
+                    assert!(
+                        out.status.success(),
+                        "node guard truth-table failed for {label} ({fastsh_tool}):\nstdout={}\nstderr={}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    assert!(
+                        String::from_utf8_lossy(&out.stdout).contains("GUARD_TRUTH_TABLE_OK")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rules_templates_include_narrow_which_and_plain_get_fetch_guidance() {
+        for naming in [
+            RuleNaming::Antigravity,
+            RuleNaming::DoubleUnderscore,
+            RuleNaming::Omp,
+            RuleNaming::Plain,
+        ] {
+            let rule = render_rule_content(true, naming, true);
+            assert!(
+                rule.contains("Prefer built-in `which` over `where`"),
+                "missing `which` over `where` in {naming:?}:\n{rule}"
+            );
+            assert!(
+                rule.contains("plain HTTP GETs only"),
+                "missing narrow plain HTTP GET scope in {naming:?}:\n{rule}"
+            );
+            assert!(
+                rule.contains("POST, custom headers, auth, and binary downloads still use `curl`"),
+                "missing curl carve-out in {naming:?}:\n{rule}"
+            );
+        }
     }
 }

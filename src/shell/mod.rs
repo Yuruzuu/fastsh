@@ -13,10 +13,16 @@ use std::sync::Arc;
 pub use batch::{run_batch, run_batch_with_opts_cancel, run_batch_with_root};
 #[allow(unused_imports)]
 pub use batch::run_batch_with_opts;
-pub(crate) use exec::{dispatch_subcommand, lookup_env_ci, write_pipes_async};
+pub(crate) use exec::{dispatch_subcommand_raw, lookup_env_ci, write_pipes_async, SubcommandOutput};
 #[allow(unused_imports)]
 pub use exec::run_command_with_root;
-pub use exec::{is_builtin_name, run_cli_command_with_root, run_command, run_command_with_root_cancel};
+#[cfg(test)]
+#[allow(unused_imports)]
+pub use exec::run_cli_command_with_root;
+pub use exec::{
+    is_builtin_name, run_cli_command_with_root_and_stdin, run_command,
+    run_command_with_root_cancel, CliStdinMode,
+};
 pub(crate) use fence::{
     check_path_within_clean_root, check_path_within_root_access, paths_equal_ci,
     raw_implies_dir_target, validate_safe_write_path_components, ExecCtx, PathAccess,
@@ -31,7 +37,11 @@ pub(crate) use fs_ops::{
     arg_strings, format_path_display, read_text_inputs, stdin_is_connected, utc_ymdhms_from_secs,
 };
 pub use preprocess::preprocess_command;
-pub(crate) use text_ops::RegexClassState;
+pub(crate) use text_ops::{
+    read_text_inputs_with_eol, RegexClassMode, RegexClassState,
+};
+#[allow(unused_imports)]
+pub(crate) use text_ops::split_lines_with_eol;
 
 /// Cancellation handle wired to MCP `RequestContext.ct` or batch cancellation.
 #[derive(Clone, Default)]
@@ -5598,15 +5608,12 @@ mod tests {
         assert_eq!(r_test.exit_code, 0, "stderr={}", r_test.stderr);
         assert_eq!(r_test.stdout.trim(), "YES");
 
-        // 5. #94: heredocs emit clear error without false ${...} expansion; << in arith/quotes & <<< unaffected
-        let err_hd = run_command("cat <<'EOF'\n${foo.bar}\nEOF", Some(&root_s), Some(5_000))
+        // 5. #172: quoted heredocs preserve body verbatim without false ${...} expansion; << in arith/quotes & <<< work
+        let ok_hd = run_command("cat <<'EOF'\n${foo.bar}\nEOF", Some(&root_s), Some(5_000))
             .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err_hd.contains("heredocs (<<) are not supported"),
-            "err={err_hd}"
-        );
+            .unwrap();
+        assert_eq!(ok_hd.exit_code, 0, "stderr={}", ok_hd.stderr);
+        assert_eq!(ok_hd.stdout, "${foo.bar}\n");
         let r_sh = run_command("echo $((1 << 2)) '<<'", Some(&root_s), Some(5_000))
             .await
             .unwrap();

@@ -695,6 +695,21 @@ fn normalize_lexical_join(base: &Path, tail: &[OsString]) -> PathBuf {
     clean_win_path(&out)
 }
 
+/// True when `path` is a repository's `.git/info/exclude` file (ASCII case-insensitive, as
+/// NTFS names are). Its patterns decide which files an ignore-aware walk returns, exactly like
+/// a `.gitignore`, so an in-place edit must drop the cached directory trees too.
+pub(crate) fn is_git_info_exclude(path: &Path) -> bool {
+    let named = |p: Option<&Path>, want: &str| {
+        p.and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(want))
+    };
+    let info_dir = path.parent();
+    named(Some(path), "exclude")
+        && named(info_dir, "info")
+        && named(info_dir.and_then(Path::parent), ".git")
+}
+
 fn canonical_key(p: &Path) -> PathBuf {
     if let Ok(clean) = crate::shell::canonicalize_clean(p) {
         return clean_win_path(&clean);
@@ -901,7 +916,12 @@ impl WorkspaceCache {
             .and_then(|n| n.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-        if created_or_deleted || name == ".gitignore" || name == ".ignore" || canon.is_dir() {
+        if created_or_deleted
+            || name == ".gitignore"
+            || name == ".ignore"
+            || is_git_info_exclude(&canon)
+            || canon.is_dir()
+        {
             // `invalidate_tree` bumps `mutation_seq` BEFORE removing content entries.
             self.invalidate_tree(&canon);
             if canon_k != raw_k {
@@ -2368,6 +2388,7 @@ fn spawn_dir_watcher(
                 if action != FILE_ACTION_MODIFIED
                     || rel_lower.ends_with(".gitignore")
                     || rel_lower.ends_with(".ignore")
+                    || is_git_info_exclude(&full_changed)
                 {
                     structural_change = true;
                 }
@@ -3327,6 +3348,80 @@ mod tests {
         assert_eq!(dw.reset_epoch.load(Ordering::Acquire), reset_before);
         assert!(cache.probe_raw_watched_bytes(&f_a).is_none());
         assert!(matches!(cache.probe_raw_watched_bytes(&f_b), Some(b) if &*b == b"beta_v1\n"));
+
+        cache.unwatch_root(&base);
+        cache.clear_all();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn git_info_exclude_is_recognised_by_its_last_three_components_only() {
+        for yes in [
+            r"C:\repo\.git\info\exclude",
+            r"C:\repo\sub\.GIT\Info\EXCLUDE",
+            ".git/info/exclude",
+        ] {
+            assert!(is_git_info_exclude(Path::new(yes)), "{yes}");
+        }
+        for no in [
+            r"C:\repo\.git\info\exclude.lock",
+            r"C:\repo\.git\exclude",
+            r"C:\repo\info\exclude",
+            r"C:\repo\x.git\info\exclude",
+            r"C:\repo\.git\info",
+            "exclude",
+            "",
+        ] {
+            assert!(!is_git_info_exclude(Path::new(no)), "{no}");
+        }
+    }
+
+    #[test]
+    fn in_place_edit_of_git_info_exclude_drops_cached_trees_but_a_plain_edit_does_not() {
+        let raw_base = std::env::temp_dir().join(format!(
+            "fastsh_cache_git_exclude_{}_{}",
+            std::process::id(),
+            NEXT_WATCHER_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&raw_base);
+        fs::create_dir_all(raw_base.join(".git").join("info")).unwrap();
+        let base = canonical_key(&raw_base);
+        let exclude = base.join(".git").join("info").join("exclude");
+        let plain = base.join("a.txt");
+        fs::write(&exclude, "first.log\n").unwrap();
+        fs::write(&plain, "v1\n").unwrap();
+
+        let cache = WorkspaceCache::with_capacity(true, MAX_CACHE_CONTENT_BYTES);
+        let (dw, _) = cache.begin_watched_walk(&base).unwrap();
+        let wait_for_change = |counter: &AtomicU64, before: u64| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while counter.load(Ordering::Acquire) == before && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            counter.load(Ordering::Acquire) != before
+        };
+
+        // Control: an in-place edit of an ordinary file is not a structural change.
+        let tree_before = dw.tree_epoch.load(Ordering::Acquire);
+        let settled_before = dw.settled_seq.load(Ordering::Acquire);
+        fs::write(&plain, "v2\n").unwrap();
+        assert!(
+            wait_for_change(&dw.settled_seq, settled_before),
+            "watcher saw the plain edit"
+        );
+        assert_eq!(dw.tree_epoch.load(Ordering::Acquire), tree_before);
+
+        // The watcher treats an in-place edit of `.git/info/exclude` as structural.
+        fs::write(&exclude, "second.log\n").unwrap();
+        assert!(
+            wait_for_change(&dw.tree_epoch, tree_before),
+            "editing .git/info/exclude must bump the tree epoch"
+        );
+
+        // So does the synchronous path used by fastsh's own writers.
+        let tree_mid = dw.tree_epoch.load(Ordering::Acquire);
+        cache.invalidate_file_mutation(&exclude, false);
+        assert_ne!(dw.tree_epoch.load(Ordering::Acquire), tree_mid);
 
         cache.unwatch_root(&base);
         cache.clear_all();

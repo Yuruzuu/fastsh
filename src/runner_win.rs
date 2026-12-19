@@ -13,18 +13,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, SetHandleInformation, ERROR_INVALID_PARAMETER, GENERIC_WRITE,
-    HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+    CloseHandle, GetLastError, SetHandleInformation, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
+    ERROR_OPERATION_ABORTED, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE, STILL_ACTIVE,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetVolumeInformationW, GetVolumePathNameW, ReadFile, WriteFile,
-    FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
-    PIPE_ACCESS_INBOUND,
-};
-use windows_sys::Win32::System::IO::{
-    CancelIoEx, CreateIoCompletionPort, GetOverlappedResult, GetQueuedCompletionStatus,
-    PostQueuedCompletionStatus, OVERLAPPED,
+    FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectAssociateCompletionPortInformation,
@@ -39,12 +36,16 @@ use windows_sys::Win32::System::Pipes::{
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
     InitializeProcThreadAttributeList, OpenProcess, QueryFullProcessImageNameW,
-    RegisterWaitForSingleObject, ResumeThread, SetEvent, TerminateProcess, UnregisterWaitEx,
-    UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-    CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
-    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    RegisterWaitForSingleObject, ResetEvent, ResumeThread, SetEvent, TerminateProcess,
+    UnregisterWaitEx, UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
+    INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
     WT_EXECUTEONLYONCE,
+};
+use windows_sys::Win32::System::IO::{
+    CancelIoEx, CreateIoCompletionPort, GetOverlappedResult, GetQueuedCompletionStatus,
+    PostQueuedCompletionStatus, OVERLAPPED,
 };
 
 const WAIT_TIMEOUT_WIN32: u32 = 0x0000_0102;
@@ -206,6 +207,8 @@ pub struct SpawnedProcess {
 pub struct ExternalResult {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    pub truncated_stdout_bytes: u64,
+    pub truncated_stderr_bytes: u64,
     pub exit_code: i32,
     pub reaped_helpers: usize,
     pub timed_out: bool,
@@ -410,8 +413,302 @@ fn format_command_not_found(raw: &str) -> String {
     }
 }
 
-/// Resolves an external executable name (respecting `PATH`, `PATHEXT`, and `cwd`) with caching.
+/// Resolves ordinary commands using the existing cwd/PATH cache. Bare Bash also
+/// supports Git for Windows if no usable launcher is on PATH.
 pub fn resolve_executable(
+    cmd_name: &OsStr,
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+) -> Result<PathBuf, String> {
+    if cmd_name.eq_ignore_ascii_case("bash") || cmd_name.eq_ignore_ascii_case("bash.exe") {
+        return git_bash::resolve(cmd_name, env);
+    }
+    resolve_on_path(cmd_name, cwd, env)
+}
+
+mod git_bash {
+    use super::{
+        format_command_not_found, pathext_candidates, resolve_candidate_in_dir, to_wide_null,
+    };
+    use std::collections::HashMap;
+    use std::ffi::{OsStr, OsString};
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::fs::MetadataExt;
+    use std::path::{Component, Path, PathBuf, Prefix};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
+        RRF_SUBKEY_WOW6432KEY,
+    };
+
+    fn registry_value(hive: HKEY, key: &str, name: &str, view: u32) -> Option<OsString> {
+        let key = to_wide_null(OsStr::new(key));
+        let name = to_wide_null(OsStr::new(name));
+        let mut buf = vec![0u16; 32_768];
+        let mut bytes = (buf.len() * 2) as u32;
+        let result = unsafe {
+            RegGetValueW(
+                hive,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_SZ | view,
+                null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        if result != 0 {
+            return None;
+        }
+        let units = buf.get(..bytes as usize / 2)?.strip_suffix(&[0])?;
+        (!units.is_empty() && !units.contains(&0)).then(|| OsString::from_wide(units))
+    }
+
+    fn has_wsl_distribution() -> bool {
+        registry_value(
+            HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Lxss",
+            "DefaultDistribution",
+            0,
+        )
+        .is_some()
+    }
+
+    fn is_wsl_launcher(path: &Path) -> bool {
+        path.parent().and_then(Path::file_name).is_some_and(|dir| {
+            dir.eq_ignore_ascii_case("System32") || dir.eq_ignore_ascii_case("WindowsApps")
+        })
+    }
+
+    // A PATH entry is not authority to run an executable one or two directories
+    // above it. Only inspect local paths without parent traversal or junctions.
+    fn local_file(path: &Path) -> bool {
+        if !path.is_absolute()
+            || !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+            || path.components().any(|c| match c {
+                Component::ParentDir => true,
+                Component::Normal(name) => {
+                    let name = name.to_string_lossy();
+                    name.ends_with(['.', ' ']) || name.contains(':')
+                }
+                _ => false,
+            })
+        {
+            return false;
+        }
+        let mut part = PathBuf::new();
+        for component in path.components() {
+            part.push(component);
+            if !matches!(component, Component::Normal(_)) {
+                continue;
+            }
+            let Ok(meta) = part.symlink_metadata() else {
+                return false;
+            };
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                || (part == path && !meta.is_file())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn launcher(root: &Path) -> Option<PathBuf> {
+        let bash = root.join(r"bin\bash.exe");
+        (local_file(&bash) && local_file(&root.join(r"usr\bin\msys-2.0.dll"))).then_some(bash)
+    }
+
+    fn beside_git(dir: &Path, prefixes: &[PathBuf]) -> Option<PathBuf> {
+        let parent = dir.parent()?;
+        let name = dir.file_name()?;
+        let root = if name.eq_ignore_ascii_case("bin")
+            && parent.file_name().is_some_and(|p| {
+                p.eq_ignore_ascii_case("mingw64") || p.eq_ignore_ascii_case("mingw32")
+            }) {
+            parent.parent()?
+        } else if name.eq_ignore_ascii_case("cmd") || name.eq_ignore_ascii_case("bin") {
+            parent
+        } else {
+            return None;
+        };
+        let trusted = prefixes.iter().any(|prefix| {
+            let mut parts = root.iter();
+            prefix.is_absolute()
+                && prefix
+                    .iter()
+                    .all(|p| parts.next().is_some_and(|s| s.eq_ignore_ascii_case(p)))
+                && parts.next().is_some()
+        });
+        if !trusted || !local_file(&dir.join("git.exe")) {
+            return None;
+        }
+        launcher(root)
+    }
+
+    fn discover(dirs: &[PathBuf]) -> Option<PathBuf> {
+        for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+            for view in [0, RRF_SUBKEY_WOW6432KEY] {
+                if let Some(bash) =
+                    registry_value(hive, r"Software\GitForWindows", "InstallPath", view)
+                        .and_then(|root| launcher(Path::new(&root)))
+                {
+                    return Some(bash);
+                }
+            }
+        }
+        // Do not let inline command environment assignments redefine trusted roots.
+        let mut prefixes: Vec<_> = ["ProgramFiles", "ProgramFiles(x86)"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from)
+            .collect();
+        if let Some(local) = std::env::var_os("LocalAppData") {
+            prefixes.push(PathBuf::from(local).join("Programs"));
+        }
+        for prefix in &prefixes {
+            if let Some(bash) = launcher(&prefix.join("Git")) {
+                return Some(bash);
+            }
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            prefixes.push(PathBuf::from(home).join(r"scoop\apps\git"));
+        }
+        if let Some(data) = std::env::var_os("ProgramData") {
+            prefixes.push(PathBuf::from(data).join("chocolatey"));
+        }
+        dirs.iter().find_map(|dir| beside_git(dir, &prefixes))
+    }
+
+    pub(super) fn resolve(
+        cmd: &OsStr,
+        env: &HashMap<OsString, OsString>,
+    ) -> Result<PathBuf, String> {
+        let dirs: Vec<_> = env
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            .into_iter()
+            .flat_map(|(_, path)| std::env::split_paths(path))
+            .filter(|dir| dir.is_absolute())
+            .collect();
+        let exts = pathext_candidates(env);
+        select(cmd, &dirs, &exts, has_wsl_distribution, discover)
+    }
+
+    fn select(
+        cmd: &OsStr,
+        dirs: &[PathBuf],
+        exts: &[String],
+        wsl_installed: impl Fn() -> bool,
+        fallback: impl FnOnce(&[PathBuf]) -> Option<PathBuf>,
+    ) -> Result<PathBuf, String> {
+        let mut wsl = None;
+        for dir in dirs {
+            if let Some(path) = resolve_candidate_in_dir(&dir.join(cmd), exts) {
+                if !is_wsl_launcher(&path) || wsl_installed() {
+                    return Ok(path);
+                }
+                wsl.get_or_insert(path);
+            }
+        }
+        fallback(dirs)
+            .or(wsl)
+            .ok_or_else(|| format_command_not_found(&cmd.to_string_lossy()))
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn bare_bash_only_falls_back_to_trusted_installs_without_a_usable_path_hit() {
+            use std::fs;
+            let base = std::env::temp_dir().join(format!("fastsh_bash_{}", std::process::id()));
+            let touch = |rel: &str| {
+                let path = base.join(rel);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, []).unwrap();
+                path
+            };
+            let allowed = [base.join("Programs")];
+            let launcher_path = touch(r"Programs\Git\bin\bash.exe");
+            let cmd = touch(r"Programs\Git\cmd\git.exe");
+            let cmd = cmd.parent().unwrap();
+            assert!(beside_git(cmd, &allowed).is_none(), "missing MSYS DLL");
+            touch(r"Programs\Git\usr\bin\msys-2.0.dll");
+            touch(r"Programs\Git\mingw64\bin\git.exe");
+            let wsl = touch(r"System32\bash.exe");
+            let own = touch(r"tools\bash.exe");
+            let choose = |name: &str, dirs: &[&str], installed| {
+                let dirs: Vec<_> = dirs.iter().map(|d| base.join(d)).collect();
+                select(
+                    OsStr::new(name),
+                    &dirs,
+                    &[".exe".into()],
+                    || installed,
+                    |paths| paths.iter().find_map(|d| beside_git(d, &allowed)),
+                )
+                .ok()
+            };
+            assert_eq!(
+                choose("bash", &[r"Programs\Git\cmd"], false),
+                Some(launcher_path.clone())
+            );
+            assert_eq!(
+                choose("bash.exe", &[r"Programs\Git\mingw64\bin"], false),
+                Some(launcher_path.clone())
+            );
+            assert_eq!(
+                choose("bash", &["tools", r"Programs\Git\cmd"], false),
+                Some(own)
+            );
+            assert_eq!(choose("bash", &["System32"], false), Some(wsl.clone()));
+            assert_eq!(
+                choose("bash", &["System32", r"Programs\Git\cmd"], true),
+                Some(wsl)
+            );
+            assert_eq!(
+                choose("bash", &["System32", r"Programs\Git\cmd"], false),
+                Some(launcher_path)
+            );
+
+            for root in ["planted", "ProgramsFake", "ProgramData", ""] {
+                let dir = base.join(root);
+                for file in [r"bin\bash.exe", r"cmd\git.exe", r"usr\bin\msys-2.0.dll"] {
+                    let file = dir.join(file);
+                    fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    fs::write(file, []).unwrap();
+                }
+                assert!(beside_git(&dir.join("cmd"), &allowed).is_none());
+            }
+            assert!(beside_git(&base.join(r"Programs\..\planted\cmd"), &allowed).is_none());
+            let link = base.join(r"Programs\Link");
+            if std::os::windows::fs::symlink_dir(base.join("planted"), &link).is_ok() {
+                assert!(beside_git(&link.join("cmd"), &allowed).is_none());
+                fs::remove_dir(link).unwrap();
+            }
+            let env = HashMap::from([
+                (
+                    OsString::from("PATH"),
+                    base.join(r"planted\cmd").into_os_string(),
+                ),
+                (
+                    OsString::from("ProgramFiles"),
+                    base.clone().into_os_string(),
+                ),
+            ]);
+            let cwd = base.join(r"planted\bin");
+            // Real registry/fixed installs may exist. Neither the cwd nor its sibling should win.
+            if let Ok(resolved) = super::super::resolve_executable(OsStr::new("bash"), &cwd, &env) {
+                assert!(!resolved.starts_with(&base));
+            }
+            assert!(super::super::resolve_executable(OsStr::new("sh"), &cwd, &env).is_err());
+            fs::remove_dir_all(base).unwrap();
+        }
+    }
+}
+
+fn resolve_on_path(
     cmd_name: &OsStr,
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
@@ -667,20 +964,492 @@ fn has_embedded_nul(s: &OsStr) -> bool {
     s.encode_wide().any(|u| u == 0)
 }
 
+mod msys_args {
+    //! Command-line encoding for MSYS2 programs (Git for Windows `bash`, `sed`, `printf`, ...).
+    //!
+    //! When a native process starts an MSYS program, `msys-2.0.dll` splits the command line itself
+    //! and runs every argument holding a quote or glob character through its `glob()`. That differs
+    //! from the MSVC rules in two ways, and neither reports an error:
+    //!
+    //! 1. Inside double quotes `\\` collapses to `\`, so `"a\\b"` arrives as `a\b`.
+    //! 2. The pattern buffer holds 8,186 characters and the rest is dropped. A longer
+    //!    `bash -c` script is cut short, usually exiting 0 with no output.
+    //!
+    //! Doubling backslashes inside quotes fixes the first. For the second, a long `bash -c` script is
+    //! passed in pieces and rejoined with `eval`; any other oversized argument is an error.
+
+    use std::borrow::Cow;
+    use std::collections::HashMap;
+    use std::ffi::{OsStr, OsString};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+    use std::time::SystemTime;
+
+    const MSYS_DLL: &str = "msys-2.0.dll";
+
+    /// Longest quoted argument (UTF-16 units), just under the real 8,186-character limit.
+    const MAX_QUOTED_UNITS: usize = 8_000;
+
+    pub(super) fn is_msys_program(program: &Path) -> bool {
+        type CacheKey = (PathBuf, u64, SystemTime);
+        static CACHE: OnceLock<parking_lot::RwLock<HashMap<CacheKey, bool>>> = OnceLock::new();
+        let Ok(meta) = program.metadata() else {
+            return false;
+        };
+        let Ok(modified) = meta.modified() else {
+            return detect_msys_program(program);
+        };
+        let key = (program.to_path_buf(), meta.len(), modified);
+        let cache = CACHE.get_or_init(Default::default);
+        if let Some(&hit) = cache.read().get(&key) {
+            return hit;
+        }
+        let detected = detect_msys_program(program);
+        let mut guard = cache.write();
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(key, detected);
+        detected
+    }
+
+    fn detect_msys_program(program: &Path) -> bool {
+        let Some(dir) = program.parent() else {
+            return false;
+        };
+        if dir.join(MSYS_DLL).is_file() {
+            // Native programs can live next to the DLL, so check that this one imports it.
+            return std::fs::read(program)
+                .is_ok_and(|image| memchr::memmem::find(&image, MSYS_DLL.as_bytes()).is_some());
+        }
+        // `<Git>\bin\bash.exe` is a native launcher that forwards its raw command line to
+        // `<Git>\usr\bin\bash.exe`.
+        is_posix_shell(program)
+            && dir
+                .parent()
+                .is_some_and(|root| root.join("usr").join("bin").join(MSYS_DLL).is_file())
+    }
+
+    fn is_posix_shell(program: &Path) -> bool {
+        program
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("bash") || s.eq_ignore_ascii_case("sh"))
+    }
+
+    /// Rewrites an oversized `bash -c` script so that no single argument exceeds the limit.
+    pub(super) fn split_long_shell_script<'a>(
+        program: &Path,
+        args: &'a [OsString],
+    ) -> Cow<'a, [OsString]> {
+        if !is_posix_shell(program) {
+            return Cow::Borrowed(args);
+        }
+        let Some(script_idx) = shell_script_index(args) else {
+            return Cow::Borrowed(args);
+        };
+        let script = &args[script_idx];
+        if script.encode_wide().count() <= MAX_QUOTED_UNITS {
+            return Cow::Borrowed(args);
+        }
+
+        let chunks = split_by_utf16(script, MAX_QUOTED_UNITS);
+        // `"..."` expands before `eval` runs the `shift`, so the script sees its own `$0` and `$@`,
+        // and no variable or temp file is left behind.
+        let mut loader = format!("eval \"shift {};", chunks.len());
+        for i in 1..=chunks.len() {
+            loader.push_str(&format!("${{{i}}}"));
+        }
+        loader.push('"');
+
+        let mut out = args[..script_idx].to_vec();
+        out.push(loader.into());
+        // `$0`: the caller's, or the shell's own name as when no operand follows the script.
+        out.push(args.get(script_idx + 1).cloned().unwrap_or_else(|| {
+            program
+                .file_stem()
+                .map(OsString::from)
+                .unwrap_or_else(|| "bash".into())
+        }));
+        out.extend(chunks);
+        out.extend(args.iter().skip(script_idx + 2).cloned());
+        Cow::Owned(out)
+    }
+
+    /// Index of the script operand when the options include `-c` (also `-lc`, `-c -o pipefail`, ...).
+    fn shell_script_index(args: &[OsString]) -> Option<usize> {
+        let mut has_c = false;
+        let mut i = 0;
+        while let Some(arg) = args.get(i) {
+            let arg = arg.to_string_lossy();
+            if arg == "--" || arg == "-" {
+                i += 1;
+                break;
+            }
+            if arg.starts_with("--") {
+                i += if arg == "--rcfile" || arg == "--init-file" {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+            let Some(flags) = arg.strip_prefix(['-', '+']).filter(|f| !f.is_empty()) else {
+                break;
+            };
+            has_c |= arg.starts_with('-') && flags.contains('c');
+            // Each `o` / `O` takes its value from the following arguments.
+            i += 1 + flags.chars().filter(|c| matches!(c, 'o' | 'O')).count();
+        }
+        (has_c && i < args.len()).then_some(i)
+    }
+
+    fn split_by_utf16(script: &OsStr, max_units: usize) -> Vec<OsString> {
+        let wide: Vec<_> = script.encode_wide().collect();
+        let mut rest = wide.as_slice();
+        let mut chunks = Vec::new();
+        while rest.len() > max_units {
+            let mut end = max_units;
+            if (0xd800..=0xdbff).contains(&rest[end - 1]) && (0xdc00..=0xdfff).contains(&rest[end])
+            {
+                end -= 1;
+            }
+            chunks.push(OsString::from_wide(&rest[..end]));
+            rest = &rest[end..];
+        }
+        chunks.push(OsString::from_wide(rest));
+        chunks
+    }
+
+    /// MSYS expands a leading @ as a response file. Leave simple UNC paths unquoted
+    /// to avoid sending them through glob(), which may contact the remote host.
+    pub(super) fn append_msys_arg(out: &mut Vec<u16>, arg: &OsStr) -> Result<(), String> {
+        let bytes = arg.as_encoded_bytes();
+        let quote = bytes.is_empty()
+            || bytes.starts_with(b"@")
+            || bytes.iter().any(|&c| {
+                c.is_ascii_whitespace()
+                    || matches!(c, b'"' | b'\'' | b'*' | b'?' | b'[' | b'{' | b'}' | b'~')
+            });
+        if !quote {
+            out.extend(arg.encode_wide());
+            return Ok(());
+        }
+        let units = arg.encode_wide().count();
+        if units > MAX_QUOTED_UNITS {
+            return Err(format!(
+                "argument of {units} UTF-16 units is too long for MSYS2/Git for Windows and would be truncated near 8,186. Pass it via stdin or a file"
+            ));
+        }
+        let slash = u16::from(b'\\');
+        let delimiter = u16::from(b'"');
+        out.push(delimiter);
+        for unit in arg.encode_wide() {
+            if unit == slash || unit == delimiter {
+                out.push(slash);
+            }
+            out.push(unit);
+        }
+        out.push(delimiter);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::runner_win::run_external;
+        use std::sync::atomic::AtomicBool;
+
+        fn os(args: &[&str]) -> Vec<OsString> {
+            args.iter().map(OsString::from).collect()
+        }
+
+        /// `(bin\bash.exe launcher, usr\bin directory)`, or `None` without Git for Windows.
+        fn git_for_windows() -> Option<(PathBuf, PathBuf)> {
+            let root = PathBuf::from(std::env::var_os("ProgramFiles")?).join("Git");
+            let launcher = root.join("bin").join("bash.exe");
+            let usr_bin = root.join("usr").join("bin");
+            if launcher.is_file() && usr_bin.join(MSYS_DLL).is_file() {
+                Some((launcher, usr_bin))
+            } else {
+                eprintln!("skipping live check: Git for Windows not installed");
+                None
+            }
+        }
+
+        fn run(program: &Path, args: &[OsString]) -> (String, String, i32) {
+            let env = std::env::vars_os().collect();
+            let res = run_external(
+                program,
+                args,
+                &std::env::temp_dir(),
+                &env,
+                None::<std::io::Empty>,
+                None,
+                &AtomicBool::new(false),
+                None,
+            )
+            .unwrap();
+            (
+                String::from_utf8(res.stdout).unwrap(),
+                String::from_utf8_lossy(&res.stderr).into_owned(),
+                res.exit_code,
+            )
+        }
+
+        #[test]
+        fn finds_script_operand_after_shell_options() {
+            for (args, expected) in [
+                (&["-c", "s"][..], Some(1)),
+                (&["-lc", "s", "name"], Some(1)),
+                (&["-c", "-o", "pipefail", "s"], Some(3)),
+                (&["-euo", "pipefail", "-c", "s"], Some(3)),
+                (&["--norc", "--rcfile", "f", "-c", "s"], Some(4)),
+                (&["-c", "--", "-s"], Some(2)),
+                (&["+e", "-c", "s"], Some(2)),
+                (&["script.sh", "-c", "s"], None),
+                (&["-x", "script.sh"], None),
+                (&["+c", "s"], None),
+                (&["-c"], None),
+                (&[], None),
+            ] {
+                assert_eq!(shell_script_index(&os(args)), expected, "{args:?}");
+            }
+        }
+
+        #[test]
+        fn splits_only_long_shell_scripts() {
+            let bash = Path::new(r"C:\Git\bin\bash.exe");
+            let at_limit = "x".repeat(MAX_QUOTED_UNITS);
+            let long = "x".repeat(MAX_QUOTED_UNITS + 1);
+            for (program, args) in [
+                (bash, os(&["-c", &at_limit])),
+                (bash, os(&["script.sh", &long])),
+                (Path::new(r"C:\Git\usr\bin\printf.exe"), os(&["-c", &long])),
+            ] {
+                assert!(matches!(
+                    split_long_shell_script(program, &args),
+                    Cow::Borrowed(_)
+                ));
+            }
+
+            let args = os(&["-c", &long]);
+            assert_eq!(
+                split_long_shell_script(bash, &args).as_ref(),
+                os(&["-c", r#"eval "shift 2;${1}${2}""#, "bash", &at_limit, "x"]).as_slice()
+            );
+            let args = os(&["-c", &long, "name", "arg"]);
+            assert_eq!(
+                split_long_shell_script(bash, &args).as_ref(),
+                os(&[
+                    "-c",
+                    r#"eval "shift 2;${1}${2}""#,
+                    "name",
+                    &at_limit,
+                    "x",
+                    "arg"
+                ])
+                .as_slice()
+            );
+        }
+
+        #[test]
+        fn chunks_respect_limit_and_surrogate_pairs() {
+            let s = "a😀".repeat(10);
+            let chunks = split_by_utf16(OsStr::new(&s), 4);
+            assert_eq!(
+                chunks
+                    .iter()
+                    .map(|c| c.to_str().unwrap())
+                    .collect::<String>(),
+                s
+            );
+            assert!(chunks.iter().all(|c| c.encode_wide().count() <= 4));
+        }
+
+        #[test]
+        fn quotes_for_msys_and_rejects_truncation() {
+            for (arg, expected) in [
+                ("plain-arg=1", "plain-arg=1"),
+                ("", r#""""#),
+                (r"a\\b c", r#""a\\\\b c""#),
+                (r#"a\"b"#, r#""a\\\"b""#),
+                (r"C:\a dir\", r#""C:\\a dir\\""#),
+                (r"\\server\share", r"\\server\share"),
+                ("user@host", "user@host"),
+                ("@file", r#""@file""#),
+                ("*.md", r#""*.md""#),
+                ("a\nb", "\"a\nb\""),
+            ] {
+                let mut out = Vec::new();
+                append_msys_arg(&mut out, OsStr::new(arg)).unwrap();
+                assert_eq!(String::from_utf16(&out).unwrap(), expected, "{arg:?}");
+            }
+            let mut out = Vec::new();
+            assert!(append_msys_arg(&mut out, OsStr::new(&"x ".repeat(MAX_QUOTED_UNITS))).is_err());
+            assert!(append_msys_arg(&mut out, OsStr::new(&"x*".repeat(MAX_QUOTED_UNITS))).is_err());
+            // Arguments that need no quotes are not limited.
+            assert!(
+                append_msys_arg(&mut out, OsStr::new(&"x".repeat(MAX_QUOTED_UNITS * 2))).is_ok()
+            );
+        }
+
+        #[test]
+        fn quoted_arguments_preserve_unpaired_utf16_units() {
+            let mut out = Vec::new();
+            append_msys_arg(&mut out, &OsString::from_wide(&[64, 0xd800, 32, 0xdc00])).unwrap();
+            assert_eq!(out, [34, 64, 0xd800, 32, 0xdc00, 34]);
+        }
+
+        #[test]
+        fn replacing_an_executable_invalidates_msys_detection() {
+            use std::fs::{self, File};
+            use std::time::Duration;
+            let dir = std::env::temp_dir().join(format!("fastsh_msys_{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join("tool.exe");
+            fs::write(dir.join(MSYS_DLL), []).unwrap();
+            fs::write(&exe, MSYS_DLL).unwrap();
+            assert!(is_msys_program(&exe));
+            let modified = exe.metadata().unwrap().modified().unwrap();
+            fs::write(&exe, "x".repeat(MSYS_DLL.len())).unwrap();
+            File::options()
+                .write(true)
+                .open(&exe)
+                .unwrap()
+                .set_modified(modified + Duration::from_secs(5))
+                .unwrap();
+            assert!(!is_msys_program(&exe));
+            fs::write(&exe, format!("more{MSYS_DLL}")).unwrap();
+            File::options()
+                .write(true)
+                .open(&exe)
+                .unwrap()
+                .set_modified(modified + Duration::from_secs(5))
+                .unwrap();
+            assert!(is_msys_program(&exe));
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn detects_msys_programs() {
+            assert!(!is_msys_program(Path::new(r"C:\Windows\System32\cmd.exe")));
+            assert!(!is_msys_program(Path::new(r"C:\Windows\System32\bash.exe")));
+            let Some((launcher, usr_bin)) = git_for_windows() else {
+                return;
+            };
+            assert!(is_msys_program(&launcher));
+            assert!(is_msys_program(&usr_bin.join("bash.exe")));
+            assert!(is_msys_program(&usr_bin.join("printf.exe")));
+            assert!(!is_msys_program(&launcher.with_file_name("git.exe")));
+        }
+
+        #[test]
+        fn live_arguments_arrive_byte_exact() {
+            let Some((launcher, usr_bin)) = git_for_windows() else {
+                return;
+            };
+            let mut values: Vec<String> = [
+                "",
+                " ",
+                "'",
+                "*",
+                "?",
+                "~",
+                "~ x",
+                "*.md",
+                "@/etc/passwd",
+                "@/etc/passwd x",
+                "{a,b}",
+                "[a-z]",
+                "$HOME `id`",
+                "a\tb",
+                "a\nb",
+                "a\r\nb",
+                "\"q\" 'z'",
+                r"C:\Users\x y\",
+                r"\\srv\share",
+                "中文 é 😀",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            // A leading `\\name` would look up a network host, so these start with a letter.
+            for prefix in ["a", "a "] {
+                for n in 1..=5 {
+                    for suffix in ["", "b", "\"", "'", " ", "*", "n x"] {
+                        values.push(format!("{prefix}{}{suffix}", r"\".repeat(n)));
+                    }
+                }
+            }
+            values.push("x ".repeat(MAX_QUOTED_UNITS / 2));
+            values.push(r"\ ".repeat(MAX_QUOTED_UNITS / 2));
+            let expected: String = values.iter().map(|v| format!("<{v}>")).collect();
+
+            for bash in [&launcher, &usr_bin.join("bash.exe")] {
+                let mut args = os(&["-c", r#"printf '<%s>' "$@""#, "name"]);
+                args.extend(values[..values.len() - 2].iter().map(OsString::from));
+                let short: String = values[..values.len() - 2]
+                    .iter()
+                    .map(|v| format!("<{v}>"))
+                    .collect();
+                assert_eq!(run(bash, &args).0, short, "{}", bash.display());
+            }
+            let mut args = os(&["<%s>"]);
+            args.extend(values.iter().map(OsString::from));
+            assert_eq!(run(&usr_bin.join("printf.exe"), &args).0, expected);
+        }
+
+        #[test]
+        fn live_long_scripts_run_completely() {
+            let Some((launcher, usr_bin)) = git_for_windows() else {
+                return;
+            };
+            for bash in [&launcher, &usr_bin.join("bash.exe")] {
+                for units in [8_001, 9_000, 24_000, 30_000] {
+                    let body = "é".repeat(units - 200);
+                    let script = format!(
+                        "# comment\nLC_ALL=C.UTF-8; v='{body}'\nprintf '%s|' \"${{#v}}\" \"$0\" \"$#\" \"$@\" 'a\\\\b' \"$LINENO\"\nexit 7"
+                    );
+                    let (out, err, code) =
+                        run(bash, &os(&["-c", &script, "name", "one", "two words"]));
+                    assert_eq!(
+                        out,
+                        format!("{}|name|2|one|two words|a\\\\b|3|", units - 200),
+                        "{err}"
+                    );
+                    assert_eq!(code, 7);
+                }
+            }
+        }
+    }
+}
+
 fn build_command_line(program: &Path, args: &[OsString]) -> Result<Vec<u16>, String> {
     if has_embedded_nul(program.as_os_str()) {
         return Err("program path contains embedded NUL".to_string());
     }
+    if args.iter().any(|arg| has_embedded_nul(arg)) {
+        return Err("process argument contains embedded NUL".to_string());
+    }
     let mut cmdline = String::new();
     append_quoted_arg(&mut cmdline, program.as_os_str());
-    for a in args {
-        if has_embedded_nul(a.as_os_str()) {
-            return Err("process argument contains embedded NUL".to_string());
+    let wide: Vec<u16> = if msys_args::is_msys_program(program) {
+        let mut wide: Vec<u16> = cmdline.encode_utf16().collect();
+        for arg in msys_args::split_long_shell_script(program, args).iter() {
+            wide.push(u16::from(b' '));
+            msys_args::append_msys_arg(&mut wide, arg)?;
         }
-        cmdline.push(' ');
-        append_quoted_arg(&mut cmdline, a);
-    }
-    let wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+        wide.push(0);
+        wide
+    } else {
+        for arg in args {
+            cmdline.push(' ');
+            append_quoted_arg(&mut cmdline, arg);
+        }
+        cmdline.encode_utf16().chain(std::iter::once(0)).collect()
+    };
     if wide.len() > MAX_WIN32_CMDLINE_UTF16 {
         return Err(format!(
             "command line exceeds Win32 32,767 UTF-16 limit ({} units)",
@@ -881,7 +1650,19 @@ fn create_pipe_pair() -> Result<(OwnedHandle, OwnedHandle), String> {
     Ok((OwnedHandle(read_h), OwnedHandle(write_h)))
 }
 
-fn create_overlapped_pipe_pair() -> Result<(OwnedHandle, OwnedHandle, String), String> {
+enum PipeDirection {
+    Inbound,
+    Outbound,
+}
+
+/// Returns the overlapped parent server and the synchronous, inheritable child client.
+fn create_overlapped_pipe_pair(
+    direction: PipeDirection,
+) -> Result<(OwnedHandle, OwnedHandle, String), String> {
+    let (access, client_access) = match direction {
+        PipeDirection::Inbound => (PIPE_ACCESS_INBOUND, GENERIC_WRITE),
+        PipeDirection::Outbound => (PIPE_ACCESS_OUTBOUND, GENERIC_READ | FILE_WRITE_ATTRIBUTES),
+    };
     let pid = std::process::id();
     let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
     let rand = RandomState::new().build_hasher().finish();
@@ -896,7 +1677,7 @@ fn create_overlapped_pipe_pair() -> Result<(OwnedHandle, OwnedHandle, String), S
     let server_raw = unsafe {
         CreateNamedPipeW(
             pipe_w.as_ptr(),
-            PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            access | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
             64 * 1024,
@@ -920,7 +1701,7 @@ fn create_overlapped_pipe_pair() -> Result<(OwnedHandle, OwnedHandle, String), S
     let client_raw = unsafe {
         CreateFileW(
             pipe_w.as_ptr(),
-            GENERIC_WRITE,
+            client_access,
             0,
             &sa_client,
             OPEN_EXISTING,
@@ -1254,7 +2035,8 @@ pub(crate) enum PipeSink {
     Capped {
         buf: Vec<u8>,
         max_bytes: usize,
-        dropped: usize,
+        dropped_bytes: u64,
+        skip_utf8_trim: bool,
     },
     Stream(StreamChunkCb),
 }
@@ -1264,7 +2046,8 @@ impl PipeSink {
         Self::Capped {
             buf: Vec::new(),
             max_bytes,
-            dropped: 0,
+            dropped_bytes: 0,
+            skip_utf8_trim: false,
         }
     }
 
@@ -1280,14 +2063,15 @@ impl PipeSink {
             Self::Capped {
                 buf,
                 max_bytes,
-                dropped,
+                dropped_bytes,
+                skip_utf8_trim,
             } => {
-                if buf.len() < *max_bytes {
-                    let take = chunk.len().min(*max_bytes - buf.len());
-                    buf.extend_from_slice(&chunk[..take]);
-                    *dropped += chunk.len() - take;
-                } else {
-                    *dropped += chunk.len();
+                let take = chunk.len().min(*max_bytes - buf.len());
+                buf.extend_from_slice(&chunk[..take]);
+                *dropped_bytes += (chunk.len() - take) as u64;
+                // Preserve possible binary stdout for decode_vec_smart_preserving_binary.
+                if !*skip_utf8_trim && memchr::memchr(0, chunk).is_some() {
+                    *skip_utf8_trim = true;
                 }
             }
             Self::Stream(cb) => cb(chunk),
@@ -1296,12 +2080,17 @@ impl PipeSink {
 
     pub(crate) fn take_bytes(&mut self) -> Vec<u8> {
         match self {
-            Self::Capped { buf, dropped, .. } => {
+            Self::Capped {
+                buf,
+                dropped_bytes,
+                skip_utf8_trim,
+                ..
+            } => {
                 let mut out = std::mem::take(buf);
-                if *dropped > 0 {
+                if *dropped_bytes != 0 && !*skip_utf8_trim {
                     let before = out.len();
                     trim_truncated_utf8_tail(&mut out);
-                    *dropped += before - out.len();
+                    *dropped_bytes += (before - out.len()) as u64;
                 }
                 out
             }
@@ -1309,17 +2098,11 @@ impl PipeSink {
         }
     }
 
-    /// Bytes discarded by a bounded capture (0 for streaming sinks).
-    pub(crate) fn take_dropped(&self) -> usize {
+    fn dropped_bytes(&self) -> u64 {
         match self {
-            Self::Capped { dropped, .. } => *dropped,
+            Self::Capped { dropped_bytes, .. } => *dropped_bytes,
             Self::Stream(_) => 0,
         }
-    }
-
-    #[cfg(test)]
-    fn was_truncated(&self) -> bool {
-        self.take_dropped() > 0
     }
 }
 
@@ -1522,9 +2305,10 @@ impl ManagedChild {
         args: &[OsString],
         cwd: &Path,
         env: &HashMap<OsString, OsString>,
+        mode: ChildMode,
     ) -> Result<Self, String> {
         let (actual_prog, cmdline_w) = resolve_direct_launch(program, args, env)?;
-        Self::spawn_inner(&actual_prog, cmdline_w, cwd, env)
+        Self::spawn_inner(&actual_prog, cmdline_w, cwd, env, mode)
     }
 
     pub(crate) fn spawn_cmd_raw(
@@ -1533,7 +2317,7 @@ impl ManagedChild {
         env: &HashMap<OsString, OsString>,
     ) -> Result<Self, String> {
         let (comspec, cmdline_w) = build_cmd_raw_launch(command, env)?;
-        Self::spawn_inner(&comspec, cmdline_w, cwd, env)
+        Self::spawn_inner(&comspec, cmdline_w, cwd, env, ChildMode::Session)
     }
 
     fn spawn_inner(
@@ -1541,6 +2325,7 @@ impl ManagedChild {
         cmdline_w: Vec<u16>,
         cwd: &Path,
         env: &HashMap<OsString, OsString>,
+        mode: ChildMode,
     ) -> Result<Self, String> {
         let iocp_raw = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) };
         if iocp_raw.is_null() {
@@ -1571,9 +2356,16 @@ impl ManagedChild {
             ));
         }
 
-        let (stdin_read, stdin_write) = create_pipe_pair()?;
-        let (stdout_read, stdout_write, _) = create_overlapped_pipe_pair()?;
-        let (stderr_read, stderr_write, _) = create_overlapped_pipe_pair()?;
+        // Session writes use their own completion event. Only output pipes join the IOCP.
+        let (stdin_read, stdin_write) = match mode {
+            ChildMode::OneShot => create_pipe_pair()?,
+            ChildMode::Session => {
+                let (write, read, _) = create_overlapped_pipe_pair(PipeDirection::Outbound)?;
+                (read, write)
+            }
+        };
+        let (stdout_read, stdout_write, _) = create_overlapped_pipe_pair(PipeDirection::Inbound)?;
+        let (stderr_read, stderr_write, _) = create_overlapped_pipe_pair(PipeDirection::Inbound)?;
 
         if unsafe { CreateIoCompletionPort(stdout_read.raw(), iocp.raw(), IOCP_KEY_STDOUT, 0) }
             .is_null()
@@ -1990,6 +2782,167 @@ fn read_pipe_to_end_with_cap(handle: OwnedHandle, max_bytes: usize) -> Vec<u8> {
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteAbortReason {
+    TimedOut,
+    Cancelled,
+    Shutdown,
+    Io,
+}
+
+#[derive(Debug)]
+pub struct OverlappedWriteError {
+    pub bytes_written: usize,
+    pub reason: WriteAbortReason,
+    pub message: String,
+    pub delivery_uncertain: bool,
+}
+
+fn wait_for_write(
+    events: &[HANDLE],
+    started: Instant,
+    stall_timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Option<WriteAbortReason> {
+    loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Some(WriteAbortReason::Cancelled);
+        }
+        let remaining = stall_timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Some(WriteAbortReason::TimedOut);
+        }
+        let wait_ms = remaining.as_millis().clamp(1, 25) as u32;
+        match unsafe { WaitForMultipleObjects(events.len() as u32, events.as_ptr(), 0, wait_ms) } {
+            0 => return None,
+            1 => return Some(WriteAbortReason::Shutdown),
+            WAIT_TIMEOUT_WIN32 => continue,
+            _ => return Some(WriteAbortReason::Io),
+        }
+    }
+}
+
+/// Writes to an overlapped session pipe. Each completed chunk renews the stall budget.
+pub fn write_all_handle_overlapped_timeout(
+    handle: &OwnedHandle,
+    data: &[u8],
+    stall_timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    shutdown_event: Option<&OwnedHandle>,
+) -> Result<(), OverlappedWriteError> {
+    let io_event = create_manual_reset_event().map_err(|message| OverlappedWriteError {
+        bytes_written: 0,
+        reason: WriteAbortReason::Io,
+        message,
+        delivery_uncertain: false,
+    })?;
+    let events = [
+        io_event.raw(),
+        shutdown_event.map_or(null_mut(), OwnedHandle::raw),
+    ];
+    let events = &events[..1 + usize::from(shutdown_event.is_some())];
+    let mut written = 0;
+    while written < data.len() {
+        let failure = |reason, message| OverlappedWriteError {
+            bytes_written: written,
+            reason,
+            message,
+            delivery_uncertain: false,
+        };
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(failure(
+                WriteAbortReason::Cancelled,
+                "write cancelled".into(),
+            ));
+        }
+        if shutdown_event.is_some_and(|event| unsafe { WaitForSingleObject(event.raw(), 0) } == 0) {
+            return Err(failure(
+                WriteAbortReason::Shutdown,
+                "session shutting down".into(),
+            ));
+        }
+        if unsafe { ResetEvent(io_event.raw()) } == 0 {
+            return Err(failure(
+                WriteAbortReason::Io,
+                format!("ResetEvent failed: {}", std::io::Error::last_os_error()),
+            ));
+        }
+
+        let chunk = &data[written..];
+        let mut ov = OVERLAPPED {
+            hEvent: io_event.raw(),
+            ..Default::default()
+        };
+        let started = Instant::now();
+        // The stack slot, event and borrowed bytes stay live and unmoved until the
+        // single GetOverlappedResult below, including on every wait failure.
+        let ok = unsafe {
+            WriteFile(
+                handle.raw(),
+                chunk.as_ptr(),
+                chunk.len().min(8192) as u32,
+                null_mut(),
+                &mut ov,
+            )
+        };
+        let abort = if ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err != ERROR_IO_PENDING {
+                return Err(failure(
+                    WriteAbortReason::Io,
+                    format!("WriteFile failed: OS error {err}"),
+                ));
+            }
+            wait_for_write(events, started, stall_timeout, cancel)
+        } else {
+            None
+        };
+        if abort.is_some() {
+            // Cancellation may lose a race to completion. Always drain the request
+            // before returning or reusing the buffer, even if CancelIoEx fails.
+            unsafe { CancelIoEx(handle.raw(), &ov) };
+        }
+        let mut partial = 0;
+        let completed = unsafe { GetOverlappedResult(handle.raw(), &ov, &mut partial, 1) } != 0;
+        let error = if completed {
+            0
+        } else {
+            unsafe { GetLastError() }
+        };
+        written += partial as usize;
+        if let Some(reason) = abort {
+            let message = match reason {
+                WriteAbortReason::TimedOut => format!(
+                    "write timed out after {}ms without progress",
+                    stall_timeout.as_millis()
+                ),
+                WriteAbortReason::Cancelled => "write cancelled".into(),
+                WriteAbortReason::Shutdown => "session shutting down".into(),
+                WriteAbortReason::Io => "waiting for stdin failed".into(),
+            };
+            return Err(OverlappedWriteError {
+                bytes_written: written,
+                reason,
+                message,
+                delivery_uncertain: !completed && error != ERROR_OPERATION_ABORTED,
+            });
+        }
+        if !completed || partial == 0 {
+            return Err(OverlappedWriteError {
+                bytes_written: written,
+                reason: WriteAbortReason::Io,
+                message: if completed {
+                    "WriteFile wrote 0 bytes".into()
+                } else {
+                    format!("GetOverlappedResult failed: OS error {error}")
+                },
+                delivery_uncertain: !completed,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Writes bytes to a Win32 pipe handle.
 pub fn write_all_handle(handle: &OwnedHandle, mut data: &[u8]) -> Result<(), String> {
     while !data.is_empty() {
@@ -2059,13 +3012,15 @@ fn run_external_with_cap<R: Read + Send + 'static>(
         return Ok(ExternalResult {
             stdout: Vec::new(),
             stderr: Vec::new(),
+            truncated_stdout_bytes: 0,
+            truncated_stderr_bytes: 0,
             exit_code: 124,
             reaped_helpers: 0,
             timed_out: true,
         });
     }
 
-    let mut child = ManagedChild::spawn(program, args, cwd, env)?;
+    let mut child = ManagedChild::spawn(program, args, cwd, env, ChildMode::OneShot)?;
     let stdin_handle = child.take_stdin_write().expect("stdin_write");
 
     let stdin_thread = match stdin_reader {
@@ -2105,22 +3060,11 @@ fn run_external_with_cap<R: Read + Send + 'static>(
     // Detach stdin_thread so an unclosed upstream pipe never deadlocks after child exit/timeout.
     drop(stdin_thread);
 
-    let stdout = stdout_sink.take_bytes();
-    let mut stderr = stderr_sink.take_bytes();
-    let dropped = stdout_sink.take_dropped() + stderr_sink.take_dropped();
-    if dropped > 0 {
-        if !stderr.is_empty() && !stderr.ends_with(b"\n") {
-            stderr.push(b'\n');
-        }
-        stderr.extend_from_slice(
-            format!("[fastsh: {dropped} bytes dropped at the {max_pipe_bytes} byte capture cap]\n")
-                .as_bytes(),
-        );
-    }
-
     Ok(ExternalResult {
-        stdout,
-        stderr,
+        stdout: stdout_sink.take_bytes(),
+        stderr: stderr_sink.take_bytes(),
+        truncated_stdout_bytes: stdout_sink.dropped_bytes(),
+        truncated_stderr_bytes: stderr_sink.dropped_bytes(),
         exit_code: outcome.exit_code,
         reaped_helpers: outcome.reaped_helpers,
         timed_out: outcome.timed_out,
@@ -2432,9 +3376,61 @@ mod tests {
     }
 
     #[test]
+    fn outbound_pipe_inherits_only_the_client_and_shutdown_interrupts_a_pending_write() {
+        use windows_sys::Win32::Foundation::GetHandleInformation;
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+        let (server, client, _) = create_overlapped_pipe_pair(PipeDirection::Outbound).unwrap();
+        for (handle, inheritable) in [(&server, false), (&client, true)] {
+            let mut flags = 0;
+            assert_ne!(unsafe { GetHandleInformation(handle.raw(), &mut flags) }, 0);
+            assert_eq!(flags & HANDLE_FLAG_INHERIT != 0, inheritable);
+        }
+        let event = Arc::new(create_manual_reset_event().unwrap());
+        let shutdown = event.clone();
+        let writer = thread::spawn(move || {
+            let data = vec![b'x'; 200 * 1024];
+            write_all_handle_overlapped_timeout(
+                &server,
+                &data,
+                Duration::from_secs(10),
+                None,
+                Some(&shutdown),
+            )
+        });
+        let start = Instant::now();
+        loop {
+            let mut available = 0;
+            let ok = unsafe {
+                PeekNamedPipe(
+                    client.raw(),
+                    null_mut(),
+                    0,
+                    null_mut(),
+                    &mut available,
+                    null_mut(),
+                )
+            };
+            assert_ne!(ok, 0);
+            if available >= 64 * 1024 {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(5));
+        }
+        let interrupted = Instant::now();
+        signal_event(&event);
+        let err = writer.join().unwrap().unwrap_err();
+        assert_eq!(err.reason, WriteAbortReason::Shutdown);
+        assert!(err.bytes_written >= 64 * 1024 && err.bytes_written < 200 * 1024);
+        assert!(interrupted.elapsed() < Duration::from_secs(2));
+        drop(client);
+    }
+
+    #[test]
     fn overlapped_named_pipe_is_unique_and_single_instance() {
-        let (s1, c1, name1) = create_overlapped_pipe_pair().unwrap();
-        let (s2, c2, name2) = create_overlapped_pipe_pair().unwrap();
+        let (s1, c1, name1) = create_overlapped_pipe_pair(PipeDirection::Inbound).unwrap();
+        let (s2, c2, name2) = create_overlapped_pipe_pair(PipeDirection::Inbound).unwrap();
         assert!(name1.starts_with(r"\\.\pipe\fastsh-"));
         assert!(name2.starts_with(r"\\.\pipe\fastsh-"));
         assert_ne!(name1, name2);
@@ -2531,30 +3527,38 @@ mod tests {
         assert_eq!(res.exit_code, 0);
         assert!(!res.timed_out);
         assert_eq!(res.stdout.len(), 2048);
-        // A bounded capture is never silent: stderr keeps the first 2048 bytes
-        // and ends with the truncation notice.
-        assert!(res.stderr.len() > 2048);
-        let stderr_text = String::from_utf8_lossy(&res.stderr);
-        assert!(
-            stderr_text.contains("[fastsh: ")
-                && stderr_text.contains("bytes dropped at the 2048 byte capture cap"),
-            "stderr tail: {}",
-            &stderr_text[stderr_text.len().saturating_sub(160)..]
-        );
+        assert_eq!(res.stderr.len(), 2048);
 
+        assert!(res.truncated_stdout_bytes > 0);
+        assert!(res.truncated_stderr_bytes > 0);
+    }
+
+    #[test]
+    fn capture_counts_every_discarded_byte_and_preserves_binary_tails() {
         let mut sink = PipeSink::capped(8);
         sink.push(b"12345");
-        assert!(!sink.was_truncated());
+        assert_eq!(sink.dropped_bytes(), 0);
         sink.push(b"67890");
-        assert!(sink.was_truncated());
+        assert_eq!(sink.dropped_bytes(), 2);
+        sink.push(b"abc");
         assert_eq!(sink.take_bytes(), b"12345678");
-        assert_eq!(sink.take_dropped(), 2);
+        assert_eq!(sink.dropped_bytes(), 5);
 
-        // External PipeSink also trims an incomplete trailing UTF-8 sequence when truncated.
         let mut utf8_sink = PipeSink::capped(3);
         utf8_sink.push("a日".as_bytes());
-        assert!(utf8_sink.was_truncated());
+        assert_eq!(utf8_sink.dropped_bytes(), 1);
         assert_eq!(utf8_sink.take_bytes(), b"a");
+        assert_eq!(utf8_sink.dropped_bytes(), 3);
+
+        let mut binary = PipeSink::capped(3);
+        binary.push(b"\0\xe6\x97\xa5");
+        assert_eq!(binary.take_bytes(), b"\0\xe6\x97");
+        assert_eq!(binary.dropped_bytes(), 1);
+
+        let mut empty = PipeSink::capped(0);
+        empty.push(b"all");
+        assert!(empty.take_bytes().is_empty());
+        assert_eq!(empty.dropped_bytes(), 3);
     }
 
     #[test]
