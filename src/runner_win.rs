@@ -1,53 +1,83 @@
 use std::borrow::Cow;
-use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::hash_map::{DefaultHasher, RandomState};
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, OsStr, OsString};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::Read;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, SetHandleInformation, ERROR_MORE_DATA, HANDLE, HANDLE_FLAG_INHERIT,
-    INVALID_HANDLE_VALUE, STILL_ACTIVE, WAIT_FAILED, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, SetHandleInformation, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
+    ERROR_OPERATION_ABORTED, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE, STILL_ACTIVE,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    GetVolumeInformationW, GetVolumePathNameW, ReadFile, WriteFile,
+    CreateFileW, GetVolumeInformationW, GetVolumePathNameW, ReadFile, WriteFile,
+    FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList,
-    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-    TerminateJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectAssociateCompletionPortInformation,
+    JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
-use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, CreatePipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE, PIPE_WAIT,
+};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, OpenProcess, QueryFullProcessImageNameW, ResumeThread,
-    SetEvent, TerminateProcess, UpdateProcThreadAttribute, WaitForMultipleObjects,
-    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-    EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, STARTUPINFOW,
+    InitializeProcThreadAttributeList, OpenProcess, QueryFullProcessImageNameW,
+    RegisterWaitForSingleObject, ResetEvent, ResumeThread, SetEvent, TerminateProcess,
+    UnregisterWaitEx, UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
+    INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+    WT_EXECUTEONLYONCE,
+};
+use windows_sys::Win32::System::IO::{
+    CancelIoEx, CreateIoCompletionPort, GetOverlappedResult, GetQueuedCompletionStatus,
+    PostQueuedCompletionStatus, OVERLAPPED,
 };
 
 const WAIT_TIMEOUT_WIN32: u32 = 0x0000_0102;
+const JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO: u32 = 4;
+const JOB_OBJECT_MSG_NEW_PROCESS: u32 = 6;
+const JOB_OBJECT_MSG_EXIT_PROCESS: u32 = 7;
+const JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS: u32 = 8;
 
-const ORPHAN_DRAIN_MS: u64 = 150;
+const IOCP_KEY_JOB: usize = 1;
+const IOCP_KEY_STDOUT: usize = 2;
+const IOCP_KEY_STDERR: usize = 3;
+const IOCP_KEY_ABORT: usize = 4;
+
+pub(crate) const MAX_PIPE_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+
+/// When a bounded pipe capture truncates a valid UTF-8 stream mid-codepoint,
+/// drop the trailing incomplete 1-3 byte sequence so `decode_vec_smart` stays
+/// in UTF-8 mode instead of triggering whole-buffer legacy-fallback mojibake.
+pub(crate) fn trim_truncated_utf8_tail(buf: &mut Vec<u8>) {
+    if let Err(err) = std::str::from_utf8(buf) {
+        if err.error_len().is_none() {
+            buf.truncate(err.valid_up_to());
+        }
+    }
+}
+const MAX_WIN32_CMDLINE_UTF16: usize = 32_767;
+const MAX_CMD_EXE_CHARS: usize = 8_191;
+
+static PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Safe RAII wrapper around a Win32 `HANDLE`.
 pub struct OwnedHandle(pub HANDLE);
-
-pub type AbortEvent = OwnedHandle;
-pub type JobHandle = OwnedHandle;
-pub type PipeReader = OwnedHandle;
-pub type PipeWriter = OwnedHandle;
 
 unsafe impl Send for OwnedHandle {}
 unsafe impl Sync for OwnedHandle {}
@@ -162,7 +192,8 @@ impl Drop for AttrListBuf {
     }
 }
 
-/// Live isolated process + Job Object + pipe handles.
+/// Live isolated process + Job Object + pipe handles (compat wrapper).
+#[allow(dead_code)]
 pub struct SpawnedProcess {
     pub job: OwnedHandle,
     pub process: OwnedHandle,
@@ -176,17 +207,80 @@ pub struct SpawnedProcess {
 pub struct ExternalResult {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    pub truncated_stdout_bytes: u64,
+    pub truncated_stderr_bytes: u64,
     pub exit_code: i32,
     pub reaped_helpers: usize,
     pub timed_out: bool,
 }
 
-type PathCacheMap = HashMap<(u64, String, String), PathBuf>;
+#[derive(Clone)]
+struct CachedPathEntry {
+    resolved: PathBuf,
+    /// Directories checked (in search order up to and including the directory containing `resolved`)
+    /// paired with their observed modification timestamp (ns) to detect shadowing/staleness.
+    /// For global (`store_cwd == ""`) entries, caller `cwd` is excluded so local shadowing is
+    /// checked against the active caller's `cwd` instead of freezing caller1's `cwd`.
+    prefix_dirs: Vec<(PathBuf, Option<u128>)>,
+}
 
-static PATH_CACHE: OnceLock<Mutex<PathCacheMap>> = OnceLock::new();
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PathCacheKey {
+    path_hash: u64,
+    pathext_key: String,
+    cwd_key: String,
+    cmd_key: String,
+}
+
+trait PathCacheLookup {
+    fn key_parts(&self) -> (u64, &str, &str, &str);
+}
+
+impl PathCacheLookup for PathCacheKey {
+    fn key_parts(&self) -> (u64, &str, &str, &str) {
+        (
+            self.path_hash,
+            &self.pathext_key,
+            &self.cwd_key,
+            &self.cmd_key,
+        )
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn PathCacheLookup + 'a> for PathCacheKey {
+    fn borrow(&self) -> &(dyn PathCacheLookup + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn PathCacheLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn PathCacheLookup + '_ {}
+
+impl Hash for dyn PathCacheLookup + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+struct BorrowedPathKey<'a>(u64, &'a str, &'a str, &'a str);
+
+impl PathCacheLookup for BorrowedPathKey<'_> {
+    fn key_parts(&self) -> (u64, &str, &str, &str) {
+        (self.0, self.1, self.2, self.3)
+    }
+}
+
+type PathCacheMap = HashMap<PathCacheKey, CachedPathEntry>;
+
+static PATH_CACHE: OnceLock<parking_lot::RwLock<PathCacheMap>> = OnceLock::new();
 static ENV_CACHE: OnceLock<HashMap<OsString, OsString>> = OnceLock::new();
 
-/// Returns a borrowed reference to the cached process environment snapshot.
+/// Returns a borrowed reference to the cached process environment snapshot (zero cloning).
 pub fn cached_process_env_ref() -> &'static HashMap<OsString, OsString> {
     ENV_CACHE.get_or_init(|| std::env::vars_os().collect())
 }
@@ -202,12 +296,21 @@ fn hash_os_str(s: &OsStr) -> u64 {
     h.finish()
 }
 
+fn is_win32_runnable_ext(ext_with_dot_lower: &str) -> bool {
+    matches!(ext_with_dot_lower, ".com" | ".exe" | ".bat" | ".cmd")
+}
+
 fn pathext_candidates(env: &HashMap<OsString, OsString>) -> Vec<String> {
-    let raw = env
+    let raw_opt = env
         .iter()
         .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATHEXT"))
-        .map(|(_, v)| v.to_string_lossy().into_owned())
-        .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
+        .map(|(_, v)| v.to_string_lossy().into_owned());
+    let Some(raw) = raw_opt else {
+        return vec![".com".into(), ".exe".into(), ".bat".into(), ".cmd".into()];
+    };
+    if raw.trim().is_empty() {
+        return vec![".com".into(), ".exe".into(), ".bat".into(), ".cmd".into()];
+    }
     let mut exts = Vec::new();
     for part in raw.split(';') {
         let trimmed = part.trim();
@@ -219,63 +322,418 @@ fn pathext_candidates(env: &HashMap<OsString, OsString>) -> Vec<String> {
         } else {
             format!(".{}", trimmed.to_ascii_lowercase())
         };
-        if !exts.contains(&dot) {
+        if is_win32_runnable_ext(&dot) && !exts.contains(&dot) {
             exts.push(dot);
         }
-    }
-    if exts.is_empty() {
-        exts.extend([".com".into(), ".exe".into(), ".bat".into(), ".cmd".into()]);
     }
     exts
 }
 
-/// Resolves an external executable name (respecting `PATH`, `PATHEXT`, and `cwd`) with caching.
+fn dir_mtime_ns(dir: &Path) -> Option<u128> {
+    std::fs::metadata(dir)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+}
+
+fn resolve_candidate_in_dir(candidate: &Path, exts: &[String]) -> Option<PathBuf> {
+    let ext_lower = candidate
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{}", e.to_ascii_lowercase()));
+
+    match ext_lower.as_deref() {
+        Some(ext) if is_win32_runnable_ext(ext) => {
+            if candidate.is_file() {
+                return Some(candidate.to_path_buf());
+            }
+            for pathext in exts {
+                let with_ext = PathBuf::from(format!("{}{}", candidate.display(), pathext));
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+            None
+        }
+        _ => {
+            // Extensionless or dotted non-runnable stem (e.g. `foo.bar` -> `foo.bar.cmd`):
+            // check runnable PATHEXT targets before extensionless fallback.
+            for pathext in exts {
+                let with_ext = PathBuf::from(format!("{}{}", candidate.display(), pathext));
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+            if ext_lower.is_none() && candidate.is_file() {
+                return Some(candidate.to_path_buf());
+            }
+            None
+        }
+    }
+}
+
+const PS_APPROVED_VERBS: &[&str] = &[
+    "get", "set", "new", "remove", "copy", "move", "rename", "test", "resolve", "join", "split",
+    "select", "where", "foreach", "measure", "sort", "group", "compare", "format", "out", "write",
+    "read", "clear", "add", "invoke", "start", "stop", "restart", "convertto", "convertfrom",
+    "export", "import", "expand", "compress", "enable", "disable",
+];
+
+const PS_COMMON_NOUNS: &[&str] = &[
+    "childitem", "content", "item", "itemproperty", "location", "process", "service",
+    "ciminstance", "wmiobject", "filehash", "command", "help", "date", "member", "object",
+    "string", "table", "list", "file", "null", "host", "output", "path", "webrequest",
+    "restmethod", "expression", "json", "csv",
+];
+
+fn looks_like_powershell_cmdlet(raw: &str) -> bool {
+    let Some((verb, noun)) = raw.split_once('-') else {
+        return false;
+    };
+    if noun.is_empty() || !noun.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    if !PS_APPROVED_VERBS.iter().any(|v| verb.eq_ignore_ascii_case(v)) {
+        return false;
+    }
+    // Match PascalCase `<Verb>-<UpperNoun>` (e.g. `Expand-Archive`, `Test-NetConnection`) OR
+    // common lowercase cmdlets (`get-childitem`) without false positives on Unix tools (`test-runner`).
+    (verb.as_bytes()[0].is_ascii_uppercase() && noun.as_bytes()[0].is_ascii_uppercase())
+        || PS_COMMON_NOUNS.iter().any(|n| noun.eq_ignore_ascii_case(n))
+}
+
+fn format_command_not_found(raw: &str) -> String {
+    if looks_like_powershell_cmdlet(raw) {
+        format!(
+            "{raw}: command not found (PowerShell cmdlet — fastsh executes POSIX commands like ls, fd, rg, cat, jq; use POSIX built-ins or fall back to pwsh)"
+        )
+    } else {
+        format!("{raw}: command not found")
+    }
+}
+
+/// Resolves ordinary commands using the existing cwd/PATH cache. Bare Bash also
+/// supports Git for Windows if no usable launcher is on PATH.
 pub fn resolve_executable(
     cmd_name: &OsStr,
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
 ) -> Result<PathBuf, String> {
+    if cmd_name.eq_ignore_ascii_case("bash") || cmd_name.eq_ignore_ascii_case("bash.exe") {
+        return git_bash::resolve(cmd_name, env);
+    }
+    resolve_on_path(cmd_name, cwd, env)
+}
+
+mod git_bash {
+    use super::{
+        format_command_not_found, pathext_candidates, resolve_candidate_in_dir, to_wide_null,
+    };
+    use std::collections::HashMap;
+    use std::ffi::{OsStr, OsString};
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::fs::MetadataExt;
+    use std::path::{Component, Path, PathBuf, Prefix};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
+        RRF_SUBKEY_WOW6432KEY,
+    };
+
+    fn registry_value(hive: HKEY, key: &str, name: &str, view: u32) -> Option<OsString> {
+        let key = to_wide_null(OsStr::new(key));
+        let name = to_wide_null(OsStr::new(name));
+        let mut buf = vec![0u16; 32_768];
+        let mut bytes = (buf.len() * 2) as u32;
+        let result = unsafe {
+            RegGetValueW(
+                hive,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_SZ | view,
+                null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        if result != 0 {
+            return None;
+        }
+        let units = buf.get(..bytes as usize / 2)?.strip_suffix(&[0])?;
+        (!units.is_empty() && !units.contains(&0)).then(|| OsString::from_wide(units))
+    }
+
+    fn has_wsl_distribution() -> bool {
+        registry_value(
+            HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Lxss",
+            "DefaultDistribution",
+            0,
+        )
+        .is_some()
+    }
+
+    fn is_wsl_launcher(path: &Path) -> bool {
+        path.parent().and_then(Path::file_name).is_some_and(|dir| {
+            dir.eq_ignore_ascii_case("System32") || dir.eq_ignore_ascii_case("WindowsApps")
+        })
+    }
+
+    // A PATH entry is not authority to run an executable one or two directories
+    // above it. Only inspect local paths without parent traversal or junctions.
+    fn local_file(path: &Path) -> bool {
+        if !path.is_absolute()
+            || !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+            || path.components().any(|c| match c {
+                Component::ParentDir => true,
+                Component::Normal(name) => {
+                    let name = name.to_string_lossy();
+                    name.ends_with(['.', ' ']) || name.contains(':')
+                }
+                _ => false,
+            })
+        {
+            return false;
+        }
+        let mut part = PathBuf::new();
+        for component in path.components() {
+            part.push(component);
+            if !matches!(component, Component::Normal(_)) {
+                continue;
+            }
+            let Ok(meta) = part.symlink_metadata() else {
+                return false;
+            };
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                || (part == path && !meta.is_file())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn launcher(root: &Path) -> Option<PathBuf> {
+        let bash = root.join(r"bin\bash.exe");
+        (local_file(&bash) && local_file(&root.join(r"usr\bin\msys-2.0.dll"))).then_some(bash)
+    }
+
+    fn beside_git(dir: &Path, prefixes: &[PathBuf]) -> Option<PathBuf> {
+        let parent = dir.parent()?;
+        let name = dir.file_name()?;
+        let root = if name.eq_ignore_ascii_case("bin")
+            && parent.file_name().is_some_and(|p| {
+                p.eq_ignore_ascii_case("mingw64") || p.eq_ignore_ascii_case("mingw32")
+            }) {
+            parent.parent()?
+        } else if name.eq_ignore_ascii_case("cmd") || name.eq_ignore_ascii_case("bin") {
+            parent
+        } else {
+            return None;
+        };
+        let trusted = prefixes.iter().any(|prefix| {
+            let mut parts = root.iter();
+            prefix.is_absolute()
+                && prefix
+                    .iter()
+                    .all(|p| parts.next().is_some_and(|s| s.eq_ignore_ascii_case(p)))
+                && parts.next().is_some()
+        });
+        if !trusted || !local_file(&dir.join("git.exe")) {
+            return None;
+        }
+        launcher(root)
+    }
+
+    fn discover(dirs: &[PathBuf]) -> Option<PathBuf> {
+        for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+            for view in [0, RRF_SUBKEY_WOW6432KEY] {
+                if let Some(bash) =
+                    registry_value(hive, r"Software\GitForWindows", "InstallPath", view)
+                        .and_then(|root| launcher(Path::new(&root)))
+                {
+                    return Some(bash);
+                }
+            }
+        }
+        // Do not let inline command environment assignments redefine trusted roots.
+        let mut prefixes: Vec<_> = ["ProgramFiles", "ProgramFiles(x86)"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from)
+            .collect();
+        if let Some(local) = std::env::var_os("LocalAppData") {
+            prefixes.push(PathBuf::from(local).join("Programs"));
+        }
+        for prefix in &prefixes {
+            if let Some(bash) = launcher(&prefix.join("Git")) {
+                return Some(bash);
+            }
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            prefixes.push(PathBuf::from(home).join(r"scoop\apps\git"));
+        }
+        if let Some(data) = std::env::var_os("ProgramData") {
+            prefixes.push(PathBuf::from(data).join("chocolatey"));
+        }
+        dirs.iter().find_map(|dir| beside_git(dir, &prefixes))
+    }
+
+    pub(super) fn resolve(
+        cmd: &OsStr,
+        env: &HashMap<OsString, OsString>,
+    ) -> Result<PathBuf, String> {
+        let dirs: Vec<_> = env
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            .into_iter()
+            .flat_map(|(_, path)| std::env::split_paths(path))
+            .filter(|dir| dir.is_absolute())
+            .collect();
+        let exts = pathext_candidates(env);
+        select(cmd, &dirs, &exts, has_wsl_distribution, discover)
+    }
+
+    fn select(
+        cmd: &OsStr,
+        dirs: &[PathBuf],
+        exts: &[String],
+        wsl_installed: impl Fn() -> bool,
+        fallback: impl FnOnce(&[PathBuf]) -> Option<PathBuf>,
+    ) -> Result<PathBuf, String> {
+        let mut wsl = None;
+        for dir in dirs {
+            if let Some(path) = resolve_candidate_in_dir(&dir.join(cmd), exts) {
+                if !is_wsl_launcher(&path) || wsl_installed() {
+                    return Ok(path);
+                }
+                wsl.get_or_insert(path);
+            }
+        }
+        fallback(dirs)
+            .or(wsl)
+            .ok_or_else(|| format_command_not_found(&cmd.to_string_lossy()))
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn bare_bash_only_falls_back_to_trusted_installs_without_a_usable_path_hit() {
+            use std::fs;
+            let base = std::env::temp_dir().join(format!("fastsh_bash_{}", std::process::id()));
+            let touch = |rel: &str| {
+                let path = base.join(rel);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, []).unwrap();
+                path
+            };
+            let allowed = [base.join("Programs")];
+            let launcher_path = touch(r"Programs\Git\bin\bash.exe");
+            let cmd = touch(r"Programs\Git\cmd\git.exe");
+            let cmd = cmd.parent().unwrap();
+            assert!(beside_git(cmd, &allowed).is_none(), "missing MSYS DLL");
+            touch(r"Programs\Git\usr\bin\msys-2.0.dll");
+            touch(r"Programs\Git\mingw64\bin\git.exe");
+            let wsl = touch(r"System32\bash.exe");
+            let own = touch(r"tools\bash.exe");
+            let choose = |name: &str, dirs: &[&str], installed| {
+                let dirs: Vec<_> = dirs.iter().map(|d| base.join(d)).collect();
+                select(
+                    OsStr::new(name),
+                    &dirs,
+                    &[".exe".into()],
+                    || installed,
+                    |paths| paths.iter().find_map(|d| beside_git(d, &allowed)),
+                )
+                .ok()
+            };
+            assert_eq!(
+                choose("bash", &[r"Programs\Git\cmd"], false),
+                Some(launcher_path.clone())
+            );
+            assert_eq!(
+                choose("bash.exe", &[r"Programs\Git\mingw64\bin"], false),
+                Some(launcher_path.clone())
+            );
+            assert_eq!(
+                choose("bash", &["tools", r"Programs\Git\cmd"], false),
+                Some(own)
+            );
+            assert_eq!(choose("bash", &["System32"], false), Some(wsl.clone()));
+            assert_eq!(
+                choose("bash", &["System32", r"Programs\Git\cmd"], true),
+                Some(wsl)
+            );
+            assert_eq!(
+                choose("bash", &["System32", r"Programs\Git\cmd"], false),
+                Some(launcher_path)
+            );
+
+            for root in ["planted", "ProgramsFake", "ProgramData", ""] {
+                let dir = base.join(root);
+                for file in [r"bin\bash.exe", r"cmd\git.exe", r"usr\bin\msys-2.0.dll"] {
+                    let file = dir.join(file);
+                    fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    fs::write(file, []).unwrap();
+                }
+                assert!(beside_git(&dir.join("cmd"), &allowed).is_none());
+            }
+            assert!(beside_git(&base.join(r"Programs\..\planted\cmd"), &allowed).is_none());
+            let link = base.join(r"Programs\Link");
+            if std::os::windows::fs::symlink_dir(base.join("planted"), &link).is_ok() {
+                assert!(beside_git(&link.join("cmd"), &allowed).is_none());
+                fs::remove_dir(link).unwrap();
+            }
+            let env = HashMap::from([
+                (
+                    OsString::from("PATH"),
+                    base.join(r"planted\cmd").into_os_string(),
+                ),
+                (
+                    OsString::from("ProgramFiles"),
+                    base.clone().into_os_string(),
+                ),
+            ]);
+            let cwd = base.join(r"planted\bin");
+            // Real registry/fixed installs may exist. Neither the cwd nor its sibling should win.
+            if let Ok(resolved) = super::super::resolve_executable(OsStr::new("bash"), &cwd, &env) {
+                assert!(!resolved.starts_with(&base));
+            }
+            assert!(super::super::resolve_executable(OsStr::new("sh"), &cwd, &env).is_err());
+            fs::remove_dir_all(base).unwrap();
+        }
+    }
+}
+
+fn resolve_on_path(
+    cmd_name: &OsStr,
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+) -> Result<PathBuf, String> {
     let raw = cmd_name.to_string_lossy();
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(format!("{}: command not found", raw));
+    }
     let has_sep = raw.contains('/') || raw.contains('\\') || raw.contains(':');
     let exts = pathext_candidates(env);
     if has_sep {
         let p = PathBuf::from(raw.replace('/', "\\"));
         let candidate = if p.is_absolute() { p } else { cwd.join(p) };
-        if candidate.extension().is_none() {
-            // Prefer runnable PATHEXT targets (e.g. node_modules/.bin/tsc.cmd) before extensionless shims.
-            for ext in &exts {
-                let with_ext = PathBuf::from(format!("{}{}", candidate.display(), ext));
-                if with_ext.is_file() {
-                    return Ok(with_ext);
-                }
-            }
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        } else {
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-            for ext in &exts {
-                let with_ext = PathBuf::from(format!("{}{}", candidate.display(), ext));
-                if with_ext.is_file() {
-                    return Ok(with_ext);
-                }
-            }
+        if let Some(hit) = resolve_candidate_in_dir(&candidate, &exts) {
+            return Ok(hit);
         }
-        return Err(format!("{}: command not found", cmd_name.to_string_lossy()));
+        return Err(format!("{}: command not found", raw));
     }
 
     let path_var = env
         .iter()
         .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
         .map(|(_, v)| v.as_os_str());
-    let pathext_var = env
-        .iter()
-        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATHEXT"))
-        .map(|(_, v)| v.as_os_str());
-    let path_hash = path_var.map(hash_os_str).unwrap_or(0)
-        ^ pathext_var.map(hash_os_str).unwrap_or(0).rotate_left(17);
+    let path_hash = path_var.map(hash_os_str).unwrap_or(0);
+    let pathext_key = exts.join(";");
     let path_has_relative = path_var
         .map(|pv| {
             std::env::split_paths(pv)
@@ -284,38 +742,186 @@ pub fn resolve_executable(
         .unwrap_or(false);
     let cwd_key = cwd.to_string_lossy().to_ascii_lowercase();
     let cmd_key = raw.to_ascii_lowercase();
-    let cache = PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        // Check cwd-specific hit BEFORE global entry so local tools shadow PATH.
-        if let Some(hit) = guard.get(&(path_hash, cwd_key.clone(), cmd_key.clone())) {
-            if hit.is_file() {
-                return Ok(hit.clone());
+    let cache = PATH_CACHE.get_or_init(|| parking_lot::RwLock::new(HashMap::new()));
+
+    // Phase 1: short read-lock RAM lookup (zero disk syscalls while locked).
+    let candidate_hit: Option<(bool, CachedPathEntry)> = {
+        let guard = cache.read();
+        let cwd_lookup = BorrowedPathKey(path_hash, &pathext_key, &cwd_key, &cmd_key);
+        if let Some(entry) = guard.get(&cwd_lookup as &dyn PathCacheLookup) {
+            Some((true, entry.clone()))
+        } else if !path_has_relative {
+            let global_lookup = BorrowedPathKey(path_hash, &pathext_key, "", &cmd_key);
+            guard
+                .get(&global_lookup as &dyn PathCacheLookup)
+                .map(|entry| (false, entry.clone()))
+        } else {
+            None
+        }
+    };
+
+    // Phase 2: lock-free disk stat validation.
+    if let Some((is_cwd_specific, entry)) = candidate_hit {
+        // For global PATH entries, always check whether the current `cwd` shadows PATH locally.
+        if !is_cwd_specific {
+            if let Some(local_hit) = resolve_candidate_in_dir(&cwd.join(cmd_name), &exts) {
+                return Ok(local_hit);
             }
         }
-        if !path_has_relative {
-            if let Some(hit) = guard.get(&(path_hash, String::new(), cmd_key.clone())) {
-                if hit.is_file() {
-                    return Ok(hit.clone());
+        let dirs_fresh = entry
+            .prefix_dirs
+            .iter()
+            .all(|(dir, old_mt)| dir_mtime_ns(dir) == *old_mt);
+        if dirs_fresh && entry.resolved.is_file() {
+            return Ok(entry.resolved);
+        }
+        let mut guard = cache.write();
+        let stale_key = PathCacheKey {
+            path_hash,
+            pathext_key: pathext_key.clone(),
+            cwd_key: if is_cwd_specific {
+                cwd_key.clone()
+            } else {
+                String::new()
+            },
+            cmd_key: cmd_key.clone(),
+        };
+        guard.remove(&stale_key);
+    }
+
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    search_dirs.push(cwd.to_path_buf());
+    // `cwd` is deduplicated out of the PATH walk below, so remember whether it is
+    // also a PATH entry: then it must stay in a global entry's `prefix_dirs`.
+    let mut cwd_in_path = false;
+    if let Some(pv) = path_var {
+        for seg in std::env::split_paths(pv) {
+            if seg.as_os_str().is_empty() {
+                continue;
+            }
+            let dir = if seg.is_absolute() { seg } else { cwd.join(seg) };
+            if dir == cwd {
+                cwd_in_path = true;
+            }
+            if !search_dirs.iter().any(|d| d == &dir) {
+                search_dirs.push(dir);
+            }
+        }
+    }
+
+    let mut prefix_dirs: Vec<(PathBuf, Option<u128>)> = Vec::new();
+    let mut found: Option<PathBuf> = None;
+    for dir in &search_dirs {
+        prefix_dirs.push((dir.clone(), dir_mtime_ns(dir)));
+        let candidate = dir.join(cmd_name);
+        if let Some(hit) = resolve_candidate_in_dir(&candidate, &exts) {
+            found = Some(hit);
+            break;
+        }
+    }
+
+    let resolved = found.ok_or_else(|| format_command_not_found(&raw))?;
+
+    {
+        let mut guard = cache.write();
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        let is_global = resolved.parent() != Some(cwd) && !path_has_relative;
+        let store_cwd = if is_global { String::new() } else { cwd_key };
+        // Drop caller's `cwd` (index 0) from global `prefix_dirs` so deleting caller1's
+        // directory does not spuriously invalidate global PATH hits for other cwds, unless
+        // `cwd` is itself a PATH entry: a later executable dropped there shadows the hit
+        // for every caller and must still invalidate the cached resolution.
+        if is_global && !cwd_in_path && !prefix_dirs.is_empty() && prefix_dirs[0].0 == cwd {
+            prefix_dirs.remove(0);
+        }
+        guard.insert(
+            PathCacheKey {
+                path_hash,
+                pathext_key,
+                cwd_key: store_cwd,
+                cmd_key,
+            },
+            CachedPathEntry {
+                resolved: resolved.clone(),
+                prefix_dirs,
+            },
+        );
+    }
+    Ok(resolved)
+}
+
+/// Resolves ALL matching external executables across `cwd` and `PATH` (for `which -a`).
+pub fn resolve_all_executables(
+    cmd_name: &OsStr,
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+) -> Vec<PathBuf> {
+    let raw = cmd_name.to_string_lossy();
+    if raw.is_empty() || raw.contains('\0') {
+        return Vec::new();
+    }
+    let has_sep = raw.contains('/') || raw.contains('\\') || raw.contains(':');
+    let exts = pathext_candidates(env);
+    if has_sep {
+        let p = PathBuf::from(raw.replace('/', "\\"));
+        let candidate = if p.is_absolute() { p } else { cwd.join(p) };
+        return resolve_candidate_in_dir(&candidate, &exts).into_iter().collect();
+    }
+
+    let path_var = env
+        .iter()
+        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v.as_os_str());
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    search_dirs.push(cwd.to_path_buf());
+    if let Some(pv) = path_var {
+        for seg in std::env::split_paths(pv) {
+            if seg.as_os_str().is_empty() {
+                continue;
+            }
+            let dir = if seg.is_absolute() { seg } else { cwd.join(seg) };
+            if !search_dirs.iter().any(|d| d == &dir) {
+                search_dirs.push(dir);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for dir in &search_dirs {
+        let candidate = dir.join(cmd_name);
+        let ext_lower = candidate
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{}", e.to_ascii_lowercase()));
+        let mut try_push = |p: PathBuf| {
+            if p.is_file() {
+                let key = p.to_string_lossy().to_ascii_lowercase();
+                if seen.insert(key) {
+                    out.push(p);
+                }
+            }
+        };
+        match ext_lower.as_deref() {
+            Some(ext) if is_win32_runnable_ext(ext) => {
+                try_push(candidate.clone());
+                for pathext in &exts {
+                    try_push(PathBuf::from(format!("{}{}", candidate.display(), pathext)));
+                }
+            }
+            _ => {
+                for pathext in &exts {
+                    try_push(PathBuf::from(format!("{}{}", candidate.display(), pathext)));
+                }
+                if ext_lower.is_none() {
+                    try_push(candidate);
                 }
             }
         }
     }
-
-    let resolved = which::which_in(cmd_name, path_var, cwd)
-        .map_err(|e| format!("{}: command not found ({})", cmd_name.to_string_lossy(), e))?;
-
-    if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= 256 {
-            guard.clear();
-        }
-        let store_cwd = if resolved.parent() == Some(cwd) || path_has_relative {
-            cwd_key
-        } else {
-            String::new()
-        };
-        guard.insert((path_hash, store_cwd, cmd_key), resolved.clone());
-    }
-    Ok(resolved)
+    out
 }
 
 fn to_wide_null(s: &OsStr) -> Vec<u16> {
@@ -354,34 +960,519 @@ fn append_quoted_arg(out: &mut String, arg: &OsStr) {
     out.push('"');
 }
 
-fn build_command_line(program: &Path, args: &[OsString]) -> Vec<u16> {
+fn has_embedded_nul(s: &OsStr) -> bool {
+    s.encode_wide().any(|u| u == 0)
+}
+
+mod msys_args {
+    //! Command-line encoding for MSYS2 programs (Git for Windows `bash`, `sed`, `printf`, ...).
+    //!
+    //! When a native process starts an MSYS program, `msys-2.0.dll` splits the command line itself
+    //! and runs every argument holding a quote or glob character through its `glob()`. That differs
+    //! from the MSVC rules in two ways, and neither reports an error:
+    //!
+    //! 1. Inside double quotes `\\` collapses to `\`, so `"a\\b"` arrives as `a\b`.
+    //! 2. The pattern buffer holds 8,186 characters and the rest is dropped. A longer
+    //!    `bash -c` script is cut short, usually exiting 0 with no output.
+    //!
+    //! Doubling backslashes inside quotes fixes the first. For the second, a long `bash -c` script is
+    //! passed in pieces and rejoined with `eval`; any other oversized argument is an error.
+
+    use std::borrow::Cow;
+    use std::collections::HashMap;
+    use std::ffi::{OsStr, OsString};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+    use std::time::SystemTime;
+
+    const MSYS_DLL: &str = "msys-2.0.dll";
+
+    /// Longest quoted argument (UTF-16 units), just under the real 8,186-character limit.
+    const MAX_QUOTED_UNITS: usize = 8_000;
+
+    pub(super) fn is_msys_program(program: &Path) -> bool {
+        type CacheKey = (PathBuf, u64, SystemTime);
+        static CACHE: OnceLock<parking_lot::RwLock<HashMap<CacheKey, bool>>> = OnceLock::new();
+        let Ok(meta) = program.metadata() else {
+            return false;
+        };
+        let Ok(modified) = meta.modified() else {
+            return detect_msys_program(program);
+        };
+        let key = (program.to_path_buf(), meta.len(), modified);
+        let cache = CACHE.get_or_init(Default::default);
+        if let Some(&hit) = cache.read().get(&key) {
+            return hit;
+        }
+        let detected = detect_msys_program(program);
+        let mut guard = cache.write();
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(key, detected);
+        detected
+    }
+
+    fn detect_msys_program(program: &Path) -> bool {
+        let Some(dir) = program.parent() else {
+            return false;
+        };
+        if dir.join(MSYS_DLL).is_file() {
+            // Native programs can live next to the DLL, so check that this one imports it.
+            return std::fs::read(program)
+                .is_ok_and(|image| memchr::memmem::find(&image, MSYS_DLL.as_bytes()).is_some());
+        }
+        // `<Git>\bin\bash.exe` is a native launcher that forwards its raw command line to
+        // `<Git>\usr\bin\bash.exe`.
+        is_posix_shell(program)
+            && dir
+                .parent()
+                .is_some_and(|root| root.join("usr").join("bin").join(MSYS_DLL).is_file())
+    }
+
+    fn is_posix_shell(program: &Path) -> bool {
+        program
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("bash") || s.eq_ignore_ascii_case("sh"))
+    }
+
+    /// Rewrites an oversized `bash -c` script so that no single argument exceeds the limit.
+    pub(super) fn split_long_shell_script<'a>(
+        program: &Path,
+        args: &'a [OsString],
+    ) -> Cow<'a, [OsString]> {
+        if !is_posix_shell(program) {
+            return Cow::Borrowed(args);
+        }
+        let Some(script_idx) = shell_script_index(args) else {
+            return Cow::Borrowed(args);
+        };
+        let script = &args[script_idx];
+        if script.encode_wide().count() <= MAX_QUOTED_UNITS {
+            return Cow::Borrowed(args);
+        }
+
+        let chunks = split_by_utf16(script, MAX_QUOTED_UNITS);
+        // `"..."` expands before `eval` runs the `shift`, so the script sees its own `$0` and `$@`,
+        // and no variable or temp file is left behind.
+        let mut loader = format!("eval \"shift {};", chunks.len());
+        for i in 1..=chunks.len() {
+            loader.push_str(&format!("${{{i}}}"));
+        }
+        loader.push('"');
+
+        let mut out = args[..script_idx].to_vec();
+        out.push(loader.into());
+        // `$0`: the caller's, or the shell's own name as when no operand follows the script.
+        out.push(args.get(script_idx + 1).cloned().unwrap_or_else(|| {
+            program
+                .file_stem()
+                .map(OsString::from)
+                .unwrap_or_else(|| "bash".into())
+        }));
+        out.extend(chunks);
+        out.extend(args.iter().skip(script_idx + 2).cloned());
+        Cow::Owned(out)
+    }
+
+    /// Index of the script operand when the options include `-c` (also `-lc`, `-c -o pipefail`, ...).
+    fn shell_script_index(args: &[OsString]) -> Option<usize> {
+        let mut has_c = false;
+        let mut i = 0;
+        while let Some(arg) = args.get(i) {
+            let arg = arg.to_string_lossy();
+            if arg == "--" || arg == "-" {
+                i += 1;
+                break;
+            }
+            if arg.starts_with("--") {
+                i += if arg == "--rcfile" || arg == "--init-file" {
+                    2
+                } else {
+                    1
+                };
+                continue;
+            }
+            let Some(flags) = arg.strip_prefix(['-', '+']).filter(|f| !f.is_empty()) else {
+                break;
+            };
+            has_c |= arg.starts_with('-') && flags.contains('c');
+            // Each `o` / `O` takes its value from the following arguments.
+            i += 1 + flags.chars().filter(|c| matches!(c, 'o' | 'O')).count();
+        }
+        (has_c && i < args.len()).then_some(i)
+    }
+
+    fn split_by_utf16(script: &OsStr, max_units: usize) -> Vec<OsString> {
+        let wide: Vec<_> = script.encode_wide().collect();
+        let mut rest = wide.as_slice();
+        let mut chunks = Vec::new();
+        while rest.len() > max_units {
+            let mut end = max_units;
+            if (0xd800..=0xdbff).contains(&rest[end - 1]) && (0xdc00..=0xdfff).contains(&rest[end])
+            {
+                end -= 1;
+            }
+            chunks.push(OsString::from_wide(&rest[..end]));
+            rest = &rest[end..];
+        }
+        chunks.push(OsString::from_wide(rest));
+        chunks
+    }
+
+    /// MSYS expands a leading @ as a response file. Leave simple UNC paths unquoted
+    /// to avoid sending them through glob(), which may contact the remote host.
+    pub(super) fn append_msys_arg(out: &mut Vec<u16>, arg: &OsStr) -> Result<(), String> {
+        let bytes = arg.as_encoded_bytes();
+        let quote = bytes.is_empty()
+            || bytes.starts_with(b"@")
+            || bytes.iter().any(|&c| {
+                c.is_ascii_whitespace()
+                    || matches!(c, b'"' | b'\'' | b'*' | b'?' | b'[' | b'{' | b'}' | b'~')
+            });
+        if !quote {
+            out.extend(arg.encode_wide());
+            return Ok(());
+        }
+        let units = arg.encode_wide().count();
+        if units > MAX_QUOTED_UNITS {
+            return Err(format!(
+                "argument of {units} UTF-16 units is too long for MSYS2/Git for Windows and would be truncated near 8,186. Pass it via stdin or a file"
+            ));
+        }
+        let slash = u16::from(b'\\');
+        let delimiter = u16::from(b'"');
+        out.push(delimiter);
+        for unit in arg.encode_wide() {
+            if unit == slash || unit == delimiter {
+                out.push(slash);
+            }
+            out.push(unit);
+        }
+        out.push(delimiter);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::runner_win::run_external;
+        use std::sync::atomic::AtomicBool;
+
+        fn os(args: &[&str]) -> Vec<OsString> {
+            args.iter().map(OsString::from).collect()
+        }
+
+        /// `(bin\bash.exe launcher, usr\bin directory)`, or `None` without Git for Windows.
+        fn git_for_windows() -> Option<(PathBuf, PathBuf)> {
+            let root = PathBuf::from(std::env::var_os("ProgramFiles")?).join("Git");
+            let launcher = root.join("bin").join("bash.exe");
+            let usr_bin = root.join("usr").join("bin");
+            if launcher.is_file() && usr_bin.join(MSYS_DLL).is_file() {
+                Some((launcher, usr_bin))
+            } else {
+                eprintln!("skipping live check: Git for Windows not installed");
+                None
+            }
+        }
+
+        fn run(program: &Path, args: &[OsString]) -> (String, String, i32) {
+            let env = std::env::vars_os().collect();
+            let res = run_external(
+                program,
+                args,
+                &std::env::temp_dir(),
+                &env,
+                None::<std::io::Empty>,
+                None,
+                &AtomicBool::new(false),
+                None,
+            )
+            .unwrap();
+            (
+                String::from_utf8(res.stdout).unwrap(),
+                String::from_utf8_lossy(&res.stderr).into_owned(),
+                res.exit_code,
+            )
+        }
+
+        #[test]
+        fn finds_script_operand_after_shell_options() {
+            for (args, expected) in [
+                (&["-c", "s"][..], Some(1)),
+                (&["-lc", "s", "name"], Some(1)),
+                (&["-c", "-o", "pipefail", "s"], Some(3)),
+                (&["-euo", "pipefail", "-c", "s"], Some(3)),
+                (&["--norc", "--rcfile", "f", "-c", "s"], Some(4)),
+                (&["-c", "--", "-s"], Some(2)),
+                (&["+e", "-c", "s"], Some(2)),
+                (&["script.sh", "-c", "s"], None),
+                (&["-x", "script.sh"], None),
+                (&["+c", "s"], None),
+                (&["-c"], None),
+                (&[], None),
+            ] {
+                assert_eq!(shell_script_index(&os(args)), expected, "{args:?}");
+            }
+        }
+
+        #[test]
+        fn splits_only_long_shell_scripts() {
+            let bash = Path::new(r"C:\Git\bin\bash.exe");
+            let at_limit = "x".repeat(MAX_QUOTED_UNITS);
+            let long = "x".repeat(MAX_QUOTED_UNITS + 1);
+            for (program, args) in [
+                (bash, os(&["-c", &at_limit])),
+                (bash, os(&["script.sh", &long])),
+                (Path::new(r"C:\Git\usr\bin\printf.exe"), os(&["-c", &long])),
+            ] {
+                assert!(matches!(
+                    split_long_shell_script(program, &args),
+                    Cow::Borrowed(_)
+                ));
+            }
+
+            let args = os(&["-c", &long]);
+            assert_eq!(
+                split_long_shell_script(bash, &args).as_ref(),
+                os(&["-c", r#"eval "shift 2;${1}${2}""#, "bash", &at_limit, "x"]).as_slice()
+            );
+            let args = os(&["-c", &long, "name", "arg"]);
+            assert_eq!(
+                split_long_shell_script(bash, &args).as_ref(),
+                os(&[
+                    "-c",
+                    r#"eval "shift 2;${1}${2}""#,
+                    "name",
+                    &at_limit,
+                    "x",
+                    "arg"
+                ])
+                .as_slice()
+            );
+        }
+
+        #[test]
+        fn chunks_respect_limit_and_surrogate_pairs() {
+            let s = "a😀".repeat(10);
+            let chunks = split_by_utf16(OsStr::new(&s), 4);
+            assert_eq!(
+                chunks
+                    .iter()
+                    .map(|c| c.to_str().unwrap())
+                    .collect::<String>(),
+                s
+            );
+            assert!(chunks.iter().all(|c| c.encode_wide().count() <= 4));
+        }
+
+        #[test]
+        fn quotes_for_msys_and_rejects_truncation() {
+            for (arg, expected) in [
+                ("plain-arg=1", "plain-arg=1"),
+                ("", r#""""#),
+                (r"a\\b c", r#""a\\\\b c""#),
+                (r#"a\"b"#, r#""a\\\"b""#),
+                (r"C:\a dir\", r#""C:\\a dir\\""#),
+                (r"\\server\share", r"\\server\share"),
+                ("user@host", "user@host"),
+                ("@file", r#""@file""#),
+                ("*.md", r#""*.md""#),
+                ("a\nb", "\"a\nb\""),
+            ] {
+                let mut out = Vec::new();
+                append_msys_arg(&mut out, OsStr::new(arg)).unwrap();
+                assert_eq!(String::from_utf16(&out).unwrap(), expected, "{arg:?}");
+            }
+            let mut out = Vec::new();
+            assert!(append_msys_arg(&mut out, OsStr::new(&"x ".repeat(MAX_QUOTED_UNITS))).is_err());
+            assert!(append_msys_arg(&mut out, OsStr::new(&"x*".repeat(MAX_QUOTED_UNITS))).is_err());
+            // Arguments that need no quotes are not limited.
+            assert!(
+                append_msys_arg(&mut out, OsStr::new(&"x".repeat(MAX_QUOTED_UNITS * 2))).is_ok()
+            );
+        }
+
+        #[test]
+        fn quoted_arguments_preserve_unpaired_utf16_units() {
+            let mut out = Vec::new();
+            append_msys_arg(&mut out, &OsString::from_wide(&[64, 0xd800, 32, 0xdc00])).unwrap();
+            assert_eq!(out, [34, 64, 0xd800, 32, 0xdc00, 34]);
+        }
+
+        #[test]
+        fn replacing_an_executable_invalidates_msys_detection() {
+            use std::fs::{self, File};
+            use std::time::Duration;
+            let dir = std::env::temp_dir().join(format!("fastsh_msys_{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let exe = dir.join("tool.exe");
+            fs::write(dir.join(MSYS_DLL), []).unwrap();
+            fs::write(&exe, MSYS_DLL).unwrap();
+            assert!(is_msys_program(&exe));
+            let modified = exe.metadata().unwrap().modified().unwrap();
+            fs::write(&exe, "x".repeat(MSYS_DLL.len())).unwrap();
+            File::options()
+                .write(true)
+                .open(&exe)
+                .unwrap()
+                .set_modified(modified + Duration::from_secs(5))
+                .unwrap();
+            assert!(!is_msys_program(&exe));
+            fs::write(&exe, format!("more{MSYS_DLL}")).unwrap();
+            File::options()
+                .write(true)
+                .open(&exe)
+                .unwrap()
+                .set_modified(modified + Duration::from_secs(5))
+                .unwrap();
+            assert!(is_msys_program(&exe));
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn detects_msys_programs() {
+            assert!(!is_msys_program(Path::new(r"C:\Windows\System32\cmd.exe")));
+            assert!(!is_msys_program(Path::new(r"C:\Windows\System32\bash.exe")));
+            let Some((launcher, usr_bin)) = git_for_windows() else {
+                return;
+            };
+            assert!(is_msys_program(&launcher));
+            assert!(is_msys_program(&usr_bin.join("bash.exe")));
+            assert!(is_msys_program(&usr_bin.join("printf.exe")));
+            assert!(!is_msys_program(&launcher.with_file_name("git.exe")));
+        }
+
+        #[test]
+        fn live_arguments_arrive_byte_exact() {
+            let Some((launcher, usr_bin)) = git_for_windows() else {
+                return;
+            };
+            let mut values: Vec<String> = [
+                "",
+                " ",
+                "'",
+                "*",
+                "?",
+                "~",
+                "~ x",
+                "*.md",
+                "@/etc/passwd",
+                "@/etc/passwd x",
+                "{a,b}",
+                "[a-z]",
+                "$HOME `id`",
+                "a\tb",
+                "a\nb",
+                "a\r\nb",
+                "\"q\" 'z'",
+                r"C:\Users\x y\",
+                r"\\srv\share",
+                "中文 é 😀",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            // A leading `\\name` would look up a network host, so these start with a letter.
+            for prefix in ["a", "a "] {
+                for n in 1..=5 {
+                    for suffix in ["", "b", "\"", "'", " ", "*", "n x"] {
+                        values.push(format!("{prefix}{}{suffix}", r"\".repeat(n)));
+                    }
+                }
+            }
+            values.push("x ".repeat(MAX_QUOTED_UNITS / 2));
+            values.push(r"\ ".repeat(MAX_QUOTED_UNITS / 2));
+            let expected: String = values.iter().map(|v| format!("<{v}>")).collect();
+
+            for bash in [&launcher, &usr_bin.join("bash.exe")] {
+                let mut args = os(&["-c", r#"printf '<%s>' "$@""#, "name"]);
+                args.extend(values[..values.len() - 2].iter().map(OsString::from));
+                let short: String = values[..values.len() - 2]
+                    .iter()
+                    .map(|v| format!("<{v}>"))
+                    .collect();
+                assert_eq!(run(bash, &args).0, short, "{}", bash.display());
+            }
+            let mut args = os(&["<%s>"]);
+            args.extend(values.iter().map(OsString::from));
+            assert_eq!(run(&usr_bin.join("printf.exe"), &args).0, expected);
+        }
+
+        #[test]
+        fn live_long_scripts_run_completely() {
+            let Some((launcher, usr_bin)) = git_for_windows() else {
+                return;
+            };
+            for bash in [&launcher, &usr_bin.join("bash.exe")] {
+                for units in [8_001, 9_000, 24_000, 30_000] {
+                    let body = "é".repeat(units - 200);
+                    let script = format!(
+                        "# comment\nLC_ALL=C.UTF-8; v='{body}'\nprintf '%s|' \"${{#v}}\" \"$0\" \"$#\" \"$@\" 'a\\\\b' \"$LINENO\"\nexit 7"
+                    );
+                    let (out, err, code) =
+                        run(bash, &os(&["-c", &script, "name", "one", "two words"]));
+                    assert_eq!(
+                        out,
+                        format!("{}|name|2|one|two words|a\\\\b|3|", units - 200),
+                        "{err}"
+                    );
+                    assert_eq!(code, 7);
+                }
+            }
+        }
+    }
+}
+
+fn build_command_line(program: &Path, args: &[OsString]) -> Result<Vec<u16>, String> {
+    if has_embedded_nul(program.as_os_str()) {
+        return Err("program path contains embedded NUL".to_string());
+    }
+    if args.iter().any(|arg| has_embedded_nul(arg)) {
+        return Err("process argument contains embedded NUL".to_string());
+    }
     let mut cmdline = String::new();
     append_quoted_arg(&mut cmdline, program.as_os_str());
-    for a in args {
-        cmdline.push(' ');
-        append_quoted_arg(&mut cmdline, a);
+    let wide: Vec<u16> = if msys_args::is_msys_program(program) {
+        let mut wide: Vec<u16> = cmdline.encode_utf16().collect();
+        for arg in msys_args::split_long_shell_script(program, args).iter() {
+            wide.push(u16::from(b' '));
+            msys_args::append_msys_arg(&mut wide, arg)?;
+        }
+        wide.push(0);
+        wide
+    } else {
+        for arg in args {
+            cmdline.push(' ');
+            append_quoted_arg(&mut cmdline, arg);
+        }
+        cmdline.encode_utf16().chain(std::iter::once(0)).collect()
+    };
+    if wide.len() > MAX_WIN32_CMDLINE_UTF16 {
+        return Err(format!(
+            "command line exceeds Win32 32,767 UTF-16 limit ({} units)",
+            wide.len()
+        ));
     }
-    cmdline.encode_utf16().chain(std::iter::once(0)).collect()
+    Ok(wide)
 }
 
 fn append_cmd_batch_arg(out: &mut String, arg: &OsStr) -> Result<(), String> {
-    let s = arg.to_string_lossy();
-    if s.contains(['\r', '\n', '\0']) {
-        return Err("batch script argument contains unsupported control newline/NUL".to_string());
+    if has_embedded_nul(arg) {
+        return Err("batch script argument contains embedded NUL".to_string());
     }
-    let has_quote = s.contains('"');
+    let s = arg.to_string_lossy();
+    if s.contains(['"', '\r', '\n', '\0']) {
+        return Err(
+            "batch (.cmd/.bat) script shim argument contains unsupported quote, newline, or NUL; invoke the underlying .exe directly or avoid embedded quotes"
+                .to_string(),
+        );
+    }
     let has_cmd_meta = s
         .chars()
         .any(|c| matches!(c, '&' | '|' | '<' | '>' | '(' | ')' | '^' | '%' | '!'));
-    if has_quote && has_cmd_meta {
-        return Err(
-            "batch script argument contains unsafe quote and shell metacharacter".to_string(),
-        );
-    }
-    if has_quote {
-        append_quoted_arg(out, arg);
-        return Ok(());
-    }
     let needs_quotes = s.is_empty()
         || has_cmd_meta
         || s.chars().any(|c| matches!(c, ' ' | '\t' | ';' | ',' | '='));
@@ -394,6 +1485,13 @@ fn append_cmd_batch_arg(out: &mut String, arg: &OsStr) -> Result<(), String> {
     for ch in s.chars() {
         if ch == '\\' {
             backslashes += 1;
+        } else if ch == '%' {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            // Neutralize %VAR% expansion inside cmd.exe /d /s /c without altering downstream argv.
+            out.push_str("%%cd:~,%");
         } else {
             for _ in 0..backslashes {
                 out.push('\\');
@@ -414,14 +1512,27 @@ fn build_cmd_batch_command_line(
     script: &Path,
     args: &[OsString],
 ) -> Result<Vec<u16>, String> {
+    if has_embedded_nul(comspec.as_os_str()) || has_embedded_nul(script.as_os_str()) {
+        return Err("batch script or comspec path contains embedded NUL".to_string());
+    }
+    let comspec_s = comspec.as_os_str().to_string_lossy();
+    if comspec_s.contains(['"', '\r', '\n', '\0']) {
+        return Err("comspec path contains invalid characters".to_string());
+    }
     let script_s = script.as_os_str().to_string_lossy();
     if script_s.contains(['"', '\r', '\n', '\0']) {
         return Err("batch script path contains invalid characters".to_string());
     }
     let mut inner = String::new();
-    inner.push('"');
-    inner.push_str(&script_s);
-    inner.push('"');
+    append_cmd_batch_arg(&mut inner, script.as_os_str())?;
+    if !inner.starts_with('"') {
+        // Always quote the batch script path in the inner command line.
+        let mut quoted = String::with_capacity(inner.len() + 2);
+        quoted.push('"');
+        quoted.push_str(&inner);
+        quoted.push('"');
+        inner = quoted;
+    }
     for a in args {
         inner.push(' ');
         append_cmd_batch_arg(&mut inner, a)?;
@@ -432,7 +1543,59 @@ fn build_cmd_batch_command_line(
     cmdline.push_str(" /d /s /c \"");
     cmdline.push_str(&inner);
     cmdline.push('"');
-    Ok(cmdline.encode_utf16().chain(std::iter::once(0)).collect())
+    let utf16_chars = cmdline.encode_utf16().count();
+    if utf16_chars > MAX_CMD_EXE_CHARS {
+        return Err(format!(
+            "batch command line exceeds cmd.exe 8,191-char limit ({utf16_chars} chars)"
+        ));
+    }
+    let wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+    if wide.len() > MAX_WIN32_CMDLINE_UTF16 {
+        return Err(format!(
+            "batch command line exceeds Win32 32,767 UTF-16 limit ({} units)",
+            wide.len()
+        ));
+    }
+    Ok(wide)
+}
+
+struct CachedEnvBlock {
+    snapshot: Vec<(OsString, OsString)>,
+    block: Arc<Vec<u16>>,
+}
+
+fn build_env_block_cached(env: &HashMap<OsString, OsString>) -> Arc<Vec<u16>> {
+    if std::ptr::eq(env, cached_process_env_ref()) {
+        static DEFAULT_ENV_BLOCK: OnceLock<Arc<Vec<u16>>> = OnceLock::new();
+        return DEFAULT_ENV_BLOCK
+            .get_or_init(|| Arc::new(build_env_block(env)))
+            .clone();
+    }
+    static ENV_BLOCK_CACHE: OnceLock<parking_lot::Mutex<Option<CachedEnvBlock>>> = OnceLock::new();
+    let cache = ENV_BLOCK_CACHE.get_or_init(|| parking_lot::Mutex::new(None));
+    {
+        let guard = cache.lock();
+        if let Some(entry) = guard.as_ref() {
+            if entry.snapshot.len() == env.len()
+                && entry
+                    .snapshot
+                    .iter()
+                    .all(|(k, v)| env.get(k).is_some_and(|ev| ev == v))
+            {
+                return entry.block.clone();
+            }
+        }
+    }
+    let built = Arc::new(build_env_block(env));
+    let snapshot: Vec<(OsString, OsString)> = env
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    *cache.lock() = Some(CachedEnvBlock {
+        snapshot,
+        block: built.clone(),
+    });
+    built
 }
 
 fn build_env_block(env: &HashMap<OsString, OsString>) -> Vec<u16> {
@@ -487,6 +1650,99 @@ fn create_pipe_pair() -> Result<(OwnedHandle, OwnedHandle), String> {
     Ok((OwnedHandle(read_h), OwnedHandle(write_h)))
 }
 
+enum PipeDirection {
+    Inbound,
+    Outbound,
+}
+
+/// Returns the overlapped parent server and the synchronous, inheritable child client.
+fn create_overlapped_pipe_pair(
+    direction: PipeDirection,
+) -> Result<(OwnedHandle, OwnedHandle, String), String> {
+    let (access, client_access) = match direction {
+        PipeDirection::Inbound => (PIPE_ACCESS_INBOUND, GENERIC_WRITE),
+        PipeDirection::Outbound => (PIPE_ACCESS_OUTBOUND, GENERIC_READ | FILE_WRITE_ATTRIBUTES),
+    };
+    let pid = std::process::id();
+    let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let rand = RandomState::new().build_hasher().finish();
+    let pipe_name = format!(r"\\.\pipe\fastsh-{pid}-{seq}-{rand:016x}");
+    let pipe_w = to_wide_null(OsStr::new(&pipe_name));
+
+    let sa_server = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 0,
+    };
+    let server_raw = unsafe {
+        CreateNamedPipeW(
+            pipe_w.as_ptr(),
+            access | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            64 * 1024,
+            64 * 1024,
+            0,
+            &sa_server,
+        )
+    };
+    if server_raw.is_null() || server_raw == INVALID_HANDLE_VALUE {
+        return Err(format!("CreateNamedPipeW failed: OS error {}", unsafe {
+            GetLastError()
+        }));
+    }
+    let server = OwnedHandle(server_raw);
+
+    let sa_client = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 1,
+    };
+    let client_raw = unsafe {
+        CreateFileW(
+            pipe_w.as_ptr(),
+            client_access,
+            0,
+            &sa_client,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        )
+    };
+    if client_raw.is_null() || client_raw == INVALID_HANDLE_VALUE {
+        return Err(format!(
+            "CreateFileW(pipe client) failed: OS error {}",
+            unsafe { GetLastError() }
+        ));
+    }
+    let client = OwnedHandle(client_raw);
+
+    // Ensure the single pipe instance is connected before binding the server handle to IOCP.
+    const ERROR_PIPE_CONNECTED_WIN32: u32 = 535;
+    let conn_evt = create_manual_reset_event()?;
+    let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+    ov.hEvent = conn_evt.raw();
+    let ok = unsafe { ConnectNamedPipe(server.raw(), &mut ov) };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        if err != ERROR_PIPE_CONNECTED_WIN32 {
+            if err == windows_sys::Win32::Foundation::ERROR_IO_PENDING {
+                let mut dummy: u32 = 0;
+                if unsafe { GetOverlappedResult(server.raw(), &ov, &mut dummy, 1) } == 0 {
+                    return Err(format!(
+                        "GetOverlappedResult(ConnectNamedPipe) failed: OS error {}",
+                        unsafe { GetLastError() }
+                    ));
+                }
+            } else {
+                return Err(format!("ConnectNamedPipe failed: OS error {err}"));
+            }
+        }
+    }
+
+    Ok((server, client, pipe_name))
+}
+
 fn set_inheritable(handle: &OwnedHandle) -> Result<(), String> {
     let ok = unsafe { SetHandleInformation(handle.raw(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
     if ok == 0 {
@@ -504,88 +1760,108 @@ fn resolve_comspec(env: &HashMap<OsString, OsString>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"))
 }
 
+fn resolve_direct_launch(
+    program: &Path,
+    args: &[OsString],
+    env: &HashMap<OsString, OsString>,
+) -> Result<(PathBuf, Vec<u16>), String> {
+    let ext = program
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext == "cmd" || ext == "bat" {
+        let comspec = resolve_comspec(env);
+        let cmdline = build_cmd_batch_command_line(&comspec, program, args)?;
+        Ok((comspec, cmdline))
+    } else {
+        Ok((program.to_path_buf(), build_command_line(program, args)?))
+    }
+}
+
+fn build_cmd_raw_launch(
+    command: &str,
+    env: &HashMap<OsString, OsString>,
+) -> Result<(PathBuf, Vec<u16>), String> {
+    if command.contains(['\0', '\r', '\n']) {
+        return Err("raw cmd command contains unsupported control newline/NUL".to_string());
+    }
+    let comspec = resolve_comspec(env);
+    if has_embedded_nul(comspec.as_os_str())
+        || comspec.to_string_lossy().contains(['"', '\r', '\n'])
+    {
+        return Err("comspec path contains invalid characters".to_string());
+    }
+    let mut cmdline = String::new();
+    append_quoted_arg(&mut cmdline, comspec.as_os_str());
+    cmdline.push_str(" /d /s /c \"");
+    cmdline.push_str(command);
+    cmdline.push('"');
+    let utf16_chars = cmdline.encode_utf16().count();
+    if utf16_chars > MAX_CMD_EXE_CHARS {
+        return Err(format!(
+            "raw cmd command exceeds cmd.exe 8,191-char limit ({utf16_chars} chars)"
+        ));
+    }
+    let cmdline_w: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+    if cmdline_w.len() > MAX_WIN32_CMDLINE_UTF16 {
+        return Err(format!(
+            "raw cmd command exceeds Win32 32,767 UTF-16 limit ({} units)",
+            cmdline_w.len()
+        ));
+    }
+    Ok((comspec, cmdline_w))
+}
+
 /// Spawns an isolated Win32 process with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
 /// and a dedicated `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object.
+#[allow(dead_code)]
 pub fn spawn_isolated(
     program: &Path,
     args: &[OsString],
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
 ) -> Result<SpawnedProcess, String> {
-    let ext = program
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    let (actual_prog, cmdline_w) = if ext == "cmd" || ext == "bat" {
-        let comspec = resolve_comspec(env);
-        let cmdline = build_cmd_batch_command_line(&comspec, program, args)?;
-        (comspec, cmdline)
-    } else {
-        (program.to_path_buf(), build_command_line(program, args))
-    };
+    let (actual_prog, cmdline_w) = resolve_direct_launch(program, args, env)?;
     spawn_win32_process(&actual_prog, cmdline_w, cwd, env)
 }
 
-/// Spawns `cmd.exe /d /s /c "<raw_command>"` inside an isolated Job Object (for interactive sessions).
-pub fn spawn_shell_command(
+/// Spawns `cmd.exe /d /s /c "<raw_command>"` inside an isolated Job Object.
+#[allow(dead_code)]
+pub fn spawn_cmd_raw(
     command: &str,
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
 ) -> Result<SpawnedProcess, String> {
-    if command.contains(['\0', '\r', '\n']) {
-        return Err("raw cmd command contains unsupported control newline/NUL".to_string());
-    }
-    let comspec = resolve_comspec(env);
-    let mut cmdline = String::new();
-    append_quoted_arg(&mut cmdline, comspec.as_os_str());
-    cmdline.push_str(" /d /s /c \"");
-    cmdline.push_str(command);
-    cmdline.push('"');
-    let cmdline_w: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+    let (comspec, cmdline_w) = build_cmd_raw_launch(command, env)?;
     spawn_win32_process(&comspec, cmdline_w, cwd, env)
 }
 
-fn spawn_win32_process(
+struct ChildStdioHandles {
+    stdin_read: OwnedHandle,
+    stdout_write: OwnedHandle,
+    stderr_write: OwnedHandle,
+}
+
+fn spawn_into_job_with_stdio(
     actual_prog: &Path,
     mut cmdline_w: Vec<u16>,
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
-) -> Result<SpawnedProcess, String> {
-    let (stdin_read, stdin_write) = create_pipe_pair()?;
-    let (stdout_read, stdout_write) = create_pipe_pair()?;
-    let (stderr_read, stderr_write) = create_pipe_pair()?;
-
+    job: &OwnedHandle,
+    stdio: ChildStdioHandles,
+) -> Result<(OwnedHandle, u32), String> {
+    let ChildStdioHandles {
+        stdin_read,
+        stdout_write,
+        stderr_write,
+    } = stdio;
     set_inheritable(&stdin_read)?;
     set_inheritable(&stdout_write)?;
     set_inheritable(&stderr_write)?;
 
     let inherit_list = [stdin_read.raw(), stdout_write.raw(), stderr_write.raw()];
     let mut attr_list = AttrListBuf::new_with_handle_list(&inherit_list)?;
-
-    let job_raw = unsafe { CreateJobObjectW(null(), null()) };
-    if job_raw.is_null() {
-        return Err(format!("CreateJobObjectW failed: OS error {}", unsafe {
-            GetLastError()
-        }));
-    }
-    let job = OwnedHandle(job_raw);
-
-    let mut limit_info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-    limit_info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    let ok = unsafe {
-        SetInformationJobObject(
-            job.raw(),
-            JobObjectExtendedLimitInformation,
-            (&raw const limit_info) as *const c_void,
-            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        )
-    };
-    if ok == 0 {
-        return Err(format!("SetInformationJobObject failed: OS error {}", unsafe {
-            GetLastError()
-        }));
-    }
 
     let is_python = actual_prog
         .file_stem()
@@ -620,7 +1896,7 @@ fn spawn_win32_process(
 
     let app_w = to_wide_null(actual_prog.as_os_str());
     let cwd_w = to_wide_null(cwd.as_os_str());
-    let env_w = build_env_block(eff_env.as_ref());
+    let env_w = build_env_block_cached(eff_env.as_ref());
 
     let mut si_ex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
     si_ex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
@@ -688,6 +1964,60 @@ fn spawn_win32_process(
     }
     drop(thread_h);
 
+    Ok((process, pid))
+}
+
+fn create_kill_on_close_job() -> Result<OwnedHandle, String> {
+    let job_raw = unsafe { CreateJobObjectW(null(), null()) };
+    if job_raw.is_null() {
+        return Err(format!("CreateJobObjectW failed: OS error {}", unsafe {
+            GetLastError()
+        }));
+    }
+    let job = OwnedHandle(job_raw);
+
+    let mut limit_info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    limit_info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let ok = unsafe {
+        SetInformationJobObject(
+            job.raw(),
+            JobObjectExtendedLimitInformation,
+            (&raw const limit_info) as *const c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(format!("SetInformationJobObject failed: OS error {}", unsafe {
+            GetLastError()
+        }));
+    }
+    Ok(job)
+}
+
+#[allow(dead_code)]
+fn spawn_win32_process(
+    actual_prog: &Path,
+    cmdline_w: Vec<u16>,
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+) -> Result<SpawnedProcess, String> {
+    let (stdin_read, stdin_write) = create_pipe_pair()?;
+    let (stdout_read, stdout_write) = create_pipe_pair()?;
+    let (stderr_read, stderr_write) = create_pipe_pair()?;
+    let job = create_kill_on_close_job()?;
+    let (process, pid) = spawn_into_job_with_stdio(
+        actual_prog,
+        cmdline_w,
+        cwd,
+        env,
+        &job,
+        ChildStdioHandles {
+            stdin_read,
+            stdout_write,
+            stderr_write,
+        },
+    )?;
+
     Ok(SpawnedProcess {
         job,
         process,
@@ -698,28 +2028,919 @@ fn spawn_win32_process(
     })
 }
 
-/// Reads all bytes from a Win32 pipe handle until EOF or error.
-pub fn read_pipe_to_end(mut handle: OwnedHandle) -> Vec<u8> {
+pub(crate) type StreamChunkCb = Box<dyn FnMut(&[u8]) + Send>;
+
+/// Sink for IOCP pipe reads (`run_external` uses `Capped`, `session.rs` uses `Stream`).
+pub(crate) enum PipeSink {
+    Capped {
+        buf: Vec<u8>,
+        max_bytes: usize,
+        dropped_bytes: u64,
+        skip_utf8_trim: bool,
+    },
+    Stream(StreamChunkCb),
+}
+
+impl PipeSink {
+    pub(crate) fn capped(max_bytes: usize) -> Self {
+        Self::Capped {
+            buf: Vec::new(),
+            max_bytes,
+            dropped_bytes: 0,
+            skip_utf8_trim: false,
+        }
+    }
+
+    pub(crate) fn stream<F: FnMut(&[u8]) + Send + 'static>(f: F) -> Self {
+        Self::Stream(Box::new(f))
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        match self {
+            Self::Capped {
+                buf,
+                max_bytes,
+                dropped_bytes,
+                skip_utf8_trim,
+            } => {
+                let take = chunk.len().min(*max_bytes - buf.len());
+                buf.extend_from_slice(&chunk[..take]);
+                *dropped_bytes += (chunk.len() - take) as u64;
+                // Preserve possible binary stdout for decode_vec_smart_preserving_binary.
+                if !*skip_utf8_trim && memchr::memchr(0, chunk).is_some() {
+                    *skip_utf8_trim = true;
+                }
+            }
+            Self::Stream(cb) => cb(chunk),
+        }
+    }
+
+    pub(crate) fn take_bytes(&mut self) -> Vec<u8> {
+        match self {
+            Self::Capped {
+                buf,
+                dropped_bytes,
+                skip_utf8_trim,
+                ..
+            } => {
+                let mut out = std::mem::take(buf);
+                if *dropped_bytes != 0 && !*skip_utf8_trim {
+                    let before = out.len();
+                    trim_truncated_utf8_tail(&mut out);
+                    *dropped_bytes += (before - out.len()) as u64;
+                }
+                out
+            }
+            Self::Stream(_) => Vec::new(),
+        }
+    }
+
+    fn dropped_bytes(&self) -> u64 {
+        match self {
+            Self::Capped { dropped_bytes, .. } => *dropped_bytes,
+            Self::Stream(_) => 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChildMode {
+    OneShot,
+    Session,
+}
+
+#[derive(Default)]
+pub(crate) struct ChildHooks<'a> {
+    pub(crate) on_primary_exit: Option<&'a mut (dyn FnMut(i32) + Send)>,
+    pub(crate) on_stdout_eof: Option<&'a mut (dyn FnMut() + Send)>,
+    pub(crate) on_stderr_eof: Option<&'a mut (dyn FnMut() + Send)>,
+}
+
+impl ChildHooks<'_> {
+    fn notify_primary_exit(&mut self, code: i32) {
+        if let Some(cb) = self.on_primary_exit.as_mut() {
+            cb(code);
+        }
+    }
+
+    fn notify_pipe_eof(&mut self, is_stdout: bool) {
+        if is_stdout {
+            if let Some(cb) = self.on_stdout_eof.as_mut() {
+                cb();
+            }
+        } else if let Some(cb) = self.on_stderr_eof.as_mut() {
+            cb();
+        }
+    }
+}
+
+pub(crate) struct ChildOutcome {
+    pub(crate) exit_code: i32,
+    pub(crate) reaped_helpers: usize,
+    pub(crate) timed_out: bool,
+}
+
+struct PipeReadSlot {
+    handle: OwnedHandle,
+    overlapped: Box<OVERLAPPED>,
+    buf: Box<[u8; 16 * 1024]>,
+    pending: bool,
+    eof: bool,
+}
+
+// Safe because `overlapped` is heap-allocated and only accessed while owned by a single thread.
+unsafe impl Send for PipeReadSlot {}
+
+impl PipeReadSlot {
+    fn new(handle: OwnedHandle) -> Self {
+        Self {
+            handle,
+            overlapped: Box::new(unsafe { std::mem::zeroed() }),
+            buf: Box::new([0u8; 16 * 1024]),
+            pending: false,
+            eof: false,
+        }
+    }
+
+    fn issue_read(&mut self) -> bool {
+        if self.eof || self.pending {
+            return !self.eof;
+        }
+        unsafe {
+            std::ptr::write_bytes(self.overlapped.as_mut() as *mut OVERLAPPED, 0, 1);
+        }
+        let mut bytes_read: u32 = 0;
+        let ok = unsafe {
+            ReadFile(
+                self.handle.raw(),
+                self.buf.as_mut_ptr(),
+                self.buf.len() as u32,
+                &mut bytes_read,
+                self.overlapped.as_mut() as *mut OVERLAPPED,
+            )
+        };
+        if ok != 0 {
+            // Even when ReadFile completes synchronously, Windows still posts a completion packet
+            // to the bound IOCP (since FILE_SKIP_COMPLETION_PORT_ON_SUCCESS is not set).
+            self.pending = true;
+            true
+        } else {
+            let err = unsafe { GetLastError() };
+            if err == windows_sys::Win32::Foundation::ERROR_IO_PENDING {
+                self.pending = true;
+                true
+            } else {
+                self.eof = true;
+                false
+            }
+        }
+    }
+
+    fn cancel_io(&mut self) {
+        if self.pending && self.handle.is_valid() {
+            unsafe {
+                CancelIoEx(self.handle.raw(), self.overlapped.as_mut() as *mut OVERLAPPED);
+            }
+        }
+    }
+}
+
+impl Drop for PipeReadSlot {
+    fn drop(&mut self) {
+        if self.pending && self.handle.is_valid() {
+            unsafe {
+                CancelIoEx(self.handle.raw(), self.overlapped.as_mut() as *mut OVERLAPPED);
+                let mut transferred: u32 = 0;
+                GetOverlappedResult(
+                    self.handle.raw(),
+                    self.overlapped.as_mut() as *const OVERLAPPED,
+                    &mut transferred,
+                    1,
+                );
+            }
+            self.pending = false;
+            self.eof = true;
+        }
+    }
+}
+
+struct AbortWaitCtx {
+    iocp: HANDLE,
+}
+
+unsafe impl Send for AbortWaitCtx {}
+unsafe impl Sync for AbortWaitCtx {}
+
+unsafe extern "system" fn abort_wait_callback(ctx: *mut c_void, _timed_out: bool) {
+    if !ctx.is_null() {
+        let c = &*(ctx as *const AbortWaitCtx);
+        if !c.iocp.is_null() && c.iocp != INVALID_HANDLE_VALUE {
+            PostQueuedCompletionStatus(c.iocp, 0, IOCP_KEY_ABORT, null());
+        }
+    }
+}
+
+struct AbortWaitGuard {
+    wait_handle: HANDLE,
+    _ctx: Box<AbortWaitCtx>,
+}
+
+impl AbortWaitGuard {
+    fn register(event: &OwnedHandle, iocp: &OwnedHandle) -> Option<Self> {
+        if !event.is_valid() || !iocp.is_valid() {
+            return None;
+        }
+        let ctx = Box::new(AbortWaitCtx { iocp: iocp.raw() });
+        let ctx_ptr = (&*ctx) as *const AbortWaitCtx as *const c_void;
+        let mut wait_handle: HANDLE = null_mut();
+        let ok = unsafe {
+            RegisterWaitForSingleObject(
+                &mut wait_handle,
+                event.raw(),
+                Some(abort_wait_callback),
+                ctx_ptr,
+                INFINITE,
+                WT_EXECUTEONLYONCE,
+            )
+        };
+        if ok == 0 || wait_handle.is_null() {
+            return None;
+        }
+        Some(Self {
+            wait_handle,
+            _ctx: ctx,
+        })
+    }
+}
+
+impl Drop for AbortWaitGuard {
+    fn drop(&mut self) {
+        if !self.wait_handle.is_null() {
+            unsafe {
+                // Wait for any in-flight threadpool callback before `_ctx` or `iocp` can be freed.
+                UnregisterWaitEx(self.wait_handle, INVALID_HANDLE_VALUE);
+            }
+            self.wait_handle = null_mut();
+        }
+    }
+}
+
+/// Unified overlapped named-pipe + Job-IOCP child process driver used by `run_external` and `session.rs`.
+pub(crate) struct ManagedChild {
+    stdout_slot: Option<PipeReadSlot>,
+    stderr_slot: Option<PipeReadSlot>,
+    stdin_write: Option<OwnedHandle>,
+    process: OwnedHandle,
+    job: Arc<OwnedHandle>,
+    iocp: OwnedHandle,
+    pid: u32,
+}
+
+impl ManagedChild {
+    pub(crate) fn spawn(
+        program: &Path,
+        args: &[OsString],
+        cwd: &Path,
+        env: &HashMap<OsString, OsString>,
+        mode: ChildMode,
+    ) -> Result<Self, String> {
+        let (actual_prog, cmdline_w) = resolve_direct_launch(program, args, env)?;
+        Self::spawn_inner(&actual_prog, cmdline_w, cwd, env, mode)
+    }
+
+    pub(crate) fn spawn_cmd_raw(
+        command: &str,
+        cwd: &Path,
+        env: &HashMap<OsString, OsString>,
+    ) -> Result<Self, String> {
+        let (comspec, cmdline_w) = build_cmd_raw_launch(command, env)?;
+        Self::spawn_inner(&comspec, cmdline_w, cwd, env, ChildMode::Session)
+    }
+
+    fn spawn_inner(
+        actual_prog: &Path,
+        cmdline_w: Vec<u16>,
+        cwd: &Path,
+        env: &HashMap<OsString, OsString>,
+        mode: ChildMode,
+    ) -> Result<Self, String> {
+        let iocp_raw = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) };
+        if iocp_raw.is_null() {
+            return Err(format!(
+                "CreateIoCompletionPort failed: OS error {}",
+                unsafe { GetLastError() }
+            ));
+        }
+        let iocp = OwnedHandle(iocp_raw);
+
+        let job = Arc::new(create_kill_on_close_job()?);
+        let assoc = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+            CompletionKey: IOCP_KEY_JOB as *mut c_void,
+            CompletionPort: iocp.raw(),
+        };
+        let assoc_ok = unsafe {
+            SetInformationJobObject(
+                job.raw(),
+                JobObjectAssociateCompletionPortInformation,
+                (&raw const assoc) as *const c_void,
+                std::mem::size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>() as u32,
+            )
+        };
+        if assoc_ok == 0 {
+            return Err(format!(
+                "SetInformationJobObject(AssociateCompletionPort) failed: OS error {}",
+                unsafe { GetLastError() }
+            ));
+        }
+
+        // Session writes use their own completion event. Only output pipes join the IOCP.
+        let (stdin_read, stdin_write) = match mode {
+            ChildMode::OneShot => create_pipe_pair()?,
+            ChildMode::Session => {
+                let (write, read, _) = create_overlapped_pipe_pair(PipeDirection::Outbound)?;
+                (read, write)
+            }
+        };
+        let (stdout_read, stdout_write, _) = create_overlapped_pipe_pair(PipeDirection::Inbound)?;
+        let (stderr_read, stderr_write, _) = create_overlapped_pipe_pair(PipeDirection::Inbound)?;
+
+        if unsafe { CreateIoCompletionPort(stdout_read.raw(), iocp.raw(), IOCP_KEY_STDOUT, 0) }
+            .is_null()
+        {
+            return Err(format!(
+                "CreateIoCompletionPort(stdout) failed: OS error {}",
+                unsafe { GetLastError() }
+            ));
+        }
+        if unsafe { CreateIoCompletionPort(stderr_read.raw(), iocp.raw(), IOCP_KEY_STDERR, 0) }
+            .is_null()
+        {
+            return Err(format!(
+                "CreateIoCompletionPort(stderr) failed: OS error {}",
+                unsafe { GetLastError() }
+            ));
+        }
+
+        let (process, pid) = spawn_into_job_with_stdio(
+            actual_prog,
+            cmdline_w,
+            cwd,
+            env,
+            &job,
+            ChildStdioHandles {
+                stdin_read,
+                stdout_write,
+                stderr_write,
+            },
+        )?;
+
+        Ok(Self {
+            stdout_slot: Some(PipeReadSlot::new(stdout_read)),
+            stderr_slot: Some(PipeReadSlot::new(stderr_read)),
+            stdin_write: Some(stdin_write),
+            process,
+            job,
+            iocp,
+            pid,
+        })
+    }
+
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub(crate) fn job(&self) -> &Arc<OwnedHandle> {
+        &self.job
+    }
+
+    pub(crate) fn take_stdin_write(&mut self) -> Option<OwnedHandle> {
+        self.stdin_write.take()
+    }
+
+    pub(crate) fn drive(
+        &mut self,
+        mode: ChildMode,
+        stdout_sink: &mut PipeSink,
+        stderr_sink: &mut PipeSink,
+        deadline: Option<Instant>,
+        abort: (&AtomicBool, Option<&OwnedHandle>),
+        mut hooks: ChildHooks<'_>,
+    ) -> ChildOutcome {
+        let (abort_flag, abort_event) = abort;
+        let mut stdout_slot = self.stdout_slot.take().expect("stdout_slot");
+        let mut stderr_slot = self.stderr_slot.take().expect("stderr_slot");
+
+        if abort_flag.load(Ordering::Acquire) || deadline.is_some_and(|dl| Instant::now() >= dl) {
+            unsafe {
+                TerminateJobObject(self.job.raw(), 124);
+                TerminateProcess(self.process.raw(), 124);
+            }
+            drop(stdout_slot);
+            drop(stderr_slot);
+            return ChildOutcome {
+                exit_code: 124,
+                reaped_helpers: 0,
+                timed_out: true,
+            };
+        }
+
+        let _abort_guard = abort_event.and_then(|ev| AbortWaitGuard::register(ev, &self.iocp));
+
+        if !stdout_slot.issue_read() {
+            hooks.notify_pipe_eof(true);
+        }
+        if !stderr_slot.issue_read() {
+            hooks.notify_pipe_eof(false);
+        }
+
+        let mut primary_exited = false;
+        let mut primary_exit_code: Option<i32> = None;
+        let mut job_zero = false;
+        let mut helper_pids: HashSet<u32> = HashSet::new();
+        let mut reaped_helpers = 0usize;
+        let mut reaped_done = false;
+        let mut timed_out = false;
+        let mut reap_deadline: Option<Instant> = None;
+        let mut zero_fallback_deadline: Option<Instant> = None;
+
+        loop {
+            let pipes_done = stdout_slot.eof && stderr_slot.eof;
+            let proc_done = match mode {
+                ChildMode::OneShot => job_zero,
+                ChildMode::Session => job_zero || (primary_exited && pipes_done),
+            };
+            if pipes_done && proc_done {
+                break;
+            }
+
+            if abort_flag.load(Ordering::Acquire)
+                || deadline.is_some_and(|dl| Instant::now() >= dl)
+            {
+                timed_out = true;
+                break;
+            }
+
+            if mode == ChildMode::OneShot && primary_exited && !job_zero && !reaped_done {
+                if !helper_pids.is_empty() {
+                    let should_reap = pipes_done
+                        || reap_deadline.is_some_and(|rdl| Instant::now() >= rdl);
+                    if should_reap {
+                        reaped_helpers = count_non_console_helpers(&helper_pids);
+                        reaped_done = true;
+                        reap_deadline = None;
+                        unsafe {
+                            TerminateJobObject(self.job.raw(), 1);
+                        }
+                    } else if reap_deadline.is_none() {
+                        reap_deadline = Some(Instant::now() + Duration::from_millis(10));
+                    }
+                } else if zero_fallback_deadline.is_some_and(|zdl| Instant::now() >= zdl) {
+                    reaped_done = true;
+                    zero_fallback_deadline = None;
+                    unsafe {
+                        TerminateJobObject(self.job.raw(), 1);
+                    }
+                } else if zero_fallback_deadline.is_none() {
+                    zero_fallback_deadline = Some(Instant::now() + Duration::from_millis(50));
+                }
+            }
+
+            let next_dl = [deadline, reap_deadline, zero_fallback_deadline]
+                .into_iter()
+                .flatten()
+                .min();
+            let wait_ms = match next_dl {
+                Some(dl) => compute_wait_ms(Some(dl), Instant::now()),
+                None if _abort_guard.is_some() => INFINITE,
+                None => 50,
+            };
+
+            let mut bytes_transferred: u32 = 0;
+            let mut completion_key: usize = 0;
+            let mut lp_overlapped: *mut OVERLAPPED = null_mut();
+            let ok = unsafe {
+                GetQueuedCompletionStatus(
+                    self.iocp.raw(),
+                    &mut bytes_transferred,
+                    &mut completion_key,
+                    &mut lp_overlapped,
+                    wait_ms,
+                )
+            };
+
+            if ok == 0 && lp_overlapped.is_null() {
+                let err = unsafe { GetLastError() };
+                if err == WAIT_TIMEOUT_WIN32 {
+                    continue;
+                }
+                break;
+            }
+
+            match completion_key {
+                IOCP_KEY_ABORT => {
+                    timed_out = true;
+                    break;
+                }
+                IOCP_KEY_JOB => {
+                    let msg = bytes_transferred;
+                    let msg_pid = (lp_overlapped as usize) as u32;
+                    match msg {
+                        JOB_OBJECT_MSG_NEW_PROCESS => {
+                            if msg_pid != 0 && msg_pid != self.pid {
+                                helper_pids.insert(msg_pid);
+                            }
+                        }
+                        JOB_OBJECT_MSG_EXIT_PROCESS | JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS => {
+                            if msg_pid == self.pid {
+                                if !primary_exited {
+                                    primary_exited = true;
+                                    let code = read_primary_exit_code(&self.process);
+                                    primary_exit_code = Some(code);
+                                    hooks.notify_primary_exit(code);
+                                }
+                            } else {
+                                helper_pids.remove(&msg_pid);
+                            }
+                        }
+                        JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO => {
+                            job_zero = true;
+                            helper_pids.clear();
+                            reap_deadline = None;
+                            zero_fallback_deadline = None;
+                            if !primary_exited {
+                                primary_exited = true;
+                                let code = read_primary_exit_code(&self.process);
+                                primary_exit_code = Some(code);
+                                hooks.notify_primary_exit(code);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                IOCP_KEY_STDOUT | IOCP_KEY_STDERR => {
+                    let is_stdout = completion_key == IOCP_KEY_STDOUT;
+                    let (slot, sink) = if is_stdout {
+                        (&mut stdout_slot, &mut *stdout_sink)
+                    } else {
+                        (&mut stderr_slot, &mut *stderr_sink)
+                    };
+                    handle_pipe_packet(ok, bytes_transferred, is_stdout, slot, sink, &mut hooks, true);
+                }
+                _ => {}
+            }
+        }
+
+        if timed_out {
+            if !reaped_done {
+                reaped_helpers = count_non_console_helpers(&helper_pids);
+            }
+            unsafe {
+                TerminateJobObject(self.job.raw(), 124);
+                TerminateProcess(self.process.raw(), 124);
+            }
+            stdout_slot.cancel_io();
+            stderr_slot.cancel_io();
+
+            // Bounded drain of cancelled/in-flight completions so OVERLAPPED buffers retire cleanly.
+            let drain_dl = Instant::now() + Duration::from_millis(50);
+            while stdout_slot.pending || stderr_slot.pending {
+                let now = Instant::now();
+                if now >= drain_dl {
+                    break;
+                }
+                let mut bytes_transferred: u32 = 0;
+                let mut completion_key: usize = 0;
+                let mut lp_overlapped: *mut OVERLAPPED = null_mut();
+                let ok = unsafe {
+                    GetQueuedCompletionStatus(
+                        self.iocp.raw(),
+                        &mut bytes_transferred,
+                        &mut completion_key,
+                        &mut lp_overlapped,
+                        compute_wait_ms(Some(drain_dl), now),
+                    )
+                };
+                if ok == 0 && lp_overlapped.is_null() {
+                    break;
+                }
+                if completion_key == IOCP_KEY_STDOUT || completion_key == IOCP_KEY_STDERR {
+                    let is_stdout = completion_key == IOCP_KEY_STDOUT;
+                    let (slot, sink) = if is_stdout {
+                        (&mut stdout_slot, &mut *stdout_sink)
+                    } else {
+                        (&mut stderr_slot, &mut *stderr_sink)
+                    };
+                    handle_pipe_packet(ok, bytes_transferred, is_stdout, slot, sink, &mut hooks, false);
+                }
+            }
+        }
+
+        drop(_abort_guard);
+        drop(stdout_slot);
+        drop(stderr_slot);
+
+        let exit_code = if timed_out {
+            124
+        } else {
+            primary_exit_code.unwrap_or_else(|| read_primary_exit_code(&self.process))
+        };
+
+        ChildOutcome {
+            exit_code,
+            reaped_helpers,
+            timed_out,
+        }
+    }
+}
+
+fn handle_pipe_packet(
+    ok: i32,
+    bytes_transferred: u32,
+    is_stdout: bool,
+    slot: &mut PipeReadSlot,
+    sink: &mut PipeSink,
+    hooks: &mut ChildHooks<'_>,
+    reissue: bool,
+) {
+    slot.pending = false;
+    if ok != 0 {
+        if bytes_transferred == 0 {
+            slot.eof = true;
+            hooks.notify_pipe_eof(is_stdout);
+        } else {
+            let n = (bytes_transferred as usize).min(slot.buf.len());
+            sink.push(&slot.buf[..n]);
+            if reissue {
+                if !slot.issue_read() {
+                    hooks.notify_pipe_eof(is_stdout);
+                }
+            } else {
+                slot.eof = true;
+                hooks.notify_pipe_eof(is_stdout);
+            }
+        }
+    } else {
+        if bytes_transferred > 0 {
+            let n = (bytes_transferred as usize).min(slot.buf.len());
+            sink.push(&slot.buf[..n]);
+        }
+        slot.eof = true;
+        hooks.notify_pipe_eof(is_stdout);
+    }
+}
+
+fn read_primary_exit_code(process: &OwnedHandle) -> i32 {
+    if !process.is_valid() {
+        return 1;
+    }
+    unsafe {
+        // Ensure kernel process object teardown has finalized exit code (avoids STILL_ACTIVE race).
+        WaitForSingleObject(process.raw(), 50);
+        let mut raw_code: u32 = 1;
+        GetExitCodeProcess(process.raw(), &mut raw_code);
+        raw_code as i32
+    }
+}
+
+fn is_ignored_or_exited_helper_pid(pid: u32) -> bool {
+    let h_raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h_raw.is_null() {
+        // When a short-lived helper (e.g. conhost.exe) finishes tearing down before its
+        // JOB_OBJECT_MSG_EXIT_PROCESS packet is popped from the IOCP, OpenProcess fails with
+        // ERROR_INVALID_PARAMETER because the PID no longer exists.
+        return unsafe { GetLastError() } == ERROR_INVALID_PARAMETER;
+    }
+    let proc_h = OwnedHandle(h_raw);
+    let mut exit_code: u32 = 0;
+    if unsafe { GetExitCodeProcess(proc_h.raw(), &mut exit_code) } == 0
+        || exit_code != STILL_ACTIVE as u32
+    {
+        return true; // Already exited; don't count as a surviving helper.
+    }
+    let mut img_buf = [0u16; 1024];
+    let mut img_len = img_buf.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(proc_h.raw(), 0, img_buf.as_mut_ptr(), &mut img_len) }
+        != 0
+    {
+        let full = OsString::from_wide(&img_buf[..img_len as usize]);
+        let base = Path::new(&full)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_ascii_lowercase())
+            .unwrap_or_default();
+        if base == "conhost.exe" || base == "openconsole.exe" {
+            return true;
+        }
+    } else if unsafe { GetExitCodeProcess(proc_h.raw(), &mut exit_code) } == 0
+        || exit_code != STILL_ACTIVE as u32
+    {
+        return true; // Exited between the first check and image-name query.
+    }
+    false
+}
+
+fn count_non_console_helpers(helper_pids: &HashSet<u32>) -> usize {
+    helper_pids
+        .iter()
+        .filter(|&&pid| !is_ignored_or_exited_helper_pid(pid))
+        .count()
+}
+
+/// Reads bytes from a Win32 pipe handle up to `MAX_PIPE_CAPTURE_BYTES`, draining any excess until EOF.
+#[allow(dead_code)]
+pub fn read_pipe_to_end(handle: OwnedHandle) -> Vec<u8> {
+    read_pipe_to_end_with_cap(handle, MAX_PIPE_CAPTURE_BYTES)
+}
+
+fn read_pipe_to_end_with_cap(handle: OwnedHandle, max_bytes: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut buf = [0u8; 16 * 1024];
-    while let Some(count) = read_pipe(&mut handle, &mut buf) {
-        out.extend_from_slice(&buf[..count]);
+    loop {
+        let mut read_bytes: u32 = 0;
+        let ok = unsafe {
+            ReadFile(
+                handle.raw(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut read_bytes,
+                null_mut(),
+            )
+        };
+        if ok == 0 || read_bytes == 0 {
+            break;
+        }
+        let n = read_bytes as usize;
+        if out.len() < max_bytes {
+            let take = n.min(max_bytes - out.len());
+            out.extend_from_slice(&buf[..take]);
+        }
+        // Keep draining excess bytes until EOF so the child process does not block on WriteFile.
     }
     out
 }
 
-pub fn read_pipe(handle: &mut OwnedHandle, buf: &mut [u8]) -> Option<usize> {
-    let mut read_bytes = 0;
-    let ok = unsafe {
-        ReadFile(
-            handle.raw(),
-            buf.as_mut_ptr(),
-            buf.len() as u32,
-            &mut read_bytes,
-            null_mut(),
-        )
-    };
-    (ok != 0 && read_bytes != 0).then_some(read_bytes as usize)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteAbortReason {
+    TimedOut,
+    Cancelled,
+    Shutdown,
+    Io,
+}
+
+#[derive(Debug)]
+pub struct OverlappedWriteError {
+    pub bytes_written: usize,
+    pub reason: WriteAbortReason,
+    pub message: String,
+    pub delivery_uncertain: bool,
+}
+
+fn wait_for_write(
+    events: &[HANDLE],
+    started: Instant,
+    stall_timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Option<WriteAbortReason> {
+    loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Some(WriteAbortReason::Cancelled);
+        }
+        let remaining = stall_timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Some(WriteAbortReason::TimedOut);
+        }
+        let wait_ms = remaining.as_millis().clamp(1, 25) as u32;
+        match unsafe { WaitForMultipleObjects(events.len() as u32, events.as_ptr(), 0, wait_ms) } {
+            0 => return None,
+            1 => return Some(WriteAbortReason::Shutdown),
+            WAIT_TIMEOUT_WIN32 => continue,
+            _ => return Some(WriteAbortReason::Io),
+        }
+    }
+}
+
+/// Writes to an overlapped session pipe. Each completed chunk renews the stall budget.
+pub fn write_all_handle_overlapped_timeout(
+    handle: &OwnedHandle,
+    data: &[u8],
+    stall_timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    shutdown_event: Option<&OwnedHandle>,
+) -> Result<(), OverlappedWriteError> {
+    let io_event = create_manual_reset_event().map_err(|message| OverlappedWriteError {
+        bytes_written: 0,
+        reason: WriteAbortReason::Io,
+        message,
+        delivery_uncertain: false,
+    })?;
+    let events = [
+        io_event.raw(),
+        shutdown_event.map_or(null_mut(), OwnedHandle::raw),
+    ];
+    let events = &events[..1 + usize::from(shutdown_event.is_some())];
+    let mut written = 0;
+    while written < data.len() {
+        let failure = |reason, message| OverlappedWriteError {
+            bytes_written: written,
+            reason,
+            message,
+            delivery_uncertain: false,
+        };
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(failure(
+                WriteAbortReason::Cancelled,
+                "write cancelled".into(),
+            ));
+        }
+        if shutdown_event.is_some_and(|event| unsafe { WaitForSingleObject(event.raw(), 0) } == 0) {
+            return Err(failure(
+                WriteAbortReason::Shutdown,
+                "session shutting down".into(),
+            ));
+        }
+        if unsafe { ResetEvent(io_event.raw()) } == 0 {
+            return Err(failure(
+                WriteAbortReason::Io,
+                format!("ResetEvent failed: {}", std::io::Error::last_os_error()),
+            ));
+        }
+
+        let chunk = &data[written..];
+        let mut ov = OVERLAPPED {
+            hEvent: io_event.raw(),
+            ..Default::default()
+        };
+        let started = Instant::now();
+        // The stack slot, event and borrowed bytes stay live and unmoved until the
+        // single GetOverlappedResult below, including on every wait failure.
+        let ok = unsafe {
+            WriteFile(
+                handle.raw(),
+                chunk.as_ptr(),
+                chunk.len().min(8192) as u32,
+                null_mut(),
+                &mut ov,
+            )
+        };
+        let abort = if ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err != ERROR_IO_PENDING {
+                return Err(failure(
+                    WriteAbortReason::Io,
+                    format!("WriteFile failed: OS error {err}"),
+                ));
+            }
+            wait_for_write(events, started, stall_timeout, cancel)
+        } else {
+            None
+        };
+        if abort.is_some() {
+            // Cancellation may lose a race to completion. Always drain the request
+            // before returning or reusing the buffer, even if CancelIoEx fails.
+            unsafe { CancelIoEx(handle.raw(), &ov) };
+        }
+        let mut partial = 0;
+        let completed = unsafe { GetOverlappedResult(handle.raw(), &ov, &mut partial, 1) } != 0;
+        let error = if completed {
+            0
+        } else {
+            unsafe { GetLastError() }
+        };
+        written += partial as usize;
+        if let Some(reason) = abort {
+            let message = match reason {
+                WriteAbortReason::TimedOut => format!(
+                    "write timed out after {}ms without progress",
+                    stall_timeout.as_millis()
+                ),
+                WriteAbortReason::Cancelled => "write cancelled".into(),
+                WriteAbortReason::Shutdown => "session shutting down".into(),
+                WriteAbortReason::Io => "waiting for stdin failed".into(),
+            };
+            return Err(OverlappedWriteError {
+                bytes_written: written,
+                reason,
+                message,
+                delivery_uncertain: !completed && error != ERROR_OPERATION_ABORTED,
+            });
+        }
+        if !completed || partial == 0 {
+            return Err(OverlappedWriteError {
+                bytes_written: written,
+                reason: WriteAbortReason::Io,
+                message: if completed {
+                    "WriteFile wrote 0 bytes".into()
+                } else {
+                    format!("GetOverlappedResult failed: OS error {error}")
+                },
+                delivery_uncertain: !completed,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Writes bytes to a Win32 pipe handle.
@@ -749,84 +2970,8 @@ pub fn write_all_handle(handle: &OwnedHandle, mut data: &[u8]) -> Result<(), Str
     Ok(())
 }
 
-/// Counts surviving user helper processes inside the Job Object whose PID != `primary_pid`
-/// (excluding processes that have already exited and Windows console hosts like `conhost.exe`).
-fn count_surviving_helpers(job: &OwnedHandle, primary_pid: u32) -> usize {
-    let mut cap = 64usize;
-    let mut buf: Vec<usize>;
-    loop {
-        let buf_bytes = std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()
-            + cap * std::mem::size_of::<usize>();
-        let words = buf_bytes.div_ceil(std::mem::size_of::<usize>());
-        buf = vec![0usize; words];
-        let mut returned: u32 = 0;
-        let ok = unsafe {
-            QueryInformationJobObject(
-                job.raw(),
-                JobObjectBasicProcessIdList,
-                buf.as_mut_ptr() as *mut c_void,
-                (words * std::mem::size_of::<usize>()) as u32,
-                &mut returned,
-            )
-        };
-        if ok != 0 {
-            break;
-        }
-        let err = unsafe { GetLastError() };
-        if err == ERROR_MORE_DATA && cap < 8192 {
-            cap *= 2;
-            continue;
-        }
-        return 0;
-    }
-
-    let total_bytes = buf.len() * std::mem::size_of::<usize>();
-    if total_bytes < std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() {
-        return 0;
-    }
-    let header_ptr = buf.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST;
-    let count = unsafe { std::ptr::read_unaligned(std::ptr::addr_of!((*header_ptr).NumberOfProcessIdsInList)) } as usize;
-    let list_base = unsafe { std::ptr::addr_of!((*header_ptr).ProcessIdList) as usize };
-    let buf_end = (buf.as_ptr() as usize) + total_bytes;
-    let max_entries = buf_end.saturating_sub(list_base) / std::mem::size_of::<usize>();
-    let safe_count = count.min(max_entries);
-    let pids_ptr = list_base as *const usize;
-    let mut helpers = 0usize;
-    for idx in 0..safe_count {
-        let pid = unsafe { std::ptr::read_unaligned(pids_ptr.add(idx)) };
-        if pid == 0 || pid == primary_pid as usize {
-            continue;
-        }
-        let h_raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32) };
-        if h_raw.is_null() {
-            continue;
-        }
-        let proc_h = OwnedHandle(h_raw);
-        let mut exit_code: u32 = 0;
-        let got_code = unsafe { GetExitCodeProcess(proc_h.raw(), &mut exit_code) };
-        if got_code == 0 || exit_code != STILL_ACTIVE as u32 {
-            continue;
-        }
-        let mut img_buf = [0u16; 260];
-        let mut img_len = img_buf.len() as u32;
-        if unsafe { QueryFullProcessImageNameW(proc_h.raw(), 0, img_buf.as_mut_ptr(), &mut img_len) } != 0 {
-            let full = OsString::from_wide(&img_buf[..img_len as usize]);
-            let base = Path::new(&full)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.to_ascii_lowercase())
-                .unwrap_or_default();
-            if base == "conhost.exe" || base == "openconsole.exe" {
-                continue;
-            }
-        }
-        helpers += 1;
-    }
-    helpers
-}
-
-/// Runs an external Windows executable with strict pipe isolation, a Job Object,
-/// and the 150ms anti-hang orphan-pipe watchdog.
+/// Runs an external Windows executable with overlapped named-pipe isolation, a Job-associated IOCP,
+/// and deterministic `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO` draining.
 #[allow(clippy::too_many_arguments)]
 pub fn run_external<R: Read + Send + 'static>(
     program: &Path,
@@ -838,44 +2983,45 @@ pub fn run_external<R: Read + Send + 'static>(
     abort_flag: &AtomicBool,
     abort_event: Option<&OwnedHandle>,
 ) -> Result<ExternalResult, String> {
+    run_external_with_cap(
+        program,
+        args,
+        cwd,
+        env,
+        stdin_reader,
+        deadline,
+        abort_flag,
+        abort_event,
+        MAX_PIPE_CAPTURE_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_external_with_cap<R: Read + Send + 'static>(
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    stdin_reader: Option<R>,
+    deadline: Option<Instant>,
+    abort_flag: &AtomicBool,
+    abort_event: Option<&OwnedHandle>,
+    max_pipe_bytes: usize,
+) -> Result<ExternalResult, String> {
     if abort_flag.load(Ordering::Relaxed) || deadline.is_some_and(|dl| Instant::now() >= dl) {
         return Ok(ExternalResult {
             stdout: Vec::new(),
             stderr: Vec::new(),
+            truncated_stdout_bytes: 0,
+            truncated_stderr_bytes: 0,
             exit_code: 124,
             reaped_helpers: 0,
             timed_out: true,
         });
     }
-    let mut spawned = spawn_isolated(program, args, cwd, env)?;
 
-    let eof_state = Arc::new((Mutex::new((false, false)), Condvar::new()));
-
-    let stdout_handle = spawned.stdout_read.take().expect("stdout_read");
-    let stderr_handle = spawned.stderr_read.take().expect("stderr_read");
-    let stdin_handle = spawned.stdin_write.take().expect("stdin_write");
-
-    let eof_out = eof_state.clone();
-    let stdout_thread = thread::spawn(move || {
-        let data = read_pipe_to_end(stdout_handle);
-        let (lock, cvar) = &*eof_out;
-        if let Ok(mut guard) = lock.lock() {
-            guard.0 = true;
-            cvar.notify_all();
-        }
-        data
-    });
-
-    let eof_err = eof_state.clone();
-    let stderr_thread = thread::spawn(move || {
-        let data = read_pipe_to_end(stderr_handle);
-        let (lock, cvar) = &*eof_err;
-        if let Ok(mut guard) = lock.lock() {
-            guard.1 = true;
-            cvar.notify_all();
-        }
-        data
-    });
+    let mut child = ManagedChild::spawn(program, args, cwd, env, ChildMode::OneShot)?;
+    let stdin_handle = child.take_stdin_write().expect("stdin_write");
 
     let stdin_thread = match stdin_reader {
         Some(mut reader) => Some(thread::spawn(move || {
@@ -898,92 +3044,30 @@ pub fn run_external<R: Read + Send + 'static>(
         }
     };
 
-    // Wait for primary PID exit, deadline, or abort event with zero polling.
-    let mut timed_out = false;
-    let wait_ms = compute_wait_ms(deadline, Instant::now());
+    let mut stdout_sink = PipeSink::capped(max_pipe_bytes);
+    let mut stderr_sink = PipeSink::capped(max_pipe_bytes);
+    let outcome = child.drive(
+        ChildMode::OneShot,
+        &mut stdout_sink,
+        &mut stderr_sink,
+        deadline,
+        (abort_flag, abort_event),
+        ChildHooks::default(),
+    );
 
-    if wait_ms == 0 || abort_flag.load(Ordering::Relaxed) {
-        timed_out = true;
-    } else if let Some(ev) = abort_event.filter(|h| h.is_valid()) {
-        let handles = [spawned.process.raw(), ev.raw()];
-        let status = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, wait_ms) };
-        if status == WAIT_TIMEOUT_WIN32 || status == WAIT_OBJECT_0 + 1 {
-            timed_out = true;
-        } else if status == WAIT_FAILED || abort_flag.load(Ordering::Relaxed) {
-            timed_out = abort_flag.load(Ordering::Relaxed);
-        }
-    } else {
-        let status = unsafe { WaitForSingleObject(spawned.process.raw(), wait_ms) };
-        if status == WAIT_TIMEOUT_WIN32 || (status != WAIT_OBJECT_0 && abort_flag.load(Ordering::Relaxed)) {
-            timed_out = true;
-        }
-    }
-
-    let mut reaped_helpers = 0usize;
-    let exit_code: i32;
-
-    if timed_out {
-        reaped_helpers = count_surviving_helpers(&spawned.job, spawned.pid);
-        unsafe {
-            TerminateJobObject(spawned.job.raw(), 124);
-            TerminateProcess(spawned.process.raw(), 124);
-        }
-        exit_code = 124;
-    } else {
-        let mut raw_code: u32 = 1;
-        unsafe {
-            GetExitCodeProcess(spawned.process.raw(), &mut raw_code);
-        }
-        exit_code = raw_code as i32;
-
-        // Wait up to 150ms for both stdout and stderr pipes to hit EOF cleanly.
-        let (lock, cvar) = &*eof_state;
-        let mut guard = lock.lock().unwrap();
-        let drain_deadline = Instant::now() + Duration::from_millis(ORPHAN_DRAIN_MS);
-        while !(guard.0 && guard.1) {
-            let now = Instant::now();
-            if now >= drain_deadline {
-                break;
-            }
-            let (new_guard, wait_res) = cvar
-                .wait_timeout(guard, drain_deadline.duration_since(now))
-                .unwrap();
-            guard = new_guard;
-            if wait_res.timed_out() {
-                break;
-            }
-        }
-        let pipes_closed = guard.0 && guard.1;
-        drop(guard);
-
-        let surviving = count_surviving_helpers(&spawned.job, spawned.pid);
-        if !pipes_closed || surviving > 0 {
-            reaped_helpers = if !pipes_closed {
-                surviving.max(1)
-            } else {
-                surviving
-            };
-            unsafe {
-                TerminateJobObject(spawned.job.raw(), 1);
-            }
-        }
-    }
-
-    // Dropping job triggers JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE and closes any remaining child handles.
-    drop(spawned.job);
-    drop(spawned.process);
-
-    let stdout = stdout_thread.join().unwrap_or_default();
-    let stderr = stderr_thread.join().unwrap_or_default();
+    // Dropping child triggers JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE and closes any remaining handles.
+    drop(child);
     // Detach stdin_thread so an unclosed upstream pipe never deadlocks after child exit/timeout.
     drop(stdin_thread);
 
     Ok(ExternalResult {
-        stdout,
-        stderr,
-        exit_code,
-        reaped_helpers,
-        timed_out,
+        stdout: stdout_sink.take_bytes(),
+        stderr: stderr_sink.take_bytes(),
+        truncated_stdout_bytes: stdout_sink.dropped_bytes(),
+        truncated_stderr_bytes: stderr_sink.dropped_bytes(),
+        exit_code: outcome.exit_code,
+        reaped_helpers: outcome.reaped_helpers,
+        timed_out: outcome.timed_out,
     })
 }
 
@@ -1033,8 +3117,9 @@ pub fn terminate_job(job: &OwnedHandle, exit_code: u32) {
     }
 }
 
-/// Waits indefinitely on a process handle and returns its exit code (used by `session.rs`).
-pub fn wait_process_exit(process: OwnedHandle) -> i32 {
+/// Waits indefinitely on a process handle and returns its exit code (compat helper).
+#[allow(dead_code)]
+pub fn wait_process_exit(process: &OwnedHandle) -> i32 {
     if !process.is_valid() {
         return 1;
     }
@@ -1121,5 +3206,512 @@ mod tests {
         assert_eq!(compute_wait_ms(Some(sub_ms), now), 1);
         assert_eq!(compute_wait_ms(Some(now), now), 0);
         assert_eq!(compute_wait_ms(None, now), INFINITE);
+    }
+
+    #[test]
+    fn cmd_batch_blocks_cross_arg_batbadbut_neutralizes_percent_and_enforces_bounds() {
+        let comspec = Path::new(r"C:\Windows\System32\cmd.exe");
+        let script = Path::new(r"C:\tools\demo.cmd");
+
+        // Cross-argument BatBadBut: arg1 ends with `"`, arg2 starts with `&`.
+        let cross_arg = vec![OsString::from("foo\""), OsString::from("&calc.exe")];
+        assert!(build_cmd_batch_command_line(comspec, script, &cross_arg).is_err());
+
+        // Embedded NUL rejected in both batch and regular command lines.
+        let mut nul_os = OsString::from("abc");
+        nul_os.push("\0def");
+        assert!(build_cmd_batch_command_line(comspec, script, std::slice::from_ref(&nul_os)).is_err());
+        assert!(build_command_line(Path::new(r"C:\Windows\System32\cmd.exe"), &[nul_os]).is_err());
+
+        // Neutralize %VAR% expansion inside cmd.exe /d /s /c.
+        let pct_args = vec![OsString::from("%OS%")];
+        let wide = build_cmd_batch_command_line(comspec, script, &pct_args).unwrap();
+        let text = String::from_utf16_lossy(&wide[..wide.len() - 1]);
+        assert!(!text.contains("\"%OS%\""), "unneutralized %OS% in {text}");
+        assert!(text.contains("%%cd:~,%OS%%cd:~,%"), "expected %%cd:~,% neutralization in {text}");
+
+        // Enforce cmd.exe 8,191-char bound and Win32 32,767 UTF-16 bound.
+        let too_long_cmd = vec![OsString::from("a".repeat(8_200))];
+        assert!(build_cmd_batch_command_line(comspec, script, &too_long_cmd).is_err());
+        let too_long_win32 = vec![OsString::from("a".repeat(32_800))];
+        assert!(build_command_line(Path::new(r"C:\tools\app.exe"), &too_long_win32).is_err());
+    }
+
+    #[test]
+    fn cmd_batch_shim_executes_without_expanding_percent_vars() {
+        let base = std::env::temp_dir().join(format!("fastsh_rw_pct_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let bat = base.join("echo_arg.cmd");
+        std::fs::write(&bat, "@echo off\r\necho ARG=%1\r\n").unwrap();
+
+        let env = cached_process_env();
+        let abort = AtomicBool::new(false);
+        let res = run_external::<std::io::Empty>(
+            &bat,
+            &[OsString::from("%OS%")],
+            &base,
+            &env,
+            None,
+            Some(Instant::now() + Duration::from_secs(5)),
+            &abort,
+            None,
+        )
+        .unwrap();
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        assert_eq!(res.exit_code, 0);
+        assert!(
+            stdout.contains("%OS%") && !stdout.contains("Windows_NT"),
+            "expected literal %OS% without expansion, got: {stdout:?}"
+        );
+        assert_eq!(res.reaped_helpers, 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn count_non_console_helpers_ignores_exited_pids_and_counts_live_non_console_pids() {
+        let mut set = HashSet::new();
+        // Invalid/exited PID (not a multiple of 4, guaranteed absent on Windows) -> OpenProcess
+        // returns ERROR_INVALID_PARAMETER and must NOT be counted as a surviving helper.
+        set.insert(u32::MAX - 1);
+        assert_eq!(count_non_console_helpers(&set), 0);
+
+        // Current test binary is a live non-console process -> must be counted.
+        set.insert(std::process::id());
+        assert_eq!(count_non_console_helpers(&set), 1);
+    }
+
+    #[test]
+    fn read_pipe_to_end_caps_buffer_and_drains_excess_cleanly() {
+        let (read_h, write_h) = create_pipe_pair().unwrap();
+        let writer = thread::spawn(move || {
+            let chunk = vec![b'Z'; 4096];
+            for _ in 0..8 {
+                write_all_handle(&write_h, &chunk).unwrap();
+            }
+            drop(write_h);
+        });
+        let captured = read_pipe_to_end_with_cap(read_h, 1024);
+        writer.join().expect("writer should finish draining without broken pipe");
+        assert_eq!(captured.len(), 1024);
+        assert!(captured.iter().all(|&b| b == b'Z'));
+    }
+
+    #[test]
+    fn resolve_executable_filters_non_exec_honors_env_pathext_dotted_and_stale_cache() {
+        let base = std::env::temp_dir().join(format!("fastsh_rw_res_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir1 = base.join("d1");
+        let dir2 = base.join("d2");
+        std::fs::create_dir_all(&dir1).unwrap();
+        std::fs::create_dir_all(&dir2).unwrap();
+
+        // Non-executable .js/.vbs must be skipped even if listed in PATHEXT.
+        std::fs::write(dir2.join("widget.js"), "console.log(1);\n").unwrap();
+        std::fs::write(dir2.join("widget.vbs"), "WScript.Echo 1\n").unwrap();
+        std::fs::write(dir2.join("widget.cmd"), "@echo ok\r\n").unwrap();
+
+        // Dotted shim foo.bar.cmd
+        std::fs::write(dir2.join("foo.bar.cmd"), "@echo dotted\r\n").unwrap();
+
+        // Both .exe and .cmd in dir2 to test per-command PATHEXT precedence
+        std::fs::write(dir2.join("dual.exe"), b"MZ").unwrap();
+        std::fs::write(dir2.join("dual.cmd"), "@echo cmd\r\n").unwrap();
+
+        let path_val = std::env::join_paths([&dir1, &dir2]).unwrap();
+        let mut env = HashMap::new();
+        env.insert(OsString::from("PATH"), path_val.clone());
+        env.insert(OsString::from("PATHEXT"), OsString::from(".JS;.VBS;.CMD;.EXE"));
+
+        let w = resolve_executable(OsStr::new("widget"), &base, &env).unwrap();
+        assert_eq!(w.file_name().unwrap().to_string_lossy().to_ascii_lowercase(), "widget.cmd");
+
+        let d = resolve_executable(OsStr::new("foo.bar"), &base, &env).unwrap();
+        assert_eq!(d.file_name().unwrap().to_string_lossy().to_ascii_lowercase(), "foo.bar.cmd");
+
+        let dual_cmd = resolve_executable(OsStr::new("dual"), &base, &env).unwrap();
+        assert_eq!(dual_cmd.file_name().unwrap().to_string_lossy().to_ascii_lowercase(), "dual.cmd");
+
+        // Flip per-command PATHEXT to .EXE;.CMD -> must resolve dual.exe instead of dual.cmd
+        env.insert(OsString::from("PATHEXT"), OsString::from(".EXE;.CMD"));
+        let dual_exe = resolve_executable(OsStr::new("dual"), &base, &env).unwrap();
+        assert_eq!(dual_exe.file_name().unwrap().to_string_lossy().to_ascii_lowercase(), "dual.exe");
+
+        // Now shadow widget.cmd in earlier PATH dir1 and ensure stale PATH_CACHE is invalidated.
+        thread::sleep(Duration::from_millis(20));
+        std::fs::write(dir1.join("widget.cmd"), "@echo shadowed\r\n").unwrap();
+        let w_shadowed = resolve_executable(OsStr::new("widget"), &base, &env).unwrap();
+        assert_eq!(w_shadowed, dir1.join("widget.cmd"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn path_cache_keeps_cwd_prefix_dir_when_cwd_is_a_path_entry() {
+        let base = std::env::temp_dir().join(format!("fastsh_rw_cwdpath_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir1 = base.join("d1");
+        let dir2 = base.join("d2");
+        let other = base.join("other");
+        for d in [&dir1, &dir2, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(dir2.join("cwdpathprobe.cmd"), "@echo d2\r\n").unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(OsString::from("PATH"), std::env::join_paths([&dir1, &dir2]).unwrap());
+        env.insert(OsString::from("PATHEXT"), OsString::from(".CMD;.EXE"));
+
+        // Caller cwd == PATH entry dir1: the dir2 hit is cached as a global entry.
+        let first = resolve_executable(OsStr::new("cwdpathprobe"), &dir1, &env).unwrap();
+        assert_eq!(first, dir2.join("cwdpathprobe.cmd"));
+
+        // A later shim in PATH dir1 shadows dir2 for every caller, including other cwds.
+        thread::sleep(Duration::from_millis(20));
+        std::fs::write(dir1.join("cwdpathprobe.cmd"), "@echo d1\r\n").unwrap();
+        let shadowed = resolve_executable(OsStr::new("cwdpathprobe"), &other, &env).unwrap();
+        assert_eq!(shadowed, dir1.join("cwdpathprobe.cmd"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn outbound_pipe_inherits_only_the_client_and_shutdown_interrupts_a_pending_write() {
+        use windows_sys::Win32::Foundation::GetHandleInformation;
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+        let (server, client, _) = create_overlapped_pipe_pair(PipeDirection::Outbound).unwrap();
+        for (handle, inheritable) in [(&server, false), (&client, true)] {
+            let mut flags = 0;
+            assert_ne!(unsafe { GetHandleInformation(handle.raw(), &mut flags) }, 0);
+            assert_eq!(flags & HANDLE_FLAG_INHERIT != 0, inheritable);
+        }
+        let event = Arc::new(create_manual_reset_event().unwrap());
+        let shutdown = event.clone();
+        let writer = thread::spawn(move || {
+            let data = vec![b'x'; 200 * 1024];
+            write_all_handle_overlapped_timeout(
+                &server,
+                &data,
+                Duration::from_secs(10),
+                None,
+                Some(&shutdown),
+            )
+        });
+        let start = Instant::now();
+        loop {
+            let mut available = 0;
+            let ok = unsafe {
+                PeekNamedPipe(
+                    client.raw(),
+                    null_mut(),
+                    0,
+                    null_mut(),
+                    &mut available,
+                    null_mut(),
+                )
+            };
+            assert_ne!(ok, 0);
+            if available >= 64 * 1024 {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(5));
+        }
+        let interrupted = Instant::now();
+        signal_event(&event);
+        let err = writer.join().unwrap().unwrap_err();
+        assert_eq!(err.reason, WriteAbortReason::Shutdown);
+        assert!(err.bytes_written >= 64 * 1024 && err.bytes_written < 200 * 1024);
+        assert!(interrupted.elapsed() < Duration::from_secs(2));
+        drop(client);
+    }
+
+    #[test]
+    fn overlapped_named_pipe_is_unique_and_single_instance() {
+        let (s1, c1, name1) = create_overlapped_pipe_pair(PipeDirection::Inbound).unwrap();
+        let (s2, c2, name2) = create_overlapped_pipe_pair(PipeDirection::Inbound).unwrap();
+        assert!(name1.starts_with(r"\\.\pipe\fastsh-"));
+        assert!(name2.starts_with(r"\\.\pipe\fastsh-"));
+        assert_ne!(name1, name2);
+
+        // nMaxInstances = 1: a second CreateFileW on pipe 1 must fail while instance 1 is connected.
+        let pipe1_w = to_wide_null(OsStr::new(&name1));
+        let second = unsafe {
+            CreateFileW(
+                pipe1_w.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        assert_eq!(second, INVALID_HANDLE_VALUE);
+        drop(c1);
+        drop(s1);
+        drop(c2);
+        drop(s2);
+    }
+
+    #[test]
+    fn managed_child_fast_exit_captures_large_output_completely_without_truncation() {
+        let comspec = resolve_comspec(&cached_process_env());
+        let env = cached_process_env();
+        let abort = AtomicBool::new(false);
+        let cwd = std::env::temp_dir();
+
+        // Print 1500 lines (>100KB total across stdout + stderr) and exit immediately.
+        let cmd = "for /L %i in (1,1,1500) do @(echo OUT_%i_0123456789ABCDEF0123456789ABCDEF & echo ERR_%i_0123456789ABCDEF 1>&2)";
+        let res = run_external::<std::io::Empty>(
+            &comspec,
+            &[
+                OsString::from("/d"),
+                OsString::from("/c"),
+                OsString::from(cmd),
+            ],
+            &cwd,
+            &env,
+            None,
+            Some(Instant::now() + Duration::from_secs(10)),
+            &abort,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(res.exit_code, 0);
+        assert!(!res.timed_out);
+        assert_eq!(res.reaped_helpers, 0);
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(stdout.contains("OUT_1_0123456789ABCDEF"));
+        assert!(
+            stdout.contains("OUT_1500_0123456789ABCDEF"),
+            "missing tail stdout line (len={})",
+            res.stdout.len()
+        );
+        assert!(stderr.contains("ERR_1_0123456789ABCDEF"));
+        assert!(
+            stderr.contains("ERR_1500_0123456789ABCDEF"),
+            "missing tail stderr line (len={})",
+            res.stderr.len()
+        );
+    }
+
+    #[test]
+    fn managed_child_pipe_sink_capped_drains_noisy_child_cleanly() {
+        let comspec = resolve_comspec(&cached_process_env());
+        let env = cached_process_env();
+        let abort = AtomicBool::new(false);
+        let cwd = std::env::temp_dir();
+
+        let cmd = "for /L %i in (1,1,1000) do @(echo NOISY_OUT_%i_0123456789ABCDEF0123456789ABCDEF & echo NOISY_ERR_%i_0123456789ABCDEF0123456789ABCDEF 1>&2)";
+        let res = run_external_with_cap::<std::io::Empty>(
+            &comspec,
+            &[
+                OsString::from("/d"),
+                OsString::from("/c"),
+                OsString::from(cmd),
+            ],
+            &cwd,
+            &env,
+            None,
+            Some(Instant::now() + Duration::from_secs(10)),
+            &abort,
+            None,
+            2048,
+        )
+        .unwrap();
+
+        assert_eq!(res.exit_code, 0);
+        assert!(!res.timed_out);
+        assert_eq!(res.stdout.len(), 2048);
+        assert_eq!(res.stderr.len(), 2048);
+
+        assert!(res.truncated_stdout_bytes > 0);
+        assert!(res.truncated_stderr_bytes > 0);
+    }
+
+    #[test]
+    fn capture_counts_every_discarded_byte_and_preserves_binary_tails() {
+        let mut sink = PipeSink::capped(8);
+        sink.push(b"12345");
+        assert_eq!(sink.dropped_bytes(), 0);
+        sink.push(b"67890");
+        assert_eq!(sink.dropped_bytes(), 2);
+        sink.push(b"abc");
+        assert_eq!(sink.take_bytes(), b"12345678");
+        assert_eq!(sink.dropped_bytes(), 5);
+
+        let mut utf8_sink = PipeSink::capped(3);
+        utf8_sink.push("a日".as_bytes());
+        assert_eq!(utf8_sink.dropped_bytes(), 1);
+        assert_eq!(utf8_sink.take_bytes(), b"a");
+        assert_eq!(utf8_sink.dropped_bytes(), 3);
+
+        let mut binary = PipeSink::capped(3);
+        binary.push(b"\0\xe6\x97\xa5");
+        assert_eq!(binary.take_bytes(), b"\0\xe6\x97");
+        assert_eq!(binary.dropped_bytes(), 1);
+
+        let mut empty = PipeSink::capped(0);
+        empty.push(b"all");
+        assert!(empty.take_bytes().is_empty());
+        assert_eq!(empty.dropped_bytes(), 3);
+    }
+
+    #[test]
+    fn managed_child_timeout_and_abort_event_cancel_cleanly() {
+        let comspec = resolve_comspec(&cached_process_env());
+        let env = cached_process_env();
+        let cwd = std::env::temp_dir();
+
+        // 1. Deadline timeout cancels pending overlapped I/O via CancelIoEx and kills job.
+        let abort1 = AtomicBool::new(false);
+        let t0 = Instant::now();
+        let res1 = run_external::<std::io::Empty>(
+            &comspec,
+            &[
+                OsString::from("/d"),
+                OsString::from("/c"),
+                OsString::from("ping -n 10 127.0.0.1 >nul"),
+            ],
+            &cwd,
+            &env,
+            None,
+            Some(Instant::now() + Duration::from_millis(80)),
+            &abort1,
+            None,
+        )
+        .unwrap();
+        assert!(res1.timed_out);
+        assert_eq!(res1.exit_code, 124);
+        assert!(t0.elapsed() < Duration::from_secs(2), "timeout took {:?}", t0.elapsed());
+
+        // 2. abort_event wakes IOCP loop immediately with deadline = None.
+        let abort2 = Arc::new(AtomicBool::new(false));
+        let abort_ev = Arc::new(create_manual_reset_event().unwrap());
+        let abort2_t = abort2.clone();
+        let abort_ev_t = abort_ev.clone();
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            abort2_t.store(true, Ordering::Release);
+            signal_event(&abort_ev_t);
+        });
+        let t1 = Instant::now();
+        let res2 = run_external::<std::io::Empty>(
+            &comspec,
+            &[
+                OsString::from("/d"),
+                OsString::from("/c"),
+                OsString::from("ping -n 10 127.0.0.1 >nul"),
+            ],
+            &cwd,
+            &env,
+            None,
+            None,
+            &abort2,
+            Some(&abort_ev),
+        )
+        .unwrap();
+        trigger.join().unwrap();
+        assert!(res2.timed_out);
+        assert_eq!(res2.exit_code, 124);
+        assert!(t1.elapsed() < Duration::from_secs(2), "abort took {:?}", t1.elapsed());
+    }
+
+    #[test]
+    fn managed_child_reaps_orphan_helper_via_job_iocp() {
+        let comspec = resolve_comspec(&cached_process_env());
+        let env = cached_process_env();
+        let abort = AtomicBool::new(false);
+        let cwd = std::env::temp_dir();
+
+        let t0 = Instant::now();
+        let res = run_external::<std::io::Empty>(
+            &comspec,
+            &[
+                OsString::from("/d"),
+                OsString::from("/c"),
+                OsString::from("start /b ping -n 10 127.0.0.1 >nul & echo PRIMARY_OK"),
+            ],
+            &cwd,
+            &env,
+            None,
+            Some(Instant::now() + Duration::from_secs(5)),
+            &abort,
+            None,
+        )
+        .unwrap();
+
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        assert_eq!(res.exit_code, 0);
+        assert!(!res.timed_out);
+        assert!(stdout.contains("PRIMARY_OK"), "got stdout: {stdout:?}");
+        assert!(
+            res.reaped_helpers >= 1,
+            "expected >=1 reaped helper, got {}",
+            res.reaped_helpers
+        );
+        assert!(t0.elapsed() < Duration::from_secs(2), "orphan reap took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn build_env_block_cached_reuses_identical_and_rebuilds_on_change() {
+        let mut env1 = HashMap::new();
+        env1.insert(OsString::from("FASTSH_ENV_TEST_A"), OsString::from("1"));
+        env1.insert(OsString::from("FASTSH_ENV_TEST_B"), OsString::from("two"));
+
+        let b1 = build_env_block_cached(&env1);
+        let b2 = build_env_block_cached(&env1);
+        assert!(Arc::ptr_eq(&b1, &b2), "identical env map should reuse Arc block");
+
+        let mut env2 = env1.clone();
+        env2.insert(OsString::from("FASTSH_ENV_TEST_B"), OsString::from("changed"));
+        let b3 = build_env_block_cached(&env2);
+        assert!(!Arc::ptr_eq(&b1, &b3), "mutated env map must rebuild block");
+        assert_ne!(*b1, *b3);
+    }
+
+    #[test]
+    fn path_cache_local_cwd_shadows_global_hit() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_path_shadow_{}",
+            std::process::id()
+        ));
+        let dir_global = base.join("global_bin");
+        let dir_cwd1 = base.join("cwd1");
+        let dir_cwd2 = base.join("cwd2");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&dir_global).unwrap();
+        std::fs::create_dir_all(&dir_cwd1).unwrap();
+        std::fs::create_dir_all(&dir_cwd2).unwrap();
+
+        let tool_name = "fastsh_shadow_probe_tool";
+        let global_cmd = dir_global.join(format!("{tool_name}.cmd"));
+        let local_cmd = dir_cwd2.join(format!("{tool_name}.cmd"));
+        std::fs::write(&global_cmd, "@echo global\r\n").unwrap();
+        std::fs::write(&local_cmd, "@echo local\r\n").unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(OsString::from("PATH"), dir_global.as_os_str().to_os_string());
+        env.insert(OsString::from("PATHEXT"), OsString::from(".CMD;.EXE"));
+
+        // First lookup from cwd1 caches the global hit under store_cwd == "".
+        let r1 = resolve_executable(OsStr::new(tool_name), &dir_cwd1, &env).unwrap();
+        assert_eq!(
+            r1.to_string_lossy().to_ascii_lowercase(),
+            global_cmd.to_string_lossy().to_ascii_lowercase()
+        );
+
+        // Second lookup from cwd2 (which contains a local shadowing binary) must return cwd2's tool!
+        let r2 = resolve_executable(OsStr::new(tool_name), &dir_cwd2, &env).unwrap();
+        assert_eq!(
+            r2.to_string_lossy().to_ascii_lowercase(),
+            local_cmd.to_string_lossy().to_ascii_lowercase()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

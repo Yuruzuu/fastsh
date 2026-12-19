@@ -6,17 +6,33 @@ on:
       - main
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   windows-ci:
-    name: Windows x86_64 Test, Clippy & MCP Schema
-    runs-on: windows-latest
+    name: Windows ${{ matrix.name }} Test, Clippy & Verification
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            arch: amd64
+          - name: ARM64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            arch: arm64
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust stable + clippy
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
         with:
-          targets: x86_64-pc-windows-msvc
+          toolchain: "1.100.1"
+          targets: ${{ matrix.target }}
           components: clippy
 
       - name: Run unit & integration tests
@@ -28,47 +44,6 @@ jobs:
       - name: Build standalone release binary
         run: cargo build --release --locked
 
-      - name: Verify CLI version & MCP tools/list schema
+      - name: Verify release binary, PE metadata, doctor & live MCP
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $exe = Resolve-Path 'target\release\fastsh.exe'
-          & $exe --version
-          if ($LASTEXITCODE -ne 0) { throw "fastsh --version failed" }
-
-          $psi = [System.Diagnostics.ProcessStartInfo]::new($exe.Path, 'mcp')
-          $psi.UseShellExecute = $false
-          $psi.RedirectStandardInput = $true
-          $psi.RedirectStandardOutput = $true
-          $psi.RedirectStandardError = $true
-          $proc = [System.Diagnostics.Process]::Start($psi)
-          try {
-            $init = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"1.0"}}}'
-            $inited = '{"jsonrpc":"2.0","method":"notifications/initialized"}'
-            $list = '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
-
-            $proc.StandardInput.WriteLine($init)
-            $proc.StandardInput.Flush()
-            $initResp = $proc.StandardOutput.ReadLine()
-            if (-not $initResp) { throw "No initialize response from fastsh mcp" }
-
-            $proc.StandardInput.WriteLine($inited)
-            $proc.StandardInput.WriteLine($list)
-            $proc.StandardInput.Flush()
-            $listResp = $proc.StandardOutput.ReadLine()
-            if (-not $listResp) { throw "No tools/list response from fastsh mcp" }
-
-            $proc.StandardInput.Close()
-            $parsed = $listResp | ConvertFrom-Json
-            $names = @($parsed.result.tools | ForEach-Object { $_.name })
-            if ($names.Count -ne 3 -or ($names -join ',') -ne 'run,run_batch,session') {
-              throw "Unexpected MCP tools: $($names -join ',')"
-            }
-            if ($listResp -match '"anyOf"' -or $listResp -match '"oneOf"') {
-              throw "MCP schema contains forbidden anyOf/oneOf"
-            }
-            Write-Host "MCP schema OK: $($names.Count) tools ($($names -join ', ')), 0 anyOf, 0 oneOf"
-          } finally {
-            if (-not $proc.HasExited) { $proc.Kill() }
-            $proc.Dispose()
-          }
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release.ps1 -ExePath .\target\release\fastsh.exe -ExpectedArch ${{ matrix.arch }}

@@ -82,6 +82,7 @@ mod tests {
     fn sample() -> RunOutput {
         RunOutput {
             stdout: "\x1b[31m  α\r\n\n  β \t\x1b[0m".into(),
+            raw_stdout_bytes: None,
             stderr: String::new(),
             exit_code: 0,
             elapsed_ms: 7,
@@ -113,6 +114,32 @@ mod tests {
     }
 
     #[test]
+    fn literal_wire_spill_retains_exact_bytes_and_obeys_zero_cap() {
+        let mut out = sample();
+        out.stdout = "\"\t\\\n".repeat(2000);
+        let render = |cap| crate::format_mcp_response(cap, |limit| run(&out, limit));
+        assert_eq!(render(0).text, out.stdout);
+        let limited = render(8800);
+        assert!(limited.spilled);
+        assert_eq!(limited.sent_bytes, limited.text.len());
+        assert_eq!(limited.raw_bytes, out.stdout.len());
+        assert!(
+            crate::output::json_escaped_len(&limited.text)
+                <= crate::output::ANTIGRAVITY_MAX_WIRE_BYTES
+        );
+        let path = limited
+            .text
+            .split_once("full output saved to: ")
+            .unwrap()
+            .1
+            .split_once("] ...")
+            .unwrap()
+            .0;
+        assert_eq!(std::fs::read_to_string(path).unwrap(), out.stdout);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn batch_spills_without_mapping_or_folding() {
         let mut out = sample();
         out.stdout = "fn testing() { /* ✨ */ }\n".repeat(200);
@@ -123,6 +150,7 @@ mod tests {
             timeout_ms: None,
             after: vec![],
             after_any: vec![],
+            reserve_output_bytes: None,
         }];
         let expected = format!("=== [1: read]\n{}", out.stdout);
         let result = BatchOutput {

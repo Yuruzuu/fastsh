@@ -8,26 +8,27 @@
 
 | Control | Scope | Source |
 | --- | --- | --- |
-| **Zero telemetry** | Zero external analytics or update pings; outbound requests run only on `fetch` or `websearch`. | `src/web.rs` |
+| **Zero telemetry** | Zero external analytics or background update pings; outbound requests run only on explicit `fetch`, `websearch`, or user-invoked `fastsh update [--check]`. | `src/web.rs`, `src/update.rs` |
 | **Local-only UI & metrics** | `metrics.jsonl` stores only counts, sanitized leaf names, and command verbs (`FASTSH_NO_METRICS=1` disables). `fastsh ui` binds `127.0.0.1` with `Host` and per-session `X-Fastsh-Token` CSRF guards. | `src/metrics.rs`, `src/ui.rs` |
-| **`--root` / `FASTSH_ROOT` fence** | Step-by-step canonicalization resolves symlinks and NTFS junctions eagerly so `..` cannot escape. Blocks out-of-root `cwd`, `cd`, redirects, uppercase aliases, reads, writes, unlinks, and `fetch -o`. | `src/shell.rs` |
-| **SSRF guard** | Blocks non-HTTP(S) schemes, private/loopback/CGNAT/link-local/metadata IPs, `.local`/`.internal` hosts, and matching DNS answers on cross-origin redirects (max 5 hops) and all `websearch --fetch` calls. | `src/web.rs` |
+| **`--root` / `FASTSH_ROOT` fence** | Step-by-step canonicalization resolves symlinks and NTFS junctions eagerly so `..` cannot escape, and rejects Win32 trailing-dot/space aliasing before canonicalization. Blocks out-of-root `cwd`, `cd`, redirects, uppercase aliases, reads, writes, unlinks, and `fetch -o`. | `src/shell/` |
+| **SSRF & proxy guard** | Route-first per-hop proxy/WinINET resolution (`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` + Windows WinINET system proxy) with `LoopbackOnly` on direct `fetch`, `Strict` on cross-origin redirects (max 5 hops) and `websearch --fetch`, and explicit user-only `FASTSH_SSRF_ALLOW_CIDRS` opt-in. Blocks non-HTTP(S) schemes, IMDS/RFC1918/CGNAT/link-local/benchmarking (`2001:2::/48`), `.local`/`.internal` hosts, and fail-closed DNS errors. | `src/web.rs` |
+| **Verified self-update** | `fastsh update [--check]` is strictly user-invoked (never automatic), pins HTTPS GitHub release hosts, verifies the downloaded binary against `SHA256SUMS.txt` using Windows CNG before atomically replacing the executable, and refuses dev/Scoop/winget paths. | `src/update.rs`, `src/hash_ops.rs` |
 | **Process isolation & cleanup** | External processes spawn via `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` inside a Win32 Job Object (`KILL_ON_JOB_CLOSE`); child pipe holders close after 150 ms. | `src/runner_win.rs` |
 | **Bounded output & web reads** | Caps text downloads at `2 MiB` and `-o` binaries at `50 MiB`, detects NUL bytes in the first 8 KB, and strips ANSI/OSC escapes before returning output. | `src/web.rs`, `src/output.rs` |
-| **Safe config patching** | `fastsh install` writes `.fastsh.bak` backups and preserves existing servers/hooks. `fastsh hook` only denies accidental `run_command`/`Bash` fallbacks and fails open (`ask` / `{}`). | `src/install.rs` |
+| **Safe config patching** | `fastsh install` writes `.fastsh.bak` backups, preserves JSONC comments and existing servers/hooks. `fastsh hook` only denies accidental `run_command`/`Bash`/`PowerShell` fallbacks, rejects PowerShell smuggling tokens, and fails open (`ask` / `{}`). | `src/install.rs` |
 
 ---
 
 ## Explicit Boundaries (Not an OS Sandbox)
 
 1. **`--root` is not an OS sandbox:** External binaries (`python`, `node`, `git`, `cargo`, `powershell`) run under your normal Windows user token. Do not expose `fastsh mcp` to untrusted callers or repositories without OS isolation (VM, container, or Windows Sandbox).
-2. **SSRF exceptions & DNS rebinding:** Direct `fetch` to `localhost`/private IPs is allowed so agents can check local dev servers (`websearch --fetch` always blocks them); `SEARXNG_URL` permits user-configured local URLs. No TCP-level IP pinning is performed between DNS check and connect.
+2. **SSRF exceptions & proxy trust boundary:** Direct `fetch` enforces `LoopbackOnly` (`127.0.0.1`, `localhost`, `[::1]`) so agents can inspect local dev servers while blocking private/IMDS ranges; `FASTSH_SSRF_ALLOW_CIDRS` lets users explicitly allowlist corporate intranet CIDRs on direct `fetch` (never bypassing `Strict` cross-origin redirects or `websearch --fetch`). When a corporate proxy (`HTTPS_PROXY`/`HTTP_PROXY` or Windows WinINET proxy) routes a hop, `fastsh` trusts the configured proxy for target egress (excluding `NO_PROXY` / `<local>`). `SEARXNG_URL` permits user-configured local URLs. No TCP-level IP pinning is performed between DNS check and connect.
 3. **Plaintext local files:** Cached web pages (`%LOCALAPPDATA%\fastsh\cache\web\`, 1-hour reuse TTL), `metrics.jsonl`, `ui-profile\`, and spill files (`%TEMP%\fastsh-out-*.txt`) persist on disk until deleted:
    ```powershell
    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$env:LOCALAPPDATA\fastsh\cache\web", "$env:LOCALAPPDATA\fastsh\ui-profile"
    Remove-Item -Force -ErrorAction SilentlyContinue "$env:LOCALAPPDATA\fastsh\metrics.jsonl", "$env:TEMP\fastsh-out-*.txt"
    ```
-4. **Search credentials:** `BRAVE_API_KEY`, `TAVILY_API_KEY`, `EXA_API_KEY`, and `SEARXNG_URL` are sent only to the matching provider and never echoed.
+4. **Search credentials:** `BRAVE_API_KEY`, `TAVILY_API_KEY`, `EXA_API_KEY`, `SEARXNG_URL`, and `KEENABLE_API_KEY` are sent only to the matching provider and never echoed. Keyless Keenable (`/v1/search/public`) runs only when `KEENABLE_KEYLESS=1` (or `true`) is explicitly set with no key above, sending queries to `api.keenable.ai` without a key.
 
 ---
 

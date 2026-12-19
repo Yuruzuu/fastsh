@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::builtins_code;
@@ -67,47 +68,17 @@ pub(crate) fn truncate_utf8_fence_safe(text: &str, max_bytes: usize) -> String {
     if max_bytes == 0 {
         return String::new();
     }
-    if text.len() <= max_bytes {
+    if text.len() <= max_bytes && !text.contains("```") && !text.contains("~~~") {
         return text.to_string();
     }
-    let mut limit = max_bytes;
-    for _ in 0..3 {
-        let cut = output::floor_char_boundary(text, limit);
-        let snapped = if let Some(nl) = text[..cut].rfind('\n') {
-            if nl >= cut / 3 {
-                nl
-            } else {
-                cut
-            }
-        } else {
-            cut
-        };
-        let prefix = text[..snapped].trim_end_matches('\r');
-        let mut ft = FenceTracker::default();
-        for line in prefix.lines() {
-            ft.feed_line(line);
-        }
-        if let Some(close) = ft.closing_fence() {
-            let need = close.len() + 1;
-            if prefix.len() + need <= max_bytes {
-                return format!("{prefix}\n{close}");
-            }
-            if max_bytes > need {
-                limit = max_bytes - need;
-                continue;
-            }
-            return text[..output::floor_char_boundary(text, max_bytes)].to_string();
-        }
-        return prefix.to_string();
-    }
-    text[..output::floor_char_boundary(text, max_bytes)].to_string()
+    output::fit_utf8_fence_safe(text, max_bytes, output::CutMode::Head)
 }
 
 // ============================================================================
 // 2. Unified Single-Pass Document Structure Classifier & Chunk Index
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DocKind {
     Json,
     Table,
@@ -118,7 +89,7 @@ pub enum DocKind {
     Flat,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Chunk {
     pub start_line: usize,
     pub end_line: usize,
@@ -130,6 +101,103 @@ pub struct Chunk {
     pub has_code: bool,
     pub byte_start: usize,
     pub byte_end: usize,
+}
+
+/// Bump whenever the meaning of any serialized `CachedStructure` field
+/// changes: sidecars with another version are dropped at load and the
+/// caller takes the fresh-analyze path instead.
+pub(crate) const CACHED_STRUCTURE_VERSION: u32 = 1;
+
+/// Structural map of one cached web display body, computed once at cache
+/// write so warm `--query` / `--find` / `--section` calls skip the per-line
+/// classification, chunk parse, and BM25 sub-chunk split.
+///
+/// Every consumer re-checks `applies_to(text)` (exact byte length +
+/// in-bounds, ordered, char-boundary ranges) before slicing, so a stale or
+/// corrupted sidecar degrades to the fresh path instead of panicking.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CachedStructure {
+    #[serde(default)]
+    pub version: u32,
+    /// Byte length of the text this structure was built from.
+    #[serde(default)]
+    pub text_len: usize,
+    /// `DocProfile::analyze(text, Some("md"), true)` kind / chunks: exactly
+    /// what the web `--query` path and the Markdown digest compute fresh.
+    pub kind: DocKind,
+    pub chunks: Vec<Chunk>,
+    pub sub_chunks: Vec<Chunk>,
+    /// `parse_chunks(text, classify_doc(text, None))`: the no-hint map that
+    /// fresh `--find` breadcrumbs use (code-kind selection is hint-gated, so
+    /// it can differ from `chunks`).
+    #[serde(default)]
+    pub find_chunks: Option<Vec<Chunk>>,
+}
+
+impl CachedStructure {
+    pub(crate) fn build_for_cache(text: &str) -> Self {
+        let profile = DocProfile::analyze(text, Some("md"), true);
+        let sub_chunks = split_for_bm25(text, &profile.chunks);
+        let find_chunks = parse_chunks(text, classify_doc(text, None));
+        Self {
+            version: CACHED_STRUCTURE_VERSION,
+            text_len: text.len(),
+            kind: profile.kind,
+            chunks: profile.chunks,
+            sub_chunks,
+            find_chunks: Some(find_chunks),
+        }
+    }
+
+    /// True only when this structure was built for `text`'s exact length and
+    /// every stored range is in bounds, start <= end, non-decreasing, and on
+    /// char boundaries. A same-length corruption of a persisted sidecar (still
+    /// valid JSON) fails here instead of panicking a later slice.
+    pub(crate) fn applies_to(&self, text: &str) -> bool {
+        fn ranges_ok(chunks: &[Chunk], text: &str) -> bool {
+            let (mut prev_start, mut prev_end) = (0usize, 0usize);
+            for c in chunks {
+                if c.byte_start > c.byte_end
+                    || c.byte_end > text.len()
+                    || c.byte_start < prev_start
+                    || c.byte_end < prev_end
+                    || !text.is_char_boundary(c.byte_start)
+                    || !text.is_char_boundary(c.byte_end)
+                {
+                    return false;
+                }
+                prev_start = c.byte_start;
+                prev_end = c.byte_end;
+            }
+            true
+        }
+        self.version == CACHED_STRUCTURE_VERSION
+            && self.text_len == text.len()
+            && ranges_ok(&self.chunks, text)
+            && ranges_ok(&self.sub_chunks, text)
+            && self
+                .find_chunks
+                .as_deref()
+                .is_none_or(|f| ranges_ok(f, text))
+    }
+
+    pub(crate) fn approx_bytes(&self) -> usize {
+        self.chunks
+            .iter()
+            .chain(self.sub_chunks.iter())
+            .chain(self.find_chunks.iter().flatten())
+            .map(|c| c.heading.len() + c.breadcrumb.len() + c.preview.len() + 112)
+            .sum()
+    }
+}
+
+/// Cached Markdown-hint structure usable for `text` under `kind_hint`.
+fn md_structure_for<'s>(
+    structure: Option<&'s CachedStructure>,
+    text: &str,
+    kind_hint: Option<&str>,
+) -> Option<&'s CachedStructure> {
+    structure.filter(|s| kind_hint == Some("md") && s.applies_to(text))
 }
 
 fn parse_atx_heading(line: &str) -> Option<(u8, String)> {
@@ -169,153 +237,479 @@ fn is_boilerplate_heading(heading_text: &str) -> bool {
         || low.starts_with("auto trait implementations")
 }
 
-pub(crate) fn classify_doc(text: &str, kind_hint: Option<&str>) -> DocKind {
-    let trimmed = text.trim_start();
-    if trimmed.is_empty() {
-        return DocKind::Flat;
+fn is_yaml_kv_line(tr: &str) -> bool {
+    if tr.starts_with('#') {
+        return false;
     }
+    let body = tr.strip_prefix("- ").unwrap_or(tr).trim_start();
+    let Some((k, v)) = body.split_once(':') else {
+        return false;
+    };
+    let k = k.trim();
+    !k.is_empty()
+        && k.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        && (v.is_empty() || v.starts_with(' '))
+}
 
-    if kind_hint == Some("json") && trimmed.starts_with(['{', '[']) {
-        return DocKind::Json;
+fn is_shell_construct_line(tr: &str) -> bool {
+    tr.starts_with("export ")
+        || tr.starts_with("set -")
+        || tr.starts_with("local ")
+        || tr.starts_with("readonly ")
+        || tr.starts_with("source ")
+        || tr.starts_with("alias ")
+        || tr == "fi"
+        || tr == "done"
+        || tr == "esac"
+        || tr.starts_with("if [")
+        || tr.starts_with("if [[")
+}
+
+fn is_source_comment_line(tr: &str) -> bool {
+    tr.starts_with("//") || tr.starts_with("/*") || tr.starts_with("* ")
+}
+
+const SIG_UNCOMPUTED: u8 = 0xff;
+const SIG_CHATTER_OR_PASS: u8 = 1 << 0;
+const SIG_ERROR: u8 = 1 << 1;
+const SIG_WARNING: u8 = 1 << 2;
+const SIG_STRUCTURED: u8 = 1 << 3;
+
+#[inline]
+fn encode_line_signal(sig: output::LineSignal) -> u8 {
+    let mut bits = 0u8;
+    if sig.is_chatter_or_pass {
+        bits |= SIG_CHATTER_OR_PASS;
     }
-    if trimmed.starts_with(['{', '[']) {
-        if serde_json::from_str::<Value>(trimmed).is_ok() {
-            return DocKind::Json;
-        }
-        // Check NDJSON or huge single-line truncated JSON
-        let mut non_empty = trimmed.lines().filter(|l| !l.trim().is_empty());
-        let first_two_ok = matches!(
-            (non_empty.next(), non_empty.next()),
-            (Some(l1), Some(l2))
-                if serde_json::from_str::<Value>(l1.trim()).is_ok()
-                    && serde_json::from_str::<Value>(l2.trim()).is_ok()
-        );
-        if first_two_ok {
-            return DocKind::Json;
-        }
-        if text.lines().count() <= 2 && text.len() > 1024 && trimmed.contains("\":") {
-            return DocKind::Json;
-        }
+    match sig.level {
+        output::SignalLevel::Error => bits |= SIG_ERROR,
+        output::SignalLevel::Warning => bits |= SIG_WARNING,
+        output::SignalLevel::None => {}
     }
+    if sig.is_structured_error {
+        bits |= SIG_STRUCTURED;
+    }
+    bits
+}
 
-    let mut non_empty_cnt = 0usize;
-    let mut chatter_or_pass = 0usize;
-    let mut crit_cnt = 0usize;
-    let mut heading_cnt = 0usize;
-    let mut code_sym_cnt = 0usize;
-    let mut pipe_rows = 0usize;
-    let mut csv_cols: HashMap<usize, usize> = HashMap::new();
-    let mut has_diff_git = false;
-    let mut has_diff_minus = false;
-    let mut has_diff_plus = false;
-    let mut has_diff_hunk = false;
+pub(crate) struct DocProfile<'a> {
+    pub kind: DocKind,
+    pub total_lines: usize,
+    pub parsed_json: Option<Value>,
+    pub json_parse_attempted: bool,
+    pub segments: Vec<&'a str>,
+    pub line_signals: Vec<u8>,
+    pub chunks: Vec<Chunk>,
+}
 
-    let mut ft = FenceTracker::default();
-    for (idx, raw) in text.lines().enumerate() {
-        let line = raw.trim_end_matches('\r');
-        let tr = line.trim();
-        if tr.is_empty() {
-            ft.feed_line(line);
-            continue;
-        }
-        non_empty_cnt += 1;
-
-        if idx < 400 {
-            if output::is_build_chatter(tr) || output::is_passing_test_line(tr) {
-                chatter_or_pass += 1;
-            } else if output::is_critical_signal_line(tr) {
-                crit_cnt += 1;
-            }
-            if tr.starts_with("diff --git ") {
-                has_diff_git = true;
-            } else if tr.starts_with("--- ") {
-                has_diff_minus = true;
-            } else if tr.starts_with("+++ ") {
-                has_diff_plus = true;
-            } else if tr.starts_with("@@ ") {
-                has_diff_hunk = true;
-            }
+impl<'a> DocProfile<'a> {
+    pub(crate) fn analyze(text: &'a str, kind_hint: Option<&str>, build_chunks: bool) -> Self {
+        let trimmed = text.trim_start();
+        if trimmed.is_empty() {
+            return Self {
+                kind: DocKind::Flat,
+                total_lines: 0,
+                parsed_json: None,
+                json_parse_attempted: false,
+                segments: Vec::new(),
+                line_signals: Vec::new(),
+                chunks: Vec::new(),
+            };
         }
 
-        let in_fence = ft.feed_line(line);
-        if !in_fence {
-            if parse_atx_heading(line).is_some() {
-                heading_cnt += 1;
-            } else if idx < 300 && builtins_code::looks_like_code_symbol(line) {
-                code_sym_cnt += 1;
-            }
-            if idx < 200 {
-                if tr.starts_with('|') && tr.ends_with('|') && tr.matches('|').count() >= 3 {
-                    pipe_rows += 1;
+        let mut parsed_json = None;
+        let mut json_parse_attempted = false;
+        if trimmed.starts_with(['{', '[']) {
+            json_parse_attempted = true;
+            let is_json = match serde_json::from_str::<Value>(trimmed) {
+                Ok(val) => {
+                    parsed_json = Some(val);
+                    true
+                }
+                Err(_) => {
+                    if kind_hint == Some("json") {
+                        true
+                    } else {
+                        let mut non_empty = trimmed.lines().filter(|l| !l.trim().is_empty());
+                        let first_two_ok = matches!(
+                            (non_empty.next(), non_empty.next()),
+                            (Some(l1), Some(l2))
+                                if serde_json::from_str::<Value>(l1.trim()).is_ok()
+                                    && serde_json::from_str::<Value>(l2.trim()).is_ok()
+                        );
+                        first_two_ok
+                            || (text.lines().take(3).count() <= 2
+                                && text.len() > 1024
+                                && trimmed.contains("\":"))
+                    }
+                }
+            };
+            if is_json {
+                let (segments, chunks) = if build_chunks {
+                    let (segs, starts) = collect_segments(text);
+                    let chs = parse_chunks_from_segments(text, DocKind::Json, &segs, &starts);
+                    (segs, chs)
                 } else {
-                    let commas = tr.matches(',').count();
-                    if commas >= 2 {
-                        *csv_cols.entry(commas).or_insert(0) += 1;
+                    (Vec::new(), Vec::new())
+                };
+                let total_lines = if !segments.is_empty() {
+                    segments.len()
+                } else {
+                    text.lines().count().max(1)
+                };
+                return Self {
+                    kind: DocKind::Json,
+                    total_lines,
+                    parsed_json,
+                    json_parse_attempted,
+                    segments,
+                    line_signals: Vec::new(),
+                    chunks,
+                };
+            }
+        }
+
+        let mut segments = Vec::new();
+        let mut line_starts = Vec::new();
+        let mut line_signals = Vec::new();
+        let mut pos = 0usize;
+
+        let mut non_empty_cnt = 0usize;
+        let mut chatter_or_pass = 0usize;
+        let mut hard_err_cnt = 0usize;
+        let mut warn_cnt = 0usize;
+        let mut structured_err_cnt = 0usize;
+        let mut heading_cnt = 0usize;
+        let mut h2_plus_cnt = 0usize;
+        let mut code_sym_cnt = 0usize;
+        let mut yaml_kv_cnt = 0usize;
+        let mut shell_kw_cnt = 0usize;
+        let mut has_shebang = false;
+        let mut pipe_rows = 0usize;
+        let mut csv_cols: HashMap<usize, usize> = HashMap::new();
+        let mut has_diff_git = false;
+        let mut has_diff_minus = false;
+        let mut has_diff_plus = false;
+        let mut has_diff_hunk = false;
+
+        let mut ft = FenceTracker::default();
+        let mut lower_buf = String::with_capacity(256);
+
+        for (idx, seg) in text.split_inclusive('\n').enumerate() {
+            line_starts.push(pos);
+            pos += seg.len();
+            segments.push(seg);
+
+            let line = seg.trim_end_matches(['\n', '\r']);
+            let tr = line.trim();
+            if tr.is_empty() {
+                ft.feed_line(line);
+                line_signals.push(0);
+                continue;
+            }
+            non_empty_cnt += 1;
+            if idx == 0 && tr.starts_with("#!") {
+                has_shebang = true;
+            }
+
+            let skip_log_signals = kind_hint != Some("log") && is_source_comment_line(tr);
+            if skip_log_signals {
+                line_signals.push(SIG_UNCOMPUTED);
+            } else {
+                let sig = output::analyze_signal_line_with_buf(tr, &mut lower_buf);
+                line_signals.push(encode_line_signal(sig));
+                if sig.is_chatter_or_pass {
+                    chatter_or_pass += 1;
+                } else {
+                    match sig.level {
+                        output::SignalLevel::Error => {
+                            hard_err_cnt += 1;
+                            if sig.is_structured_error {
+                                structured_err_cnt += 1;
+                            }
+                        }
+                        output::SignalLevel::Warning => warn_cnt += 1,
+                        output::SignalLevel::None => {}
+                    }
+                }
+            }
+
+            if idx < 400 {
+                if tr.starts_with("diff --git ") {
+                    has_diff_git = true;
+                } else if tr.starts_with("--- ") {
+                    has_diff_minus = true;
+                } else if tr.starts_with("+++ ") {
+                    has_diff_plus = true;
+                } else if tr.starts_with("@@ ") {
+                    has_diff_hunk = true;
+                }
+            }
+
+            let in_fence = ft.feed_line(line);
+            if !in_fence {
+                if let Some((lvl, _)) = parse_atx_heading(line) {
+                    heading_cnt += 1;
+                    if lvl >= 2 {
+                        h2_plus_cnt += 1;
+                    }
+                } else if idx < 300 {
+                    if builtins_code::looks_like_code_symbol(line) {
+                        code_sym_cnt += 1;
+                    }
+                    if is_yaml_kv_line(tr) {
+                        yaml_kv_cnt += 1;
+                    }
+                    if is_shell_construct_line(tr) {
+                        shell_kw_cnt += 1;
+                    }
+                }
+                if idx < 200 {
+                    if tr.starts_with('|') && tr.ends_with('|') && tr.matches('|').count() >= 3 {
+                        pipe_rows += 1;
+                    } else {
+                        let commas = tr.matches(',').count();
+                        if commas >= 2 {
+                            *csv_cols.entry(commas).or_insert(0) += 1;
+                        }
                     }
                 }
             }
         }
+        line_starts.push(pos);
+
+        let kind = {
+            if has_diff_git || (has_diff_minus && has_diff_plus && has_diff_hunk) {
+                DocKind::Diff
+            } else {
+                let crit_cnt = hard_err_cnt + warn_cnt;
+                if chatter_or_pass >= 5
+                    || (crit_cnt >= 2 && chatter_or_pass >= 2)
+                    || (kind_hint == Some("log")
+                        && (hard_err_cnt >= 1 || warn_cnt >= 2 || chatter_or_pass >= 1))
+                {
+                    DocKind::BuildLog
+                } else {
+                    let sample_non_empty = non_empty_cnt.min(200);
+                    let max_csv = csv_cols.values().copied().max().unwrap_or(0);
+                    if kind_hint == Some("csv")
+                        || (sample_non_empty >= 4
+                            && (pipe_rows * 100 / sample_non_empty >= 60
+                                || max_csv * 100 / sample_non_empty >= 60))
+                    {
+                        DocKind::Table
+                    } else if code_sym_cnt >= 3 && kind_hint != Some("md") {
+                        DocKind::Code
+                    } else if kind_hint != Some("md")
+                        && h2_plus_cnt == 0
+                        && (has_shebang
+                            || code_sym_cnt >= 1
+                            || yaml_kv_cnt >= 3
+                            || shell_kw_cnt >= 2)
+                    {
+                        if code_sym_cnt >= 1 {
+                            DocKind::Code
+                        } else {
+                            DocKind::Flat
+                        }
+                    } else if heading_cnt >= 2 {
+                        DocKind::Markdown
+                    } else if kind_hint.is_none() && structured_err_cnt >= 2 {
+                        DocKind::BuildLog
+                    } else {
+                        DocKind::Flat
+                    }
+                }
+            }
+        };
+
+        let total_lines = segments.len().max(1);
+        let chunks = if build_chunks {
+            parse_chunks_from_segments(text, kind, &segments, &line_starts)
+        } else {
+            Vec::new()
+        };
+
+        Self {
+            kind,
+            total_lines,
+            parsed_json,
+            json_parse_attempted,
+            segments,
+            line_signals,
+            chunks,
+        }
     }
 
-    if chatter_or_pass >= 5 || (crit_cnt >= 2 && chatter_or_pass >= 2) {
-        return DocKind::BuildLog;
-    }
-    if has_diff_git || (has_diff_minus && has_diff_plus && has_diff_hunk) {
-        return DocKind::Diff;
+    pub(crate) fn has_any_error(&self) -> bool {
+        self.line_signals.iter().enumerate().any(|(idx, &sig)| {
+            if sig == SIG_UNCOMPUTED {
+                self.segments
+                    .get(idx)
+                    .is_some_and(|s| output::is_hard_error_line(s.trim()))
+            } else {
+                (sig & SIG_ERROR) != 0
+            }
+        })
     }
 
-    let sample_non_empty = non_empty_cnt.min(200);
-    let max_csv = csv_cols.values().copied().max().unwrap_or(0);
-    if kind_hint == Some("csv")
-        || (sample_non_empty >= 4
-            && (pipe_rows * 100 / sample_non_empty >= 60 || max_csv * 100 / sample_non_empty >= 60))
-    {
-        return DocKind::Table;
+    fn trimmed_lines(&self) -> Vec<&'a str> {
+        self.segments
+            .iter()
+            .map(|seg| seg.trim_end_matches(['\n', '\r']))
+            .collect()
     }
-    if heading_cnt >= 2 {
-        return DocKind::Markdown;
-    }
-    if code_sym_cnt >= 3 && kind_hint != Some("md") {
-        return DocKind::Code;
-    }
-    DocKind::Flat
 }
+
+fn collect_segments(text: &str) -> (Vec<&str>, Vec<usize>) {
+    let segments: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut line_starts = Vec::with_capacity(segments.len() + 1);
+    let mut pos = 0usize;
+    for seg in &segments {
+        line_starts.push(pos);
+        pos += seg.len();
+    }
+    line_starts.push(pos);
+    (segments, line_starts)
+}
+
+pub(crate) fn classify_doc(text: &str, kind_hint: Option<&str>) -> DocKind {
+    DocProfile::analyze(text, kind_hint, false).kind
+}
+
+const MAX_MD_LINK_DEPTH: usize = 8;
 
 fn is_anchor_glyph(s: &str) -> bool {
     matches!(s.trim(), "§" | "¶" | "#" | "🔗")
 }
 
-/// Strips inline Markdown links `[label](url) -> label` (handling backtick labels and balanced
-/// parens/brackets) and optionally removes bare anchor glyph links such as `[§](#...)`.
-fn strip_md_links_inline(s: &str, drop_bare_anchors: bool) -> String {
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[') {
-            if let Some((_alt, next_i)) = parse_md_link_at(s, i + 1) {
-                i = next_i;
-                continue;
+struct MdDelimiters {
+    match_bracket: Vec<usize>,
+    match_paren: Vec<usize>,
+}
+
+fn precompute_md_delimiters(line: &str) -> MdDelimiters {
+    let bytes = line.as_bytes();
+    let n = bytes.len();
+    let mut match_bracket = vec![usize::MAX; n];
+    let mut match_paren = vec![usize::MAX; n];
+    let mut bracket_stack: Vec<usize> = Vec::new();
+    let mut paren_stack: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    let mut in_tick = 0usize;
+
+    while i < n {
+        if bytes[i] == b'`' {
+            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            if in_tick == 0 {
+                in_tick = run;
+            } else if in_tick == run {
+                in_tick = 0;
+            }
+            i += run;
+            continue;
+        }
+        if in_tick == 0 {
+            match bytes[i] {
+                b'[' => bracket_stack.push(i),
+                b']' => {
+                    if let Some(open) = bracket_stack.pop() {
+                        match_bracket[open] = i;
+                    }
+                }
+                b'(' => paren_stack.push(i),
+                b')' => {
+                    if let Some(open) = paren_stack.pop() {
+                        match_paren[open] = i;
+                    }
+                }
+                _ => {}
             }
         }
-        if bytes[i] == b'[' {
-            if let Some((label, next_i)) = parse_md_link_at(s, i) {
-                if drop_bare_anchors && is_anchor_glyph(label) {
-                    i = next_i;
+        i += 1;
+    }
+
+    MdDelimiters {
+        match_bracket,
+        match_paren,
+    }
+}
+
+fn scan_md_links_line(
+    line: &str,
+    strip_images: bool,
+    rewrite: &mut impl FnMut(&str, &str) -> String,
+) -> String {
+    let bytes = line.as_bytes();
+    let delim = precompute_md_delimiters(line);
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let mut in_tick = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            out.push_str(&line[i..i + run]);
+            if in_tick == 0 {
+                in_tick = run;
+            } else if in_tick == run {
+                in_tick = 0;
+            }
+            i += run;
+            continue;
+        }
+        if in_tick == 0 && strip_images && bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[') {
+            let j = delim.match_bracket[i + 1];
+            if j != usize::MAX && bytes.get(j + 1) == Some(&b'(') {
+                let k = delim.match_paren[j + 1];
+                if k != usize::MAX {
+                    i = k + 1;
                     continue;
                 }
-                if label.contains("](") {
-                    out.push_str(&strip_md_links_inline(label, drop_bare_anchors));
-                } else {
-                    out.push_str(label);
-                }
-                i = next_i;
-                continue;
             }
         }
-        let ch = s[i..].chars().next().unwrap();
+        if in_tick == 0 && bytes[i] == b'[' && (i == 0 || bytes[i - 1] != b'!') {
+            let j = delim.match_bracket[i];
+            if j != usize::MAX && bytes.get(j + 1) == Some(&b'(') {
+                let k = delim.match_paren[j + 1];
+                if k != usize::MAX {
+                    let label = &line[i + 1..j];
+                    let target = line[j + 2..k].trim();
+                    let url_only = target.split_whitespace().next().unwrap_or("");
+                    out.push_str(&rewrite(label, url_only));
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
+    }
+    out
+}
+
+pub(crate) fn rewrite_md_links_line(
+    line: &str,
+    rewrite: &mut impl FnMut(&str, &str) -> String,
+) -> String {
+    scan_md_links_line(line, false, rewrite)
+}
+
+fn strip_md_links_inline_depth(s: &str, drop_bare_anchors: bool, depth: usize) -> String {
+    let out = scan_md_links_line(s, true, &mut |label, _url| {
+        if drop_bare_anchors && is_anchor_glyph(label) {
+            return String::new();
+        }
+        if depth < MAX_MD_LINK_DEPTH && label.contains("](") {
+            strip_md_links_inline_depth(label, drop_bare_anchors, depth + 1)
+        } else {
+            label.to_string()
+        }
+    });
+    if depth > 0 {
+        return out;
     }
     let mut collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
     if drop_bare_anchors {
@@ -334,57 +728,10 @@ fn strip_md_links_inline(s: &str, drop_bare_anchors: bool) -> String {
     collapsed
 }
 
-fn parse_md_link_at(s: &str, start_bracket: usize) -> Option<(&str, usize)> {
-    let bytes = s.as_bytes();
-    if bytes.get(start_bracket) != Some(&b'[') {
-        return None;
-    }
-    let mut depth = 1usize;
-    let mut inner_tick = 0usize;
-    let mut j = start_bracket + 1;
-    while j < bytes.len() && depth > 0 {
-        if bytes[j] == b'`' {
-            let run = bytes[j..].iter().take_while(|&&b| b == b'`').count();
-            if inner_tick == 0 {
-                inner_tick = run;
-            } else if inner_tick == run {
-                inner_tick = 0;
-            }
-            j += run;
-            continue;
-        }
-        if inner_tick == 0 {
-            if bytes[j] == b'[' {
-                depth += 1;
-            } else if bytes[j] == b']' {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-        }
-        j += 1;
-    }
-    if inner_tick != 0 || depth != 0 || bytes.get(j + 1) != Some(&b'(') {
-        return None;
-    }
-    let mut k = j + 2;
-    let mut p_depth = 1usize;
-    while k < bytes.len() && p_depth > 0 {
-        if bytes[k] == b'(' {
-            p_depth += 1;
-        } else if bytes[k] == b')' {
-            p_depth -= 1;
-            if p_depth == 0 {
-                break;
-            }
-        }
-        k += 1;
-    }
-    if p_depth != 0 {
-        return None;
-    }
-    Some((&s[start_bracket + 1..j], k + 1))
+/// Strips inline Markdown links `[label](url) -> label` (handling backtick labels and balanced
+/// parens/brackets) and optionally removes bare anchor glyph links such as `[§](#...)`.
+fn strip_md_links_inline(s: &str, drop_bare_anchors: bool) -> String {
+    strip_md_links_inline_depth(s, drop_bare_anchors, 0)
 }
 
 fn is_preview_noise_line(raw_trimmed: &str, cleaned: &str) -> bool {
@@ -455,17 +802,19 @@ pub(crate) fn parse_chunks(text: &str, kind: DocKind) -> Vec<Chunk> {
     if text.is_empty() {
         return Vec::new();
     }
-    let segments: Vec<&str> = text.split_inclusive('\n').collect();
-    if segments.is_empty() {
+    let (segments, line_starts) = collect_segments(text);
+    parse_chunks_from_segments(text, kind, &segments, &line_starts)
+}
+
+fn parse_chunks_from_segments(
+    text: &str,
+    kind: DocKind,
+    segments: &[&str],
+    line_starts: &[usize],
+) -> Vec<Chunk> {
+    if text.is_empty() || segments.is_empty() {
         return Vec::new();
     }
-    let mut line_starts = Vec::with_capacity(segments.len() + 1);
-    let mut pos = 0usize;
-    for seg in &segments {
-        line_starts.push(pos);
-        pos += seg.len();
-    }
-    line_starts.push(pos);
 
     let mut chunks = Vec::new();
     match kind {
@@ -766,7 +1115,7 @@ pub(crate) fn split_for_bm25(text: &str, chunks: &[Chunk]) -> Vec<Chunk> {
             let sub_len = i.saturating_sub(sub_start) + 1;
             let is_blank = !in_fence && line.trim().is_empty();
             let at_eof = i + 1 == segs.len();
-            if (is_blank && sub_len >= 16) || sub_len >= 35 || at_eof {
+            if !in_fence && ((is_blank && sub_len >= 16) || sub_len >= 35) || at_eof {
                 let end_i = i + 1;
                 let bs = offsets[sub_start];
                 let be = offsets[end_i];
@@ -777,7 +1126,7 @@ pub(crate) fn split_for_bm25(text: &str, chunks: &[Chunk]) -> Vec<Chunk> {
                         level: c.level,
                         heading: c.heading.clone(),
                         breadcrumb: c.breadcrumb.clone(),
-                        preview: extract_preview(&text[bs..be], sub_start == 0 && !c.heading.is_empty()),
+                        preview: String::new(),
                         is_boilerplate: c.is_boilerplate,
                         has_code: c.has_code,
                         byte_start: bs,
@@ -805,11 +1154,19 @@ fn is_stopword(t: &str) -> bool {
     STOPWORDS.contains(&t)
 }
 
-fn push_ident_parts(raw: &str, out: &mut Vec<String>) {
+fn for_each_ident_part(raw: &str, emit: &mut impl FnMut(&str)) {
+    // Fast path for plain lowercase ASCII words (zero allocation / zero clone).
+    if raw.is_ascii() && !raw.contains('_') && !raw.bytes().any(|b| b.is_ascii_uppercase()) {
+        if raw.len() >= 2 {
+            emit(raw);
+        }
+        return;
+    }
+
     let lower_full = raw.to_lowercase();
     let has_non_ascii = !raw.is_ascii();
     if lower_full.chars().count() >= 2 || has_non_ascii {
-        out.push(lower_full.clone());
+        emit(&lower_full);
     }
     if !raw.contains('_') && !raw.chars().any(|c| c.is_ascii_uppercase()) {
         return;
@@ -817,11 +1174,11 @@ fn push_ident_parts(raw: &str, out: &mut Vec<String>) {
 
     let chars: Vec<char> = raw.chars().collect();
     let mut part = String::new();
-    let flush_part = |p: &mut String, out: &mut Vec<String>| {
+    let mut flush_part = |p: &mut String| {
         if !p.is_empty() {
             let lp = p.to_lowercase();
             if lp.chars().count() >= 2 && lp != lower_full {
-                out.push(lp);
+                emit(&lp);
             }
             p.clear();
         }
@@ -829,7 +1186,7 @@ fn push_ident_parts(raw: &str, out: &mut Vec<String>) {
 
     for (idx, &ch) in chars.iter().enumerate() {
         if ch == '_' {
-            flush_part(&mut part, out);
+            flush_part(&mut part);
             continue;
         }
         if idx > 0 && !part.is_empty() {
@@ -839,28 +1196,87 @@ fn push_ident_parts(raw: &str, out: &mut Vec<String>) {
                 || (prev.is_uppercase() && ch.is_uppercase() && next_lower)
                 || (prev.is_alphabetic() != ch.is_alphabetic());
             if camel_split {
-                flush_part(&mut part, out);
+                flush_part(&mut part);
             }
         }
         part.push(ch);
     }
-    flush_part(&mut part, out);
+    flush_part(&mut part);
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x309F
+            | 0x30A0..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2FA1F
+    )
+}
+
+fn for_each_cjk_ngram(cjk_run: &str, emit: &mut impl FnMut(&str)) {
+    let chars: Vec<char> = cjk_run.chars().collect();
+    if chars.is_empty() {
+        return;
+    }
+    let mut buf = String::with_capacity(8);
+    for &c in &chars {
+        buf.clear();
+        buf.push(c);
+        emit(&buf);
+    }
+    for pair in chars.windows(2) {
+        buf.clear();
+        buf.push(pair[0]);
+        buf.push(pair[1]);
+        emit(&buf);
+    }
+    if chars.len() >= 3 {
+        emit(cjk_run);
+    }
+}
+
+fn for_each_bm25_token(text: &str, mut emit: impl FnMut(&str)) {
+    let mut run_start: Option<usize> = None;
+    let mut cjk_start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        if is_cjk_char(ch) {
+            if let Some(s) = run_start.take() {
+                for_each_ident_part(&text[s..idx], &mut emit);
+            }
+            if cjk_start.is_none() {
+                cjk_start = Some(idx);
+            }
+        } else if ch.is_alphanumeric() || ch == '_' {
+            if let Some(s) = cjk_start.take() {
+                for_each_cjk_ngram(&text[s..idx], &mut emit);
+            }
+            if run_start.is_none() {
+                run_start = Some(idx);
+            }
+        } else {
+            if let Some(s) = run_start.take() {
+                for_each_ident_part(&text[s..idx], &mut emit);
+            }
+            if let Some(s) = cjk_start.take() {
+                for_each_cjk_ngram(&text[s..idx], &mut emit);
+            }
+        }
+    }
+    if let Some(s) = run_start {
+        for_each_ident_part(&text[s..], &mut emit);
+    }
+    if let Some(s) = cjk_start {
+        for_each_cjk_ngram(&text[s..], &mut emit);
+    }
 }
 
 pub(crate) fn tokenize_bm25(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
-    let mut run = String::new();
-    for ch in text.chars() {
-        if ch.is_alphanumeric() || ch == '_' {
-            run.push(ch);
-        } else if !run.is_empty() {
-            push_ident_parts(&run, &mut tokens);
-            run.clear();
-        }
-    }
-    if !run.is_empty() {
-        push_ident_parts(&run, &mut tokens);
-    }
+    for_each_bm25_token(text, |tok| tokens.push(tok.to_string()));
     tokens
 }
 
@@ -885,6 +1301,229 @@ fn find_chunk_breadcrumb(chunks: &[Chunk], line_1based: usize) -> Option<&str> {
     } else {
         None
     }
+}
+
+/// Extra bytes a query window may spend (within remaining hard budget) to finish a fenced code
+/// sample instead of cutting inside an open fence.
+const FENCE_CLOSE_SLACK: usize = 1_500;
+
+fn line_span_bytes(lines: &[&str], lo: usize, hi: usize) -> usize {
+    if lines.is_empty() || hi < lo || lo >= lines.len() {
+        return 0;
+    }
+    let end = hi.min(lines.len() - 1);
+    lines[lo..=end].iter().map(|l| l.len() + 1).sum()
+}
+
+fn fence_is_closed(text: &str) -> bool {
+    let mut ft = FenceTracker::default();
+    for line in text.lines() {
+        ft.feed_line(line);
+    }
+    ft.closing_fence().is_none()
+}
+
+/// Ensures `lo..=hi` neither starts nor ends inside an open fenced code block:
+/// - If `lo` lies inside a fence opened earlier at `open_lo < lo`, snaps `lo` back to `open_lo`.
+/// - If `hi` lies inside an open fence, extends `hi` through the closing fence when the span fits
+///   within `min(target_bytes + FENCE_CLOSE_SLACK, hard_cap_bytes)`; otherwise backs `hi` up to
+///   the line before the fence opener (`open_i - 1`), or returns `None` when the window is
+///   entirely inside an unclosable fence.
+fn settle_fence_bounds(
+    lines: &[&str],
+    mut lo: usize,
+    mut hi: usize,
+    target_bytes: usize,
+    hard_cap_bytes: usize,
+) -> Option<(usize, usize)> {
+    if lines.is_empty() || hi < lo || lo >= lines.len() || hard_cap_bytes == 0 {
+        return None;
+    }
+    hi = hi.min(lines.len() - 1);
+    let room = target_bytes
+        .saturating_add(FENCE_CLOSE_SLACK)
+        .min(hard_cap_bytes);
+
+    let mut ft = FenceTracker::default();
+    let mut open_at: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate().take(hi + 1) {
+        let was_open = ft.closing_fence().is_some();
+        ft.feed_line(line);
+        let is_open = ft.closing_fence().is_some();
+        if !was_open && is_open {
+            open_at = Some(i);
+        } else if was_open && !is_open {
+            open_at = None;
+        }
+        if i + 1 == lo {
+            lo = open_at.unwrap_or(lo);
+        }
+    }
+
+    if ft.closing_fence().is_none() {
+        while line_span_bytes(lines, lo, hi) > hard_cap_bytes && hi > lo {
+            // Do not step `hi` backward into a closed fence.
+            hi -= 1;
+            let sub: String = lines[lo..=hi].join("\n");
+            if !fence_is_closed(&sub) {
+                // Step back to before that fence's opener.
+                let mut f2 = FenceTracker::default();
+                let mut inner_open = None;
+                for (k, &l) in lines[lo..=hi].iter().enumerate() {
+                    let w = f2.closing_fence().is_some();
+                    f2.feed_line(l);
+                    let cur = f2.closing_fence().is_some();
+                    if !w && cur {
+                        inner_open = Some(lo + k);
+                    } else if w && !cur {
+                        inner_open = None;
+                    }
+                }
+                match inner_open {
+                    Some(op) if op > lo => hi = op - 1,
+                    _ => return None,
+                }
+            }
+        }
+        return (line_span_bytes(lines, lo, hi) <= hard_cap_bytes).then_some((lo, hi));
+    }
+
+    let open_i = open_at?;
+    if open_i < lo {
+        lo = open_i;
+    }
+    let mut scan = ft;
+    let mut close_at = None;
+    for (j, line) in lines.iter().enumerate().skip(hi + 1) {
+        scan.feed_line(line);
+        if scan.closing_fence().is_none() {
+            close_at = Some(j);
+            break;
+        }
+        if line_span_bytes(lines, lo, j) > room {
+            break;
+        }
+    }
+    if close_at.is_some_and(|end| line_span_bytes(lines, lo, end) <= room) {
+        return close_at.map(|end| (lo, end));
+    }
+    if open_i <= lo {
+        return None;
+    }
+    hi = open_i - 1;
+    while line_span_bytes(lines, lo, hi) > hard_cap_bytes && hi > lo {
+        hi -= 1;
+    }
+    if hi < lo || line_span_bytes(lines, lo, hi) > hard_cap_bytes {
+        None
+    } else {
+        Some((lo, hi))
+    }
+}
+
+/// Paragraph-aware window centered on the best matching line of `raw`, guaranteed UTF-8 and
+/// code-fence safe without ever cutting inside an open fenced code block.
+fn centered_snippet_with_bounds(
+    raw: &str,
+    terms: &[String],
+    q_low: &str,
+    target_bytes: usize,
+    hard_cap_bytes: usize,
+) -> (String, usize, usize) {
+    let max_bytes = target_bytes.min(hard_cap_bytes);
+    if max_bytes == 0 {
+        return (String::new(), 0, 0);
+    }
+    let lines: Vec<&str> = raw.lines().collect();
+    if lines.is_empty() {
+        return (String::new(), 0, 0);
+    }
+    if raw.len() <= max_bytes && fence_is_closed(raw) {
+        return (raw.to_string(), 0, lines.len().saturating_sub(1));
+    }
+    let lowers: Vec<String> = lines.iter().map(|l| l.to_lowercase()).collect();
+    let mut base = vec![0i64; lines.len()];
+    for (i, low) in lowers.iter().enumerate() {
+        let mut score = 0i64;
+        for t in terms {
+            if low.contains(t.as_str()) {
+                score += 3;
+            }
+        }
+        if q_low.len() >= 3 && low.contains(q_low) {
+            score += 5;
+        }
+        base[i] = score;
+    }
+    let any_match = base.iter().any(|&s| s > 0);
+    let mut best = 0usize;
+    let mut best_score = i64::MIN;
+    for i in 0..lines.len() {
+        if any_match && base[i] == 0 {
+            continue;
+        }
+        let lo = i.saturating_sub(3);
+        let hi = (i + 3).min(lines.len() - 1);
+        let score: i64 = base[lo..=hi].iter().sum();
+        if score > best_score {
+            best_score = score;
+            best = i;
+        }
+    }
+    let mut lo = best;
+    let mut hi = best;
+    while lo > 0 && !lines[lo - 1].trim().is_empty() {
+        lo -= 1;
+    }
+    while hi + 1 < lines.len() && !lines[hi + 1].trim().is_empty() {
+        hi += 1;
+    }
+    let mut size: usize = lines[lo..=hi].iter().map(|l| l.len() + 1).sum();
+    let mut expand_before = lo > 0;
+    while size < max_bytes {
+        if expand_before && lo > 0 {
+            lo -= 1;
+            size += lines[lo].len() + 1;
+        } else if hi + 1 < lines.len() {
+            hi += 1;
+            size += lines[hi].len() + 1;
+        } else if lo > 0 {
+            lo -= 1;
+            size += lines[lo].len() + 1;
+        } else {
+            break;
+        }
+        expand_before = !expand_before;
+    }
+    while size > max_bytes && (hi > best || lo < best) {
+        if hi.saturating_sub(best) >= best.saturating_sub(lo) && hi > best {
+            size = size.saturating_sub(lines[hi].len() + 1);
+            hi -= 1;
+        } else if lo < best {
+            size = size.saturating_sub(lines[lo].len() + 1);
+            lo += 1;
+        } else {
+            size = size.saturating_sub(lines[hi].len() + 1);
+            hi -= 1;
+        }
+    }
+    let Some((lo, hi)) = settle_fence_bounds(&lines, lo, hi, max_bytes, hard_cap_bytes) else {
+        return (String::new(), 0, 0);
+    };
+    let window = lines[lo..=hi].join("\n");
+    debug_assert!(fence_is_closed(&window));
+    (window, lo, hi)
+}
+
+#[cfg(test)]
+fn centered_snippet(
+    raw: &str,
+    terms: &[String],
+    q_low: &str,
+    target_bytes: usize,
+    hard_cap_bytes: usize,
+) -> String {
+    centered_snippet_with_bounds(raw, terms, q_low, target_bytes, hard_cap_bytes).0
 }
 
 #[derive(Debug, Clone)]
@@ -980,9 +1619,39 @@ pub(crate) fn extract_query_chunks(
     line_offset: usize,
     jump_hint: &JumpHint,
 ) -> String {
-    let kind = classify_doc(text, kind_hint);
-    let base_chunks = parse_chunks(text, kind);
-    let sub_chunks = split_for_bm25(text, &base_chunks);
+    extract_query_chunks_with_structure(
+        text,
+        query,
+        budget_bytes,
+        kind_hint,
+        line_offset,
+        jump_hint,
+        None,
+    )
+}
+
+/// `extract_query_chunks` reusing a cached structure built for exactly `text`
+/// with the `md` hint; any mismatch falls back to a fresh analyze.
+pub(crate) fn extract_query_chunks_with_structure(
+    text: &str,
+    query: &str,
+    budget_bytes: usize,
+    kind_hint: Option<&str>,
+    line_offset: usize,
+    jump_hint: &JumpHint,
+    structure: Option<&CachedStructure>,
+) -> String {
+    let structure = md_structure_for(structure, text, kind_hint);
+    let owned_profile;
+    let owned_sub_chunks;
+    let (kind, base_chunks, sub_chunks): (DocKind, &[Chunk], &[Chunk]) = match structure {
+        Some(s) => (s.kind, &s.chunks, &s.sub_chunks),
+        None => {
+            owned_profile = DocProfile::analyze(text, kind_hint, true);
+            owned_sub_chunks = split_for_bm25(text, &owned_profile.chunks);
+            (owned_profile.kind, &owned_profile.chunks, &owned_sub_chunks)
+        }
+    };
     let terms = query_terms(query);
 
     if sub_chunks.is_empty() || terms.is_empty() {
@@ -990,12 +1659,13 @@ pub(crate) fn extract_query_chunks(
         if budget_bytes > 0 {
             let rem = budget_bytes.saturating_sub(res.len());
             if rem > 0 {
-                res.push_str(&smart_digest(
+                res.push_str(&smart_digest_with_structure(
                     text,
                     rem,
                     kind_hint,
                     line_offset,
                     jump_hint,
+                    structure,
                 ));
             }
             return truncate_utf8_fence_safe(&res, budget_bytes);
@@ -1004,40 +1674,65 @@ pub(crate) fn extract_query_chunks(
     }
 
     let n_docs = sub_chunks.len() as f64;
-    let mut chunk_tfs: Vec<(HashMap<String, f64>, usize)> = Vec::with_capacity(sub_chunks.len());
-    let mut df: HashMap<String, usize> = HashMap::new();
+    let k_terms = terms.len();
+    let term_index: HashMap<&str, usize> = terms
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.as_str(), i))
+        .collect();
+    // Sparse query-only BM25 accumulator: O(k + total_hits) memory, zero per-chunk HashMaps,
+    // and bit-exact floating-point parity with full-vocab BM25.
+    let mut chunk_hits: Vec<(Vec<(usize, f64)>, usize)> = Vec::with_capacity(sub_chunks.len());
+    let mut df: Vec<usize> = vec![0; k_terms];
+    let mut scratch_tf: Vec<f64> = vec![0.0; k_terms];
+    let mut touched: Vec<usize> = Vec::new();
     let mut total_len = 0usize;
 
-    for c in &sub_chunks {
-        let mut counts: HashMap<String, f64> = HashMap::new();
-        let body_toks = tokenize_bm25(&text[c.byte_start..c.byte_end]);
-        let doc_len = body_toks.len().max(1);
-        total_len += doc_len;
-        for tok in body_toks {
-            *counts.entry(tok).or_insert(0.0) += 1.0;
-        }
-        if !c.breadcrumb.is_empty() {
-            for tok in tokenize_bm25(&c.breadcrumb) {
-                *counts.entry(tok).or_insert(0.0) += 2.5;
+    for c in sub_chunks {
+        let mut body_count = 0usize;
+        for_each_bm25_token(&text[c.byte_start..c.byte_end], |tok| {
+            body_count += 1;
+            if let Some(&ti) = term_index.get(tok) {
+                if scratch_tf[ti] == 0.0 {
+                    touched.push(ti);
+                }
+                scratch_tf[ti] += 1.0;
             }
+        });
+        let doc_len = body_count.max(1);
+        total_len += doc_len;
+        if !c.breadcrumb.is_empty() {
+            for_each_bm25_token(&c.breadcrumb, |tok| {
+                if let Some(&ti) = term_index.get(tok) {
+                    if scratch_tf[ti] == 0.0 {
+                        touched.push(ti);
+                    }
+                    scratch_tf[ti] += 2.5;
+                }
+            });
         }
-        for term in counts.keys() {
-            *df.entry(term.clone()).or_insert(0) += 1;
+        // Sort touched indices so f64 summation matches original `for term in &terms` order.
+        touched.sort_unstable();
+        let mut sparse = Vec::with_capacity(touched.len());
+        for ti in touched.drain(..) {
+            df[ti] += 1;
+            sparse.push((ti, scratch_tf[ti]));
+            scratch_tf[ti] = 0.0;
         }
-        chunk_tfs.push((counts, doc_len));
+        chunk_hits.push((sparse, doc_len));
     }
 
     let avg_len = (total_len as f64 / n_docs).max(1.0);
     let q_low = query.trim().to_lowercase();
     let mut scored: Vec<(usize, f64)> = Vec::with_capacity(sub_chunks.len());
 
-    for (idx, (counts, doc_len)) in chunk_tfs.iter().enumerate() {
+    for (idx, (sparse, doc_len)) in chunk_hits.iter().enumerate() {
+        if sparse.is_empty() {
+            continue;
+        }
         let mut score = 0.0f64;
-        for term in &terms {
-            let Some(&tf) = counts.get(term) else {
-                continue;
-            };
-            let term_df = df.get(term).copied().unwrap_or(1) as f64;
+        for &(ti, tf) in sparse {
+            let term_df = df[ti].max(1) as f64;
             let idf = ((n_docs - term_df + 0.5) / (term_df + 0.5) + 1.0).ln().max(0.1);
             let k1 = 1.2;
             let b = 0.75;
@@ -1061,7 +1756,7 @@ pub(crate) fn extract_query_chunks(
 
     if scored.is_empty() {
         let header = format!("[no matches for query '{query}' — showing document map]\n");
-        let digest = smart_digest(
+        let digest = smart_digest_with_structure(
             text,
             if budget_bytes == 0 {
                 4096
@@ -1071,6 +1766,7 @@ pub(crate) fn extract_query_chunks(
             kind_hint,
             line_offset,
             jump_hint,
+            structure,
         );
         let out = format!("{header}{digest}");
         return if budget_bytes > 0 {
@@ -1115,47 +1811,73 @@ pub(crate) fn extract_query_chunks(
     let mut excluded = HashSet::new();
     let mut out = String::new();
     let per_hit_fallback_cap = body_budget.max(180);
+    let mut emitted_hits = 0usize;
 
-    for (pos, &idx) in chosen_indices.iter().enumerate() {
-        if pos > 0 {
-            out.push_str("\n---\n");
-        }
+    for &idx in &chosen_indices {
+        let sep = if emitted_hits > 0 { "\n---\n" } else { "" };
         let c = &sub_chunks[idx];
-        excluded.insert(c.start_line);
-        let s = c.start_line + line_offset;
-        let e = c.end_line + line_offset;
+        let raw_slice_full = &text[c.byte_start..c.byte_end];
+        let trimmed_lead_lines = raw_slice_full
+            .len()
+            .saturating_sub(raw_slice_full.trim_start().len());
+        let leading_newlines = raw_slice_full[..trimmed_lead_lines]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count();
+        let raw_slice = raw_slice_full.trim();
+        let est_s = c.start_line + line_offset;
+        let est_e = c.end_line + line_offset;
+        let est_tag_len = if c.breadcrumb.is_empty() {
+            format!("[in: L{est_s}-{est_e}]\n").len() + 4
+        } else {
+            format!("[in: {} (L{est_s}-{est_e})]\n", c.breadcrumb).len() + 4
+        };
+        let overhead = out.len() + sep.len() + est_tag_len;
+        let avail = eff_budget
+            .saturating_sub(overhead + jump_str.len() + 32)
+            .min(per_hit_fallback_cap);
+        let hard_cap = eff_budget.saturating_sub(overhead + 1);
+        if avail == 0 || hard_cap == 0 {
+            break;
+        }
+        let (snippet, rel_lo, rel_hi) =
+            centered_snippet_with_bounds(raw_slice, &terms, &q_low, avail, hard_cap);
+        if snippet.trim().is_empty() {
+            continue;
+        }
+        let s = c.start_line + leading_newlines + rel_lo + line_offset;
+        let e = c.start_line + leading_newlines + rel_hi + line_offset;
         let tag = if c.breadcrumb.is_empty() {
             format!("[in: L{s}-{e}]\n")
         } else {
             format!("[in: {} (L{s}-{e})]\n", c.breadcrumb)
         };
-        let raw_slice = text[c.byte_start..c.byte_end].trim();
-        let avail = eff_budget
-            .saturating_sub(out.len() + tag.len() + jump_str.len() + 32)
-            .min(per_hit_fallback_cap);
-        if avail == 0 {
-            break;
-        }
+        excluded.insert(c.start_line);
+        out.push_str(sep);
         out.push_str(&tag);
-        let snippet = if raw_slice.len() <= avail {
-            let mut ft = FenceTracker::default();
-            for l in raw_slice.lines() {
-                ft.feed_line(l);
-            }
-            if let Some(close) = ft.closing_fence() {
-                format!("{raw_slice}\n{close}")
-            } else {
-                raw_slice.to_string()
-            }
-        } else {
-            truncate_utf8_fence_safe(raw_slice, avail)
-        };
-        out.push_str(&snippet);
+        out.push_str(snippet.trim_end_matches('\n'));
         out.push('\n');
+        emitted_hits += 1;
+    }
+
+    if emitted_hits == 0 {
+        let digest = smart_digest_with_structure(
+            text,
+            eff_budget,
+            kind_hint,
+            line_offset,
+            jump_hint,
+            structure,
+        );
+        return if budget_bytes > 0 && digest.len() > budget_bytes {
+            truncate_utf8_fence_safe(&digest, budget_bytes)
+        } else {
+            digest
+        };
     }
 
     let rem_space = eff_budget.saturating_sub(out.len() + jump_str.len() + 8);
-    let index_line = format_section_index(&base_chunks, &excluded, line_offset, rem_space);
+    let index_line = format_section_index(base_chunks, &excluded, line_offset, rem_space);
     if !index_line.is_empty() {
         out.push('\n');
         out.push_str(&index_line);
@@ -1172,18 +1894,39 @@ pub(crate) fn extract_query_chunks(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn extract_find_with_breadcrumbs(
     text: &str,
     pattern: &str,
     line_offset: usize,
+) -> Result<String, (i32, String)> {
+    extract_find_with_breadcrumbs_cached(text, pattern, line_offset, None)
+}
+
+/// `--find` with breadcrumbs, reusing the cached no-hint find map when it was
+/// built for exactly `text`; otherwise builds it fresh as before caching.
+pub(crate) fn extract_find_with_breadcrumbs_cached(
+    text: &str,
+    pattern: &str,
+    line_offset: usize,
+    structure: Option<&CachedStructure>,
 ) -> Result<String, (i32, String)> {
     let matcher = RegexMatcherBuilder::new()
         .case_insensitive(true)
         .build(pattern)
         .map_err(|e| (2, format!("fetch --find: invalid regex '{pattern}': {e}")))?;
 
-    let kind = classify_doc(text, None);
-    let chunks = parse_chunks(text, kind);
+    let owned_chunks;
+    let chunks: &[Chunk] = match structure
+        .filter(|s| s.applies_to(text))
+        .and_then(|s| s.find_chunks.as_deref())
+    {
+        Some(f) => f,
+        None => {
+            owned_chunks = parse_chunks(text, classify_doc(text, None));
+            &owned_chunks
+        }
+    };
     let lines: Vec<&str> = text.lines().collect();
     if lines.is_empty() {
         return Ok(format!("[no matches for '{pattern}']"));
@@ -1215,7 +1958,7 @@ pub(crate) fn extract_find_with_breadcrumbs(
         }
         let s = lo + 1 + line_offset;
         let e = hi + 1 + line_offset;
-        if let Some(bc) = find_chunk_breadcrumb(&chunks, lo + 1) {
+        if let Some(bc) = find_chunk_breadcrumb(chunks, lo + 1) {
             out.push_str(&format!("[in: {bc} (L{s}-{e})]\n"));
         } else {
             out.push_str(&format!("[in: L{s}-{e}]\n"));
@@ -1283,37 +2026,43 @@ fn json_skeleton(val: &Value, depth: usize) -> Value {
     }
 }
 
-fn digest_json(text: &str, budget_bytes: usize, jump_hint: &JumpHint) -> String {
+fn digest_json(
+    text: &str,
+    budget_bytes: usize,
+    jump_hint: &JumpHint,
+    pre_parsed: Option<&Value>,
+    json_parse_attempted: bool,
+) -> String {
     let trimmed = text.trim();
     let total_bytes = text.len();
     let total_lines = text.lines().count().max(1);
     let jump = format_jump_line(jump_hint, budget_bytes, None, None, true);
 
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        let shape = match &val {
+    let owned_val = if pre_parsed.is_none() && !json_parse_attempted {
+        serde_json::from_str::<Value>(trimmed).ok()
+    } else {
+        None
+    };
+    if let Some(val) = pre_parsed.or(owned_val.as_ref()) {
+        let shape = match val {
             Value::Array(a) => format!("array({} items)", a.len()),
             Value::Object(m) => format!("object({} keys)", m.len()),
             _ => "value".to_string(),
         };
-        let skel = json_skeleton(&val, 0);
+        let skel = json_skeleton(val, 0);
         let pretty = serde_json::to_string_pretty(&skel).unwrap_or_else(|_| skel.to_string());
         let hdr = format!("[json {shape} · {total_bytes}B, {total_lines} lines]\n");
-        let max_body = budget_bytes.saturating_sub(hdr.len() + jump.len() + 4);
-        let body = if pretty.len() <= max_body {
-            pretty
+        let footer = if jump.is_empty() {
+            String::new()
         } else {
-            truncate_utf8_fence_safe(&pretty, max_body)
+            format!("\n{jump}")
         };
-        let combined = if jump.is_empty() {
-            format!("{hdr}{body}")
-        } else {
-            format!("{hdr}{body}\n{jump}")
-        };
-        return if budget_bytes > 0 && combined.len() > budget_bytes {
-            truncate_utf8_fence_safe(&combined, budget_bytes)
-        } else {
-            combined
-        };
+        return output::BudgetFrame {
+            header: &hdr,
+            body: &pretty,
+            footer: &footer,
+        }
+        .render(budget_bytes, output::CutMode::Head);
     }
 
     // Try NDJSON
@@ -1329,35 +2078,33 @@ fn digest_json(text: &str, budget_bytes: usize, jump_hint: &JumpHint) -> String 
                 let plast = serde_json::to_string(&sk_last).unwrap_or_default();
                 body.push_str(&format!("\nlast record: {plast}"));
             }
-            let max_body = budget_bytes.saturating_sub(jump.len() + 2);
-            let capped = truncate_utf8_fence_safe(&body, max_body);
-            let combined = if jump.is_empty() {
-                capped
+            let footer = if jump.is_empty() {
+                String::new()
             } else {
-                format!("{capped}\n{jump}")
+                format!("\n{jump}")
             };
-            return if budget_bytes > 0 && combined.len() > budget_bytes {
-                truncate_utf8_fence_safe(&combined, budget_bytes)
-            } else {
-                combined
-            };
+            return output::BudgetFrame {
+                header: "",
+                body: &body,
+                footer: &footer,
+            }
+            .render(budget_bytes, output::CutMode::Head);
         }
     }
 
     // Truncated / malformed JSON fallback
     let hdr = format!("[json preview · {total_bytes}B (incomplete or invalid JSON)]\n");
-    let avail = budget_bytes.saturating_sub(hdr.len() + jump.len() + 2);
-    let preview = truncate_utf8_fence_safe(trimmed, avail);
-    let combined = if jump.is_empty() {
-        format!("{hdr}{preview}")
+    let footer = if jump.is_empty() {
+        String::new()
     } else {
-        format!("{hdr}{preview}\n{jump}")
+        format!("\n{jump}")
     };
-    if budget_bytes > 0 && combined.len() > budget_bytes {
-        truncate_utf8_fence_safe(&combined, budget_bytes)
-    } else {
-        combined
+    output::BudgetFrame {
+        header: &hdr,
+        body: trimmed,
+        footer: &footer,
     }
+    .render(budget_bytes, output::CutMode::Head)
 }
 
 fn digest_table(text: &str, budget_bytes: usize, line_offset: usize, jump_hint: &JumpHint) -> String {
@@ -1416,14 +2163,433 @@ fn digest_table(text: &str, budget_bytes: usize, line_offset: usize, jump_hint: 
     truncate_utf8_fence_safe(&out, budget_bytes)
 }
 
-fn digest_build_log(
+#[derive(Clone, Copy)]
+struct DiagBlock {
+    start_idx: usize,
+    end_idx: usize,
+}
+
+fn is_error_pre_context(raw_line: &str) -> bool {
+    let tr = raw_line.trim();
+    tr.starts_with(">   ")
+        || tr.starts_with("● ")
+        || (tr.starts_with("____") && tr.ends_with("____"))
+        || (tr.starts_with("---- ") && tr.ends_with(" stdout ----"))
+}
+
+fn is_error_continuation(raw_line: &str) -> bool {
+    let tr = raw_line.trim();
+    if tr.is_empty() || output::is_build_chatter(tr) || output::is_passing_test_line(tr) {
+        return false;
+    }
+    if raw_line.starts_with('\t')
+        || raw_line.starts_with("  ")
+        || (raw_line.starts_with(' ') && tr.starts_with(['|', '-', '>', '^', '~', '=']))
+    {
+        return true;
+    }
+    if tr.starts_with('|')
+        || tr.starts_with("-->")
+        || tr.starts_with("= note:")
+        || tr.starts_with("= help:")
+        || tr.starts_with("note:")
+        || tr.starts_with("help:")
+        || tr.starts_with("hint:")
+        || tr.starts_with("E   ")
+        || tr.starts_with(">   ")
+        || tr.starts_with("→ ")
+        || tr.starts_with("❯ ")
+        || tr.starts_with("goroutine ")
+        || tr.starts_with("at ")
+        || tr.starts_with("File \"")
+        || tr.starts_with("Caused by:")
+        || tr.starts_with("Expected:")
+        || tr.starts_with("Received:")
+        || tr.starts_with("left:")
+        || tr.starts_with("right:")
+        || tr.starts_with("详情")
+        || tr.starts_with("原因")
+        || tr.starts_with("堆栈")
+    {
+        return true;
+    }
+    tr.split_once('|').is_some_and(|(lhs, _)| {
+        let lhs_t = lhs.trim();
+        !lhs_t.is_empty() && lhs_t.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+fn merge_overlapping_blocks(mut blocks: Vec<DiagBlock>) -> Vec<DiagBlock> {
+    if blocks.len() <= 1 {
+        return blocks;
+    }
+    blocks.sort_by_key(|b| (b.start_idx, b.end_idx));
+    let mut merged: Vec<DiagBlock> = Vec::with_capacity(blocks.len());
+    for b in blocks {
+        if let Some(prev) = merged.last_mut() {
+            if b.start_idx <= prev.end_idx {
+                prev.end_idx = prev.end_idx.max(b.end_idx);
+                continue;
+            }
+        }
+        merged.push(b);
+    }
+    merged
+}
+
+fn extract_diagnostic_blocks_with_signals(
+    lines: &[&str],
+    line_signals: Option<&[u8]>,
+) -> (Vec<DiagBlock>, Vec<DiagBlock>, usize) {
+    let mut raw_errors: Vec<DiagBlock> = Vec::new();
+    let mut raw_warn_indices: Vec<usize> = Vec::new();
+    let mut folded_progress = 0usize;
+    let mut lower_buf = String::with_capacity(256);
+
+    let signal_for = |idx: usize, tr: &str, lbuf: &mut String| -> (bool, output::SignalLevel) {
+        if let Some(sigs) = line_signals {
+            if let Some(&b) = sigs.get(idx) {
+                if b != SIG_UNCOMPUTED {
+                    let chatter = (b & SIG_CHATTER_OR_PASS) != 0;
+                    let level = if (b & SIG_ERROR) != 0 {
+                        output::SignalLevel::Error
+                    } else if (b & SIG_WARNING) != 0 {
+                        output::SignalLevel::Warning
+                    } else {
+                        output::SignalLevel::None
+                    };
+                    return (chatter, level);
+                }
+            }
+        }
+        let sig = output::analyze_signal_line_with_buf(tr, lbuf);
+        (sig.is_chatter_or_pass, sig.level)
+    };
+
+    let mut i = 0usize;
+    while i < lines.len() {
+        let tr = lines[i].trim();
+        let (is_chatter, level) = signal_for(i, tr, &mut lower_buf);
+        if is_chatter {
+            folded_progress += 1;
+            i += 1;
+            continue;
+        }
+        match level {
+            output::SignalLevel::Error => {
+                let mut start = i;
+                if i > 0
+                    && raw_errors.last().is_none_or(|prev| i - 1 > prev.end_idx)
+                    && is_error_pre_context(lines[i - 1])
+                {
+                    start = i - 1;
+                } else if i >= 2
+                    && lines[i - 1].trim().is_empty()
+                    && raw_errors.last().is_none_or(|prev| i - 2 > prev.end_idx)
+                    && is_error_pre_context(lines[i - 2])
+                {
+                    start = i - 2;
+                }
+                lower_buf.clear();
+                lower_buf.push_str(tr);
+                lower_buf.make_ascii_lowercase();
+                let is_panic_header = lower_buf.contains("panicked at");
+                let is_trace_header = is_panic_header
+                    || lower_buf.contains("traceback")
+                    || lower_buf.contains("stack trace")
+                    || lower_buf.contains("thread '")
+                    || lower_buf.starts_with("panic:")
+                    || lower_buf.starts_with("goroutine ")
+                    || lower_buf.contains("exception in thread");
+                let mut end = i;
+                let mut saw_indented = false;
+                let max_cont = if is_trace_header { 64 } else { 14 };
+                let limit = (i + max_cont).min(lines.len());
+                let mut next = i + 1;
+                while next < limit {
+                    let nline = lines[next];
+                    let ntr = nline.trim();
+                    if ntr.is_empty() {
+                        break;
+                    }
+                    let (n_chatter, n_level) = signal_for(next, ntr, &mut lower_buf);
+                    if n_chatter {
+                        break;
+                    }
+                    if is_error_continuation(nline) {
+                        if nline.starts_with([' ', '\t']) {
+                            saw_indented = true;
+                        }
+                        end = next;
+                        next += 1;
+                        continue;
+                    }
+                    // Rust 1.73+ prints panic messages and assertion diffs on unindented lines
+                    // immediately following `thread '...' panicked at ...:` until the next blank line.
+                    if is_panic_header
+                        && !ntr.starts_with("---- ")
+                        && !ntr.starts_with("test result:")
+                        && ntr != "failures:"
+                        && n_level != output::SignalLevel::Warning
+                    {
+                        end = next;
+                        next += 1;
+                        continue;
+                    }
+                    // Closing unindented exception line right after an indented traceback frame.
+                    if is_trace_header
+                        && saw_indented
+                        && !nline.starts_with([' ', '\t'])
+                        && (ntr.contains(':') || n_level == output::SignalLevel::Error)
+                    {
+                        end = next;
+                    }
+                    break;
+                }
+                raw_errors.push(DiagBlock {
+                    start_idx: start,
+                    end_idx: end,
+                });
+                i = end + 1;
+            }
+            output::SignalLevel::Warning => {
+                raw_warn_indices.push(i);
+                i += 1;
+            }
+            output::SignalLevel::None => {
+                i += 1;
+            }
+        }
+    }
+
+    let error_blocks = merge_overlapping_blocks(raw_errors);
+
+    let mut raw_warnings: Vec<DiagBlock> = Vec::new();
+    for wi in raw_warn_indices {
+        if error_blocks
+            .iter()
+            .any(|b| wi >= b.start_idx && wi <= b.end_idx)
+        {
+            continue;
+        }
+        let mut end = wi;
+        let limit = (wi + 20).min(lines.len());
+        let mut next = wi + 1;
+        while next < limit {
+            if error_blocks
+                .iter()
+                .any(|b| next >= b.start_idx && next <= b.end_idx)
+            {
+                break;
+            }
+            let nline = lines[next];
+            let ntr = nline.trim();
+            if ntr.is_empty() {
+                break;
+            }
+            let (n_chatter, n_level) = signal_for(next, ntr, &mut lower_buf);
+            if n_chatter || n_level != output::SignalLevel::None {
+                break;
+            }
+            if is_error_continuation(nline) {
+                end = next;
+                next += 1;
+            } else {
+                break;
+            }
+        }
+        raw_warnings.push(DiagBlock {
+            start_idx: wi,
+            end_idx: end,
+        });
+    }
+    let warning_blocks = merge_overlapping_blocks(raw_warnings);
+
+    (error_blocks, warning_blocks, folded_progress)
+}
+
+fn truncate_diag_line_utf8(line: &str, max_bytes: usize) -> String {
+    let clean = line.trim_end_matches(['\r', ' ', '\t']);
+    if max_bytes == 0 {
+        return String::new();
+    }
+    if clean.len() <= max_bytes {
+        return clean.to_string();
+    }
+    if max_bytes <= 3 {
+        return output::fit_utf8_fence_safe(clean, max_bytes, output::CutMode::Head);
+    }
+    output::BudgetFrame {
+        header: "",
+        body: clean,
+        footer: "…",
+    }
+    .render(max_bytes, output::CutMode::Head)
+}
+
+fn format_diag_block(
+    lines: &[&str],
+    block: &DiagBlock,
+    line_offset: usize,
+    max_line_bytes: usize,
+) -> String {
+    let mut s = format!(
+        "L{}: {}\n",
+        block.start_idx + 1 + line_offset,
+        truncate_diag_line_utf8(lines[block.start_idx], max_line_bytes)
+    );
+    let tail_end = block.end_idx.min(lines.len().saturating_sub(1));
+    if block.start_idx < tail_end {
+        for &line in &lines[(block.start_idx + 1)..=tail_end] {
+            s.push_str(&truncate_diag_line_utf8(line, max_line_bytes));
+            s.push('\n');
+        }
+    }
+    s
+}
+
+fn format_diagnostic_blocks_budgeted(
+    blocks: &[DiagBlock],
+    lines: &[&str],
+    line_offset: usize,
+    budget: usize,
+    label: &str,
+) -> (String, usize, usize) {
+    if blocks.is_empty() || budget < 24 {
+        return (String::new(), blocks.len(), 0);
+    }
+    let max_line_bytes = (budget / 2).clamp(160, 480);
+
+    // Fast path: emit all blocks in document order if they fit within `budget`.
+    let mut all_out = String::new();
+    let mut all_fit = true;
+    let mut max_end = 0usize;
+    for b in blocks {
+        let formatted = format_diag_block(lines, b, line_offset, max_line_bytes);
+        if all_out.len() + formatted.len() > budget {
+            all_fit = false;
+            break;
+        }
+        all_out.push_str(&formatted);
+        max_end = max_end.max(b.end_idx);
+    }
+    if all_fit {
+        return (all_out, 0, max_end);
+    }
+
+    if blocks.len() == 1 {
+        let formatted = format_diag_block(lines, &blocks[0], line_offset, max_line_bytes);
+        if formatted.len() > budget && formatted.lines().count() > 6 && budget >= 160 {
+            let mut cut = output::truncate_head_tail_strict(&formatted, budget.saturating_sub(1), "");
+            if !cut.is_empty() && !cut.ends_with('\n') && cut.len() < budget {
+                cut.push('\n');
+            }
+            return (cut, 0, blocks[0].end_idx);
+        }
+        let mut cut = truncate_utf8_fence_safe(&formatted, budget.saturating_sub(1));
+        if !cut.is_empty() && !cut.ends_with('\n') && cut.len() < budget {
+            cut.push('\n');
+        }
+        return (cut, 0, blocks[0].end_idx);
+    }
+
+    let marker_reserve = 44usize;
+    if budget <= marker_reserve + 32 {
+        let formatted = format_diag_block(lines, &blocks[0], line_offset, max_line_bytes);
+        let mut cut = truncate_utf8_fence_safe(&formatted, budget.saturating_sub(1));
+        if !cut.is_empty() && !cut.ends_with('\n') && cut.len() < budget {
+            cut.push('\n');
+        }
+        return (cut, blocks.len().saturating_sub(1), blocks[0].end_idx);
+    }
+
+    let usable = budget.saturating_sub(marker_reserve);
+    let head_budget = (usable * 55) / 100;
+
+    let mut head_str = String::new();
+    let mut head_cnt = 0usize;
+    let mut max_emitted_end = 0usize;
+    while head_cnt < blocks.len() - 1 {
+        let formatted = format_diag_block(lines, &blocks[head_cnt], line_offset, max_line_bytes);
+        if head_str.len() + formatted.len() > head_budget {
+            break;
+        }
+        head_str.push_str(&formatted);
+        max_emitted_end = max_emitted_end.max(blocks[head_cnt].end_idx);
+        head_cnt += 1;
+    }
+    if head_cnt == 0 {
+        let formatted = format_diag_block(lines, &blocks[0], line_offset, max_line_bytes);
+        head_str = truncate_utf8_fence_safe(&formatted, head_budget.saturating_sub(1));
+        if !head_str.is_empty() && !head_str.ends_with('\n') {
+            head_str.push('\n');
+        }
+        max_emitted_end = blocks[0].end_idx;
+        head_cnt = 1;
+    }
+
+    let tail_budget = budget.saturating_sub(head_str.len() + marker_reserve);
+    let mut tail_items: Vec<(usize, String)> = Vec::new();
+    let mut tail_used = 0usize;
+    for idx in (head_cnt..blocks.len()).rev() {
+        let formatted = format_diag_block(lines, &blocks[idx], line_offset, max_line_bytes);
+        if tail_used + formatted.len() > tail_budget {
+            break;
+        }
+        tail_used += formatted.len();
+        tail_items.push((idx, formatted));
+    }
+    if tail_items.is_empty() && head_cnt < blocks.len() && tail_budget >= 24 {
+        let last_idx = blocks.len() - 1;
+        let formatted = format_diag_block(lines, &blocks[last_idx], line_offset, max_line_bytes);
+        let mut cut = truncate_utf8_fence_safe(&formatted, tail_budget.saturating_sub(1));
+        if !cut.is_empty() && !cut.ends_with('\n') && cut.len() < tail_budget {
+            cut.push('\n');
+        }
+        if !cut.is_empty() {
+            tail_items.push((last_idx, cut));
+        }
+    }
+    tail_items.reverse();
+
+    let omitted = blocks.len().saturating_sub(head_cnt + tail_items.len());
+    let mut out = head_str;
+    if omitted > 0 {
+        out.push_str(&format!("... [{omitted} {label} block(s) omitted] ...\n"));
+    }
+    for (idx, s) in tail_items {
+        out.push_str(&s);
+        max_emitted_end = max_emitted_end.max(blocks[idx].end_idx);
+    }
+    if out.len() > budget {
+        out = truncate_utf8_fence_safe(&out, budget);
+    }
+    (out, omitted, max_emitted_end)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct BuildLogPolicy {
+    pub exit_failed: bool,
+    pub preserve_warnings: bool,
+    pub force_fold_warnings: bool,
+}
+
+fn is_in_blocks(idx: usize, blocks: &[DiagBlock]) -> bool {
+    blocks
+        .iter()
+        .any(|b| idx >= b.start_idx && idx <= b.end_idx)
+}
+
+fn digest_build_log_with_profile(
+    profile: &DocProfile<'_>,
     text: &str,
     budget_bytes: usize,
     line_offset: usize,
     jump_hint: &JumpHint,
+    policy: BuildLogPolicy,
 ) -> String {
     let folded = output::fold_compact(text);
-    let total_lines = text.lines().count().max(1);
+    let total_lines = profile.total_lines.max(1);
     let jump = format_jump_line(
         jump_hint,
         budget_bytes,
@@ -1431,7 +2597,7 @@ fn digest_build_log(
         None,
         false,
     );
-    if folded.len() + jump.len() + 2 <= budget_bytes {
+    if !policy.force_fold_warnings && folded.len() + jump.len() + 2 <= budget_bytes {
         return if jump.is_empty() {
             folded
         } else if folded.ends_with('\n') {
@@ -1441,42 +2607,122 @@ fn digest_build_log(
         };
     }
 
-    let lines: Vec<&str> = text.lines().collect();
-    let mut crit_lines = Vec::new();
-    let mut folded_progress = 0usize;
-    for (idx, line) in lines.iter().enumerate() {
-        let tr = line.trim();
-        if output::is_build_chatter(tr) || output::is_passing_test_line(tr) {
-            folded_progress += 1;
-        } else if output::is_critical_signal_line(tr) {
-            crit_lines.push(format!("L{}: {}", idx + 1 + line_offset, line.trim_end()));
+    let lines = profile.trimmed_lines();
+    let (error_blocks, warning_blocks, folded_progress) =
+        extract_diagnostic_blocks_with_signals(&lines, Some(&profile.line_signals));
+
+    let mut out = format!(
+        "[build/test log: {} lines, {} folded progress, {} error block(s), {} warning(s)]\n",
+        lines.len(),
+        folded_progress,
+        error_blocks.len(),
+        warning_blocks.len()
+    );
+
+    let show_warnings_inline = if error_blocks.is_empty() {
+        // Anti-collapse guard: never hide warnings on warning-audit commands (clippy/--warnings)
+        // or when exit != 0 failed with 0 error blocks (e.g. `-D warnings`, `--max-warnings=0`).
+        policy.preserve_warnings || policy.exit_failed
+    } else {
+        // When errors/failures exist, errors come first (~85% of budget); only show warnings
+        // inline if explicitly auditing warnings AND all errors fit with spare room.
+        policy.preserve_warnings
+    };
+
+    let folded_warn_note = if !warning_blocks.is_empty() && !show_warnings_inline {
+        format!(
+            "[{} warning(s) folded — re-run with clippy/--warnings or inspect spill file]\n",
+            warning_blocks.len()
+        )
+    } else {
+        String::new()
+    };
+
+    let diag_start_len = out.len();
+    let avail = budget_bytes.saturating_sub(out.len() + folded_warn_note.len() + jump.len() + 16);
+    let errors_reach_eof = error_blocks
+        .last()
+        .is_some_and(|b| b.end_idx + 1 >= lines.len());
+    let tail_budget = if !error_blocks.is_empty() {
+        if errors_reach_eof {
+            0
+        } else if budget_bytes < 900 {
+            (avail * 15 / 100).min(100)
+        } else {
+            (avail * 15 / 100).clamp(100, 420)
+        }
+    } else if show_warnings_inline && !warning_blocks.is_empty() {
+        (avail * 15 / 100).clamp(80, 320)
+    } else {
+        (avail / 2).max(140).min(avail)
+    };
+    let diag_budget = avail.saturating_sub(tail_budget);
+
+    let mut err_omitted = 0usize;
+    let mut max_emitted_err_end_idx = 0usize;
+    if !error_blocks.is_empty() && diag_budget >= 32 {
+        let (err_str, omitted, max_end) = format_diagnostic_blocks_budgeted(
+            &error_blocks,
+            &lines,
+            line_offset,
+            diag_budget,
+            "error",
+        );
+        out.push_str(&err_str);
+        err_omitted = omitted;
+        max_emitted_err_end_idx = max_end;
+    }
+
+    let mut warnings_folded = false;
+    if !warning_blocks.is_empty() {
+        if show_warnings_inline && (error_blocks.is_empty() || err_omitted == 0) {
+            let warn_rem = (diag_start_len + diag_budget).saturating_sub(out.len());
+            if warn_rem >= 48 {
+                let (warn_str, _, _) = format_diagnostic_blocks_budgeted(
+                    &warning_blocks,
+                    &lines,
+                    line_offset,
+                    warn_rem,
+                    "warning",
+                );
+                out.push_str(&warn_str);
+            } else {
+                warnings_folded = true;
+            }
+        } else {
+            warnings_folded = true;
         }
     }
 
-    let mut out = format!(
-        "[build/test log: {} lines, {} folded progress, {} diagnostic lines]\n",
-        lines.len(),
-        folded_progress,
-        crit_lines.len()
-    );
-    let tail_budget = (budget_bytes / 3).max(160);
-    let crit_cap = budget_bytes.saturating_sub(tail_budget + jump.len() + 24);
-    for c in crit_lines {
-        if out.len() + c.len() + 1 > crit_cap {
-            out.push_str("... [more diagnostics omitted]\n");
-            break;
+    if warnings_folded && !warning_blocks.is_empty() {
+        let note = if !folded_warn_note.is_empty() {
+            folded_warn_note
+        } else {
+            format!(
+                "[{} warning(s) folded — re-run with clippy/--warnings or inspect spill file]\n",
+                warning_blocks.len()
+            )
+        };
+        if out.len() + note.len() + jump.len() + 2 <= budget_bytes {
+            out.push_str(&note);
         }
-        out.push_str(&c);
-        out.push('\n');
     }
-    let tail_lines: Vec<&str> = lines.iter().rev().take(12).copied().collect();
+
+    let tail_start = if !error_blocks.is_empty() {
+        lines.len().saturating_sub(12).max(max_emitted_err_end_idx + 1)
+    } else {
+        lines.len().saturating_sub(16)
+    };
     let mut tail_str = String::new();
-    for l in tail_lines.into_iter().rev() {
+    for (idx, l) in lines.iter().enumerate().skip(tail_start.min(lines.len())) {
+        if warnings_folded && is_in_blocks(idx, &warning_blocks) {
+            continue;
+        }
         tail_str.push_str(l);
         tail_str.push('\n');
     }
     let rem = budget_bytes.saturating_sub(out.len() + jump.len() + 8);
-    if !tail_str.is_empty() && rem > 32 {
+    if !tail_str.trim().is_empty() && rem > 32 {
         out.push_str("--- tail ---\n");
         out.push_str(&truncate_utf8_fence_safe(&tail_str, rem.saturating_sub(14)));
         if !out.ends_with('\n') {
@@ -1487,6 +2733,23 @@ fn digest_build_log(
         out.push_str(&jump);
     }
     truncate_utf8_fence_safe(&out, budget_bytes)
+}
+
+pub(crate) fn digest_build_log_strict(
+    text: &str,
+    budget_bytes: usize,
+    line_offset: usize,
+    jump_hint: &JumpHint,
+    policy: BuildLogPolicy,
+) -> String {
+    if budget_bytes == 0 || (!policy.force_fold_warnings && text.len() <= budget_bytes) {
+        return text.to_string();
+    }
+    let profile = DocProfile::analyze(text, Some("log"), false);
+    if budget_bytes < 300 {
+        return smart_digest_with_policy(text, budget_bytes, Some("log"), line_offset, jump_hint, policy);
+    }
+    digest_build_log_with_profile(&profile, text, budget_bytes, line_offset, jump_hint, policy)
 }
 
 fn sibling_prefix_key(heading: &str) -> Option<String> {
@@ -1704,14 +2967,15 @@ fn format_gist_map(
     (out, fallback_level)
 }
 
-fn digest_flat_thread(
+fn digest_flat_thread_with_profile(
+    profile: &DocProfile<'_>,
     text: &str,
-    chunks: &[Chunk],
     budget_bytes: usize,
     line_offset: usize,
     jump_hint: &JumpHint,
 ) -> String {
-    let total_lines = text.lines().count().max(1);
+    let chunks = &profile.chunks;
+    let total_lines = profile.total_lines.max(1);
     let est_lead_cap = (budget_bytes * 36) / 100;
     let est_lead = truncate_utf8_fence_safe(text.trim_start(), est_lead_cap);
     let est_lead_end = est_lead.lines().count().max(1);
@@ -1724,9 +2988,18 @@ fn digest_flat_thread(
         None,
         false,
     );
+    let all_lines = profile.trimmed_lines();
+    let error_blocks = if !matches!(jump_hint, JumpHint::Web { .. }) {
+        extract_diagnostic_blocks_with_signals(&all_lines, Some(&profile.line_signals)).0
+    } else {
+        Vec::new()
+    };
     let avail = budget_bytes.saturating_sub(jump.len() + 48);
-    let lead_budget = (avail * 36) / 100;
-    let tail_budget = (avail * 32) / 100;
+    let (lead_budget, tail_budget) = if !error_blocks.is_empty() {
+        ((avail * 24) / 100, (avail * 24) / 100)
+    } else {
+        ((avail * 36) / 100, (avail * 32) / 100)
+    };
     let mid_budget = avail.saturating_sub(lead_budget + tail_budget);
 
     let lead = truncate_utf8_fence_safe(text.trim_start(), lead_budget);
@@ -1763,16 +3036,37 @@ fn digest_flat_thread(
         + line_offset;
     let tail_end_line = total_lines + line_offset;
 
-    // Pick up to 4 high-signal middle anchors between lead and tail
+    // Pick up to 4 high-signal middle anchors (or middle error blocks for local logs) between lead and tail
     let lead_end_line = lead.lines().count().max(1);
     let tail_rel_start_line = tail_start_line.saturating_sub(line_offset);
+    let mid_errors: Vec<DiagBlock> = error_blocks
+        .iter()
+        .copied()
+        .filter(|b| b.end_idx + 1 > lead_end_line && b.start_idx + 1 < tail_rel_start_line)
+        .collect();
+
+    let mut anchors = String::new();
+    let mut mid_diag_header: Option<usize> = None;
+    if !mid_errors.is_empty() && mid_budget >= 80 {
+        let (rendered, _, _) = format_diagnostic_blocks_budgeted(
+            &mid_errors,
+            &all_lines,
+            line_offset,
+            mid_budget.saturating_sub(48),
+            "error",
+        );
+        if !rendered.is_empty() {
+            mid_diag_header = Some(mid_errors.len());
+            anchors = format!("\n{rendered}");
+        }
+    }
+
     let mid_candidates: Vec<&Chunk> = chunks
         .iter()
         .filter(|c| c.start_line > lead_end_line + 1 && c.end_line < tail_rel_start_line)
         .collect();
 
-    let mut anchors = String::new();
-    if !mid_candidates.is_empty() && mid_budget >= 120 {
+    if anchors.is_empty() && !mid_candidates.is_empty() && mid_budget >= 120 {
         let max_anchors = if mid_budget < 520 { 2 } else { 4 };
         let mut chosen: Vec<&Chunk> = Vec::new();
         // Priority pass 1: blocks with code fences or explicit fix:/solution:
@@ -1840,16 +3134,34 @@ fn digest_flat_thread(
 
     let mut out = String::new();
     out.push_str(&lead);
-    if !anchors.is_empty() {
+    if let Some(err_blocks_cnt) = mid_diag_header {
+        out.push_str(&format!("\n\n--- middle diagnostics ({err_blocks_cnt} error block(s)) ---"));
+        out.push_str(&anchors);
+    } else if !anchors.is_empty() {
         out.push_str("\n\n--- middle anchors ---");
         out.push_str(&anchors);
     } else {
-        out.push_str(&format!("\n\n... [middle omitted; lines L1-L{tail_end_line}] ...\n"));
+        let omit_start = lead_end_line + line_offset + 1;
+        let omit_end = tail_start_line.saturating_sub(1).max(omit_start);
+        out.push_str(&format!("\n\n... [middle omitted; lines L{omit_start}-L{omit_end}] ...\n"));
     }
     if !tail_slice.is_empty() && tail_start > lead.len() {
         out.push_str(&format!("\n--- closing (L{tail_start_line}-L{tail_end_line}) ---\n"));
+        let tail_with_fence = if text.contains("```") || text.contains("~~~") {
+            let mut ft = FenceTracker::default();
+            for line in text[..tail_start].lines() {
+                ft.feed_line(line);
+            }
+            if let Some(reopen) = ft.closing_fence() {
+                format!("{reopen}\n{tail_slice}")
+            } else {
+                tail_slice.to_string()
+            }
+        } else {
+            tail_slice.to_string()
+        };
         out.push_str(&truncate_utf8_fence_safe(
-            tail_slice,
+            &tail_with_fence,
             budget_bytes.saturating_sub(out.len() + jump.len() + 4),
         ));
     }
@@ -1951,6 +3263,18 @@ fn pick_jump_target(
     (Some((start + line_offset, end + line_offset)), None)
 }
 
+/// Returns how far `lead` covers `text` in source bytes (stopping before any synthetic fence closer).
+fn lead_covered_end(text: &str, lead: &str) -> usize {
+    let start = text.len() - text.trim_start().len();
+    let source = text.as_bytes().get(start..).unwrap_or(&[]);
+    let lead_bytes = lead.as_bytes();
+    let mut i = 0usize;
+    while i < source.len() && i < lead_bytes.len() && source[i] == lead_bytes[i] {
+        i += 1;
+    }
+    start + i
+}
+
 /// Content-aware budget-adaptive digest (Zoom 0..3) strictly bounded by `budget_bytes`.
 pub fn smart_digest(
     text: &str,
@@ -1959,17 +3283,107 @@ pub fn smart_digest(
     line_offset: usize,
     jump_hint: &JumpHint,
 ) -> String {
+    smart_digest_with_policy(
+        text,
+        budget_bytes,
+        kind_hint,
+        line_offset,
+        jump_hint,
+        BuildLogPolicy {
+            exit_failed: kind_hint == Some("log"),
+            preserve_warnings: false,
+            force_fold_warnings: false,
+        },
+    )
+}
+
+pub(crate) fn smart_digest_with_policy(
+    text: &str,
+    budget_bytes: usize,
+    kind_hint: Option<&str>,
+    line_offset: usize,
+    jump_hint: &JumpHint,
+    log_policy: BuildLogPolicy,
+) -> String {
+    smart_digest_with_policy_and_structure(
+        text,
+        budget_bytes,
+        kind_hint,
+        line_offset,
+        jump_hint,
+        log_policy,
+        None,
+    )
+}
+
+/// `smart_digest` reusing a cached Markdown structure instead of
+/// re-analyzing. For `DocKind::Markdown` every zoom level reads only
+/// `kind`, `chunks`, and `total_lines` from the profile (line signals and
+/// JSON fields are consulted only for BuildLog/Flat/Json), so the synthetic
+/// profile below is exact. Any other kind, hint, or a structure built for
+/// different text falls back to the full analyze.
+pub(crate) fn smart_digest_with_structure(
+    text: &str,
+    budget_bytes: usize,
+    kind_hint: Option<&str>,
+    line_offset: usize,
+    jump_hint: &JumpHint,
+    structure: Option<&CachedStructure>,
+) -> String {
+    smart_digest_with_policy_and_structure(
+        text,
+        budget_bytes,
+        kind_hint,
+        line_offset,
+        jump_hint,
+        BuildLogPolicy {
+            exit_failed: kind_hint == Some("log"),
+            preserve_warnings: false,
+            force_fold_warnings: false,
+        },
+        structure,
+    )
+}
+
+fn smart_digest_with_policy_and_structure(
+    text: &str,
+    budget_bytes: usize,
+    kind_hint: Option<&str>,
+    line_offset: usize,
+    jump_hint: &JumpHint,
+    log_policy: BuildLogPolicy,
+    structure: Option<&CachedStructure>,
+) -> String {
     if budget_bytes == 0 || text.len() <= budget_bytes {
         return text.to_string();
     }
 
-    let kind = classify_doc(text, kind_hint);
-    let chunks = parse_chunks(text, kind);
-    let total_lines = text.lines().count().max(1);
+    let profile = match md_structure_for(structure, text, kind_hint) {
+        Some(s) if s.kind == DocKind::Markdown => {
+            let segments = collect_segments(text).0;
+            DocProfile {
+                kind: DocKind::Markdown,
+                total_lines: segments.len().max(1),
+                parsed_json: None,
+                json_parse_attempted: false,
+                line_signals: vec![SIG_UNCOMPUTED; segments.len()],
+                chunks: s.chunks.clone(),
+                segments,
+            }
+        }
+        _ => DocProfile::analyze(text, kind_hint, true),
+    };
+    let kind = profile.kind;
+    let chunks = &profile.chunks;
+    let total_lines = profile.total_lines.max(1);
     let first_line = text
         .lines()
         .find(|l| !l.trim().is_empty())
-        .map(|l| strip_md_links_inline(l.trim(), true))
+        .map(|l| {
+            let tr = l.trim();
+            let bound = &tr[..output::floor_char_boundary(tr, 512)];
+            strip_md_links_inline(bound, true)
+        })
         .unwrap_or_else(|| "(empty)".to_string());
     let title = if first_line.is_empty() {
         "(empty)".to_string()
@@ -1981,7 +3395,7 @@ pub fn smart_digest(
 
     let approx_lead_end = ((budget_bytes * 36 / 100) / 80).clamp(1, total_lines);
     let (sample_range, sample_sec) =
-        pick_jump_target(&chunks, 0, approx_lead_end, total_lines, line_offset);
+        pick_jump_target(chunks, 0, approx_lead_end, total_lines, line_offset);
     let jump = format_jump_line(
         jump_hint,
         budget_bytes,
@@ -1992,6 +3406,35 @@ pub fn smart_digest(
 
     // Zoom 3: ultra-tight micro-budget (< 300 B)
     if budget_bytes < 300 {
+        if !matches!(jump_hint, JumpHint::Web { .. }) && matches!(kind, DocKind::BuildLog | DocKind::Flat) {
+            let mut err_cnt = 0usize;
+            let mut first_err: Option<(usize, &str)> = None;
+            for (idx, seg) in profile.segments.iter().enumerate() {
+                let sig = profile.line_signals.get(idx).copied().unwrap_or(SIG_UNCOMPUTED);
+                let is_err = if sig == SIG_UNCOMPUTED {
+                    output::is_hard_error_line(seg.trim())
+                } else {
+                    (sig & SIG_ERROR) != 0
+                };
+                if is_err {
+                    err_cnt += 1;
+                    if first_err.is_none() {
+                        first_err = Some((idx + 1 + line_offset, seg.trim()));
+                    }
+                }
+            }
+            if let Some((err_line_no, err_tr)) = first_err {
+                let prefix = format!("[{total_lines} lines · {}B · {err_cnt} err] L{err_line_no}: ", text.len());
+                let avail_err = budget_bytes.saturating_sub(prefix.len() + jump.len() + 2);
+                let err_snip = truncate_diag_line_utf8(err_tr, avail_err.max(16));
+                let card = if jump.is_empty() {
+                    format!("{prefix}{err_snip}")
+                } else {
+                    format!("{prefix}{err_snip}\n{jump}")
+                };
+                return truncate_utf8_fence_safe(&card, budget_bytes);
+            }
+        }
         let card = if jump.is_empty() {
             format!("[{total_lines} lines · {}B] {title}", text.len())
         } else {
@@ -2005,10 +3448,29 @@ pub fn smart_digest(
 
     // Zoom 2: compact Micro-Card (300..1200 B, typical 10-17 job run_batch)
     if budget_bytes < 1_200 {
+        if !matches!(jump_hint, JumpHint::Web { .. })
+            && (kind == DocKind::BuildLog
+                || (kind == DocKind::Flat && profile.has_any_error()))
+        {
+            return digest_build_log_with_profile(
+                &profile,
+                text,
+                budget_bytes,
+                line_offset,
+                jump_hint,
+                log_policy,
+            );
+        }
         let landmarks = if kind == DocKind::Json {
-            digest_json(text, (budget_bytes / 2).max(160), &JumpHint::None)
+            digest_json(
+                text,
+                (budget_bytes / 2).max(160),
+                &JumpHint::None,
+                profile.parsed_json.as_ref(),
+                profile.json_parse_attempted,
+            )
         } else {
-            compact_landmarks(&chunks, kind, line_offset, (budget_bytes / 3).max(80))
+            compact_landmarks(chunks, kind, line_offset, (budget_bytes / 3).max(80))
         };
         let overhead = jump.len() + landmarks.len() + 6;
         let lead_cap = budget_bytes.saturating_sub(overhead);
@@ -2034,27 +3496,45 @@ pub fn smart_digest(
 
     // Zoom 1 (>= 1200 B): Specialized structure-preserving digests
     let raw = match kind {
-        DocKind::Json => digest_json(text, budget_bytes, jump_hint),
+        DocKind::Json => digest_json(
+            text,
+            budget_bytes,
+            jump_hint,
+            profile.parsed_json.as_ref(),
+            profile.json_parse_attempted,
+        ),
         DocKind::Table => digest_table(text, budget_bytes, line_offset, jump_hint),
-        DocKind::BuildLog => digest_build_log(text, budget_bytes, line_offset, jump_hint),
+        DocKind::BuildLog => digest_build_log_with_profile(
+            &profile,
+            text,
+            budget_bytes,
+            line_offset,
+            jump_hint,
+            log_policy,
+        ),
         DocKind::Markdown | DocKind::Code | DocKind::Diff => {
-            let lead_budget = ((budget_bytes * 36) / 100).min(5_500);
-            let mut lead_source_end = text.len();
-            let mut map_start_idx = 0usize;
-            if let Some(second) = chunks.get(1) {
-                lead_source_end = second.byte_start;
-                map_start_idx = 1;
+            // 70% of an 8,800 B budget reaches the 5,500 B ceiling from byte 0 so a short badge
+            // block before the second heading cannot hide the opening code sample.
+            let lead_budget = ((budget_bytes * 70) / 100).min(5_500);
+            let lead = truncate_utf8_fence_safe(text.trim_start(), lead_budget);
+            let lead_source_end = lead_covered_end(text, &lead);
+            let mut map_start_idx = chunks
+                .iter()
+                .position(|c| c.byte_end > lead_source_end)
+                .unwrap_or(chunks.len());
+            if map_start_idx < chunks.len() && chunks[map_start_idx].is_boilerplate {
+                while map_start_idx > 0 && chunks[map_start_idx - 1].is_boilerplate {
+                    map_start_idx -= 1;
+                }
             }
-            let lead_raw = text[..lead_source_end].trim();
-            let lead = truncate_utf8_fence_safe(lead_raw, lead_budget);
             let lead_end_line = lead.lines().count().max(1);
             let (z1_range, z1_sec) =
-                pick_jump_target(&chunks, map_start_idx, lead_end_line, total_lines, line_offset);
+                pick_jump_target(chunks, map_start_idx, lead_end_line, total_lines, line_offset);
             let z1_jump = format_jump_line(jump_hint, budget_bytes, z1_range, z1_sec, false);
 
             let map_budget = budget_bytes.saturating_sub(lead.len() + z1_jump.len() + 48);
             let (gist_map, depth_note) =
-                format_gist_map(&chunks, map_start_idx, kind, line_offset, map_budget);
+                format_gist_map(chunks, map_start_idx, kind, line_offset, map_budget);
 
             let mut out = String::new();
             out.push_str(&lead);
@@ -2073,7 +3553,9 @@ pub fn smart_digest(
             }
             out
         }
-        DocKind::Flat => digest_flat_thread(text, &chunks, budget_bytes, line_offset, jump_hint),
+        DocKind::Flat => {
+            digest_flat_thread_with_profile(&profile, text, budget_bytes, line_offset, jump_hint)
+        }
     };
 
     if raw.len() > budget_bytes {
@@ -2086,6 +3568,115 @@ pub fn smart_digest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_structure_matches_fresh_query_find_and_digest() {
+        let mut doc = String::from("# Title\n\nIntro about widgets.\n\n");
+        for i in 0..12 {
+            doc.push_str(&format!(
+                "## Section {i}\nWidgets and gizmos in part {i}, with keywordbravo{i} details and filler prose to grow the body.\n\n"
+            ));
+        }
+        let structure = CachedStructure::build_for_cache(&doc);
+        assert!(structure.applies_to(&doc));
+        assert_eq!(structure.kind, DocKind::Markdown);
+
+        let fresh = extract_query_chunks(&doc, "gizmos keywordbravo7", 1200, Some("md"), 0, &JumpHint::None);
+        let cached = extract_query_chunks_with_structure(
+            &doc,
+            "gizmos keywordbravo7",
+            1200,
+            Some("md"),
+            0,
+            &JumpHint::None,
+            Some(&structure),
+        );
+        assert_eq!(cached, fresh);
+
+        let fresh_miss = extract_query_chunks(&doc, "zzznomatch", 900, Some("md"), 0, &JumpHint::None);
+        let cached_miss = extract_query_chunks_with_structure(
+            &doc,
+            "zzznomatch",
+            900,
+            Some("md"),
+            0,
+            &JumpHint::None,
+            Some(&structure),
+        );
+        assert_eq!(cached_miss, fresh_miss);
+
+        let fresh_find = extract_find_with_breadcrumbs(&doc, "gizmos", 0).unwrap();
+        let cached_find = extract_find_with_breadcrumbs_cached(&doc, "gizmos", 0, Some(&structure)).unwrap();
+        assert_eq!(cached_find, fresh_find);
+
+        for budget in [200usize, 700, 1500] {
+            let fresh_digest = smart_digest(&doc, budget, Some("md"), 0, &JumpHint::None);
+            let cached_digest =
+                smart_digest_with_structure(&doc, budget, Some("md"), 0, &JumpHint::None, Some(&structure));
+            assert_eq!(cached_digest, fresh_digest, "budget {budget}");
+        }
+
+        // Serde round-trip (the on-disk sidecar format) keeps it applicable.
+        let json = serde_json::to_string(&structure).unwrap();
+        let back: CachedStructure = serde_json::from_str(&json).unwrap();
+        assert!(back.applies_to(&doc));
+        assert_eq!(back.chunks.len(), structure.chunks.len());
+        assert_eq!(back.sub_chunks.len(), structure.sub_chunks.len());
+    }
+
+    #[test]
+    fn cached_find_uses_no_hint_classification_like_fresh_find() {
+        // Fresh --find classifies with no hint (Code here), while the cached
+        // md-hint analyze lands on another kind: the separate find map must
+        // reproduce the fresh breadcrumbs exactly.
+        let doc = "# Title\n\nIntro alpha_marker prose.\nfn alpha() {\nfn beta() {\nfn gamma() {\nMore alpha_marker prose.\n";
+        let structure = CachedStructure::build_for_cache(doc);
+        let fresh = extract_find_with_breadcrumbs(doc, "alpha_marker", 0).unwrap();
+        let cached = extract_find_with_breadcrumbs_cached(doc, "alpha_marker", 0, Some(&structure)).unwrap();
+        assert_eq!(cached, fresh);
+    }
+
+    #[test]
+    fn cached_structure_rejects_other_text_versions_and_bad_ranges() {
+        let doc = "# A\n\nalpha text\n\n## B\nbeta gizmo text\n\n## C\ngamma\n";
+        let structure = CachedStructure::build_for_cache(doc);
+        assert!(structure.applies_to(doc));
+
+        // Different text (e.g. a --section substring): never applied.
+        assert!(!structure.applies_to(&doc[..doc.len() - 3]));
+        let other = doc.replace("gamma", "GAMMA!");
+        assert!(!structure.applies_to(&other));
+
+        let mut wrong_version = structure.clone();
+        wrong_version.version = CACHED_STRUCTURE_VERSION + 1;
+        assert!(!wrong_version.applies_to(doc));
+
+        let mut out_of_bounds = structure.clone();
+        out_of_bounds.sub_chunks.last_mut().unwrap().byte_end = doc.len() + 5;
+        assert!(!out_of_bounds.applies_to(doc));
+        // Consumers fall back to the fresh path instead of slicing past the end.
+        let fresh = extract_query_chunks(doc, "gizmo", 600, Some("md"), 0, &JumpHint::None);
+        let guarded = extract_query_chunks_with_structure(
+            doc,
+            "gizmo",
+            600,
+            Some("md"),
+            0,
+            &JumpHint::None,
+            Some(&out_of_bounds),
+        );
+        assert_eq!(guarded, fresh);
+
+        let multibyte = "# Ünïcödé\n\n## Ä\nätext\n\n## Ö\nötext\n";
+        let mut split_char = CachedStructure::build_for_cache(multibyte);
+        split_char.chunks[0].byte_end = 3; // inside 'Ü'
+        assert!(!split_char.applies_to(multibyte));
+
+        // Non-md hint never uses the md-hint structure.
+        let plain = smart_digest(doc, 40, None, 0, &JumpHint::None);
+        let with_struct = smart_digest_with_structure(doc, 40, None, 0, &JumpHint::None, Some(&structure));
+        assert_eq!(with_struct, plain);
+    }
 
     #[test]
     fn fence_tracker_ignores_hashes_inside_code_and_closes_cut_fences() {
@@ -2129,8 +3720,16 @@ mod tests {
         let p2 = out.find("## Limits").unwrap();
         assert!(p1 < p2, "chunks must be sorted in document order");
 
-        let cjk_out = extract_query_chunks(doc, "测试中文", 1000, Some("md"), 0, &JumpHint::None);
-        assert!(cjk_out.contains("支持测试中文检索"));
+        let cjk_doc = format!(
+            "# Sys\n\n{}\n\n## CJK\n支持测试中文检索。\n",
+            "Filler intro paragraph for budget sizing. ".repeat(30)
+        );
+        let cjk_budget = cjk_doc.len() / 2;
+        assert!(cjk_budget < cjk_doc.len());
+        let cjk_out = extract_query_chunks(&cjk_doc, "测试中文", cjk_budget, Some("md"), 0, &JumpHint::None);
+        assert!(!cjk_out.contains("no matches"), "CJK BM25 should match:\n{cjk_out}");
+        assert!(cjk_out.contains("支持测试中文检索"), "missing CJK hit:\n{cjk_out}");
+        assert!(cjk_out.len() <= cjk_budget, "exceeded budget: {}", cjk_out.len());
 
         let miss = extract_query_chunks(doc, "nonexistentterm", 800, Some("md"), 0, &JumpHint::None);
         assert!(miss.contains("no matches for query"));
@@ -2346,7 +3945,11 @@ mod tests {
         let jump_part = out.split("[jump:").nth(1).expect("expected [jump: line");
         assert!(!jump_part.contains("--lines 1-"), "jump should not target L1 title: {jump_part}");
         assert!(!jump_part.contains("--section \"Struct String\""), "jump should not target top title: {jump_part}");
-        assert!(jump_part.contains("--section \"Implementations\""), "expected body jump target: {jump_part}");
+        assert!(
+            jump_part.contains("--section \"Examples\"")
+                || jump_part.contains("--section \"Implementations\""),
+            "expected a body section after the lead: {jump_part}"
+        );
 
         // Check BM25 breadcrumbs on deep headings with links
         let q = extract_query_chunks(&doc, "panics method_050", 2_000, Some("md"), 0, &JumpHint::None);
@@ -2365,5 +3968,312 @@ mod tests {
         let json_doc = r#"{"alpha": "very long payload string", "beta": [1, 2, 3, 4, 5]}"#;
         let d = smart_digest(json_doc, 24, Some("json"), 0, &JumpHint::None);
         assert!(d.len() <= 24, "tiny json digest exceeded 24B: {} ({d:?})", d.len());
+    }
+
+    #[test]
+    fn warnings_never_starve_rust_error_block_across_zoom_levels() {
+        let mut log = String::new();
+        log.push_str("   Compiling thiserror v2.0.0\n");
+        for i in 0..19 {
+            log.push_str(&format!("   Compiling dep_{i:02} v0.1.0\n"));
+        }
+        log.push_str("warning: unused variable: error_count\n");
+        for i in 0..39 {
+            log.push_str(&format!(
+                "warning: unused variable `var_{i:02}` in src/mod_{i:02}.rs:{i}:5\n"
+            ));
+        }
+        log.push_str(
+            "error[E0308]: mismatched types\n \
+             --> src/foo.rs:42:9\n  \
+              |\n\
+             42 |     let x: u32 = \"hello\";\n  \
+              |            ---   ^^^^^^^ expected `u32`, found `&str`\n",
+        );
+
+        for budget in [1400usize, 650, 220] {
+            let d = smart_digest(&log, budget, None, 0, &JumpHint::None);
+            assert!(d.len() <= budget, "budget {budget} exceeded: {}B\n{d}", d.len());
+            assert!(
+                d.contains("error[E0308]"),
+                "budget {budget} dropped error[E0308]:\n{d}"
+            );
+            if budget >= 650 {
+                assert!(
+                    d.contains("--> src/foo.rs:42:9"),
+                    "budget {budget} dropped location line:\n{d}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn flat_runtime_log_preserves_mid_python_traceback_and_cjk_errors() {
+        let mut py_lines = Vec::new();
+        for i in 0..198 {
+            py_lines.push(format!("[2026-01-01T00:00:{:02}] INFO worker tick {i}", i % 60));
+        }
+        py_lines.push("Traceback (most recent call last):".to_string());
+        py_lines.push("  File \"app.py\", line 88, in handle_request".to_string());
+        py_lines.push("    conn.query(sql)".to_string());
+        py_lines.push("RuntimeException: db timeout".to_string());
+        for i in 202..400 {
+            py_lines.push(format!("[2026-01-01T00:01:{:02}] INFO cleanup step {i}", i % 60));
+        }
+        let py_log = py_lines.join("\n");
+        let py_out = smart_digest(&py_log, 1800, None, 0, &JumpHint::None);
+        assert!(py_out.len() <= 1800, "py_out exceeded 1800B: {}", py_out.len());
+        assert!(py_out.contains("Traceback"), "{py_out}");
+        assert!(py_out.contains("app.py"), "{py_out}");
+        assert!(py_out.contains("RuntimeException: db timeout"), "{py_out}");
+
+        let mut zh_lines = Vec::new();
+        for i in 0..148 {
+            zh_lines.push(format!("[INFO] 处理请求阶段进度第 {i} 步完成"));
+        }
+        zh_lines.push("发生致命错误: 数据库连接失败".to_string());
+        zh_lines.push("  原因: ECONNREFUSED".to_string());
+        for i in 150..300 {
+            zh_lines.push(format!("[INFO] 后台巡检常规心跳日志第 {i} 条"));
+        }
+        let zh_log = zh_lines.join("\n");
+        for budget in [1600usize, 600] {
+            let zh_out = smart_digest(&zh_log, budget, None, 0, &JumpHint::None);
+            assert!(
+                zh_out.len() <= budget,
+                "zh_out exceeded {budget}B: {}B\n{zh_out}",
+                zh_out.len()
+            );
+            assert!(zh_out.contains("发生致命错误"), "missing error at {budget}B:\n{zh_out}");
+            assert!(zh_out.contains("原因: ECONNREFUSED"), "missing cause at {budget}B:\n{zh_out}");
+        }
+    }
+
+    #[test]
+    fn many_errors_keep_first_and_last_error_blocks() {
+        let mut lines = Vec::new();
+        for i in 1..=35 {
+            lines.push(format!(
+                "error[E{i:04}]: synthetic failure detail number {i} with extra padding text for budget pressure"
+            ));
+        }
+        let log = lines.join("\n");
+        let d = smart_digest(&log, 1500, Some("log"), 0, &JumpHint::None);
+        assert!(d.len() <= 1500, "exceeded 1500B: {}B", d.len());
+        assert!(d.contains("error[E0001]"), "first error missing:\n{d}");
+        assert!(d.contains("error[E0035]"), "last error missing:\n{d}");
+        assert!(d.contains("omitted"), "omission marker missing:\n{d}");
+    }
+
+    #[test]
+    fn classify_doc_handles_comments_code_and_diffs_cleanly() {
+        let py_src = "# Initialize worker pool\n# Configure timeout bounds\ndef start_pool():\n    pass\n\ndef stop_pool():\n    pass\n\nclass Worker:\n    pass\n";
+        assert_eq!(classify_doc(py_src, None), DocKind::Code);
+
+        let sh_src = "#!/usr/bin/env bash\n# Step 1: setup\n# Step 2: run\nset -euo pipefail\nexport APP_MODE=prod\necho ok\n";
+        assert_ne!(classify_doc(sh_src, None), DocKind::Markdown);
+
+        let yml_src = "# Server config\n# Database settings\nserver:\n  host: 127.0.0.1\n  port: 8080\ndb:\n  pool: 16\n";
+        assert_ne!(classify_doc(yml_src, None), DocKind::Markdown);
+
+        let rs_src = "// handle error when socket disconnects\n// log error if retry limit exceeded\npub fn connect() -> Result<(), ()> { Ok(()) }\npub fn disconnect() {}\npub fn retry() {}\n";
+        assert_eq!(classify_doc(rs_src, None), DocKind::Code);
+
+        let ts_src = "// report error when token expires\n// surface error on invalid signature\nexport function verify() {}\nexport function sign() {}\nexport interface Claims { sub: string }\n";
+        assert_eq!(classify_doc(ts_src, None), DocKind::Code);
+
+        let go_src = "// return error on invalid header\n// wrap error with context\nfunc Parse() error { return nil }\nfunc Validate() error { return nil }\ntype Config struct { Port int }\n";
+        assert_eq!(classify_doc(go_src, None), DocKind::Code);
+
+        let diff_with_log_lines = "diff --git a/build.log b/build.log\n--- a/build.log\n+++ b/build.log\n@@ -1,3 +1,8 @@\n+   Compiling alpha v0.1.0\n+   Compiling beta v0.1.0\n+   Compiling gamma v0.1.0\n+   Compiling delta v0.1.0\n+   Compiling eps v0.1.0\n+error: old error line\n";
+        assert_eq!(classify_doc(diff_with_log_lines, None), DocKind::Diff);
+    }
+
+    #[test]
+    fn traceback_past_eight_frames_preserves_closing_exception_and_go_jest() {
+        let mut lines = Vec::new();
+        for i in 0..80 {
+            lines.push(format!("INFO request tick {i}"));
+        }
+        lines.push("Traceback (most recent call last):".to_string());
+        for f in 0..12 {
+            lines.push(format!("  File \"pkg/mod_{f}.py\", line {}, in call_{f}", f + 10));
+            lines.push(format!("    step_{f}()"));
+        }
+        lines.push("ValueError: deep failure past 8 frames".to_string());
+        for i in 80..160 {
+            lines.push(format!("INFO cleanup tick {i}"));
+        }
+        let py_log = lines.join("\n");
+        let py_digest = smart_digest(&py_log, 2200, None, 0, &JumpHint::None);
+        assert!(py_digest.len() <= 2200, "exceeded 2200B: {}", py_digest.len());
+        assert!(py_digest.contains("Traceback (most recent call last):"), "{py_digest}");
+        assert!(
+            py_digest.contains("ValueError: deep failure past 8 frames"),
+            "closing exception past 8 frames was lost:\n{py_digest}"
+        );
+
+        let mut go_lines = vec!["=== RUN   TestRouter".to_string()];
+        for i in 0..40 {
+            go_lines.push(format!("--- PASS: TestOk_{i:02} (0.00s)"));
+        }
+        go_lines.push("--- FAIL: TestAuthMiddleware (0.02s)".to_string());
+        go_lines.push("    auth_test.go:44: expected 401, got 200".to_string());
+        go_lines.push("FAIL\texample.com/router\t0.045s".to_string());
+        let go_log = go_lines.join("\n");
+        let go_digest = smart_digest(&go_log, 700, Some("log"), 0, &JumpHint::None);
+        assert!(go_digest.contains("--- FAIL: TestAuthMiddleware"), "{go_digest}");
+        assert!(go_digest.contains("auth_test.go:44"), "{go_digest}");
+        assert!(go_digest.contains("FAIL\texample.com/router"), "{go_digest}");
+    }
+
+    #[test]
+    fn linear_md_link_scanner_and_bounded_first_line_title() {
+        let start = std::time::Instant::now();
+        let unclosed_brackets = format!("{}[ok](https://example.test)", "[".repeat(80_000));
+        let out1 = strip_md_links_inline(&unclosed_brackets, true);
+        assert!(out1.ends_with("ok"));
+
+        let unclosed_parens = format!("{}[ok](https://example.test)", "[a](".repeat(40_000));
+        let out2 = strip_md_links_inline(&unclosed_parens, true);
+        assert!(out2.ends_with("ok"));
+
+        let deeply_nested = format!(
+            "{}inner{}",
+            "[".repeat(1_000),
+            "](https://x.test)".repeat(1_000)
+        );
+        let out3 = strip_md_links_inline(&deeply_nested, true);
+        assert!(out3.contains("inner"));
+
+        let huge_first_line = format!(
+            "# {}[Title](https://example.test)\n\n## Body\nNormal text.\n",
+            "[".repeat(300_000)
+        );
+        let d = smart_digest(&huge_first_line, 240, Some("md"), 0, &JumpHint::None);
+        assert!(d.len() <= 240);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "quadratic link scanner regression: took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn doc_profile_single_pass_and_diag_line_bounds() {
+        let json_src = r#"{"items": [1, 2, 3], "ok": true}"#;
+        let jp = DocProfile::analyze(json_src, None, true);
+        assert_eq!(jp.kind, DocKind::Json);
+        assert!(jp.json_parse_attempted);
+        assert!(jp.parsed_json.is_some());
+
+        let ndjson_src = "{\"id\":1}\n{\"id\":2}\n";
+        let np = DocProfile::analyze(ndjson_src, None, false);
+        assert_eq!(np.kind, DocKind::Json);
+        assert!(np.json_parse_attempted);
+        assert!(np.parsed_json.is_none());
+
+        let log_src = "   Compiling a v0.1.0\n   Compiling b v0.1.0\n   Compiling c v0.1.0\n   Compiling d v0.1.0\n   Compiling e v0.1.0\nwarning: unused `x`\nerror[E0308]: mismatched types\n";
+        let lp = DocProfile::analyze(log_src, None, true);
+        assert_eq!(lp.kind, DocKind::BuildLog);
+        assert!(lp.has_any_error());
+        assert_eq!(lp.total_lines, 7);
+
+        let md_src = "# Title\n\nIntro\n\n## Section 1\nBody\n";
+        let mp = DocProfile::analyze(md_src, None, true);
+        assert_eq!(mp.kind, DocKind::Markdown);
+        assert_eq!(mp.chunks.len(), 2);
+
+        // truncate_diag_line_utf8 never exceeds max_bytes even on tiny budgets and multi-byte chars
+        let diag = "error: invalid token αβγδεζηθικ";
+        for cap in [0usize, 1, 2, 3, 4, 15, 22] {
+            let t = truncate_diag_line_utf8(diag, cap);
+            assert!(t.len() <= cap, "diag line exceeded {cap}B: {} ({t:?})", t.len());
+        }
+    }
+
+    #[test]
+    fn sparse_bm25_handles_large_queries_and_ranks_exact_hit_first() {
+        let mut doc = String::new();
+        for i in 0..80 {
+            doc.push_str(&format!(
+                "## Section {i}\nOrdinary paragraph text for chapter {i} with unrelated words.\n\n"
+            ));
+        }
+        doc.push_str("## Target Section\nThe needle_alpha_token and needle_beta_token live here.\n\n");
+        let wide_query = format!(
+            "needle_alpha_token needle_beta_token {}",
+            (0..200).map(|i| format!("fillerterm{i}")).collect::<Vec<_>>().join(" ")
+        );
+        let out = extract_query_chunks(&doc, &wide_query, 1_500, Some("md"), 0, &JumpHint::None);
+        assert!(
+            out.contains("Target Section") && out.contains("needle_alpha_token"),
+            "sparse BM25 missed target chunk: {out}"
+        );
+    }
+
+    #[test]
+    fn digest_lead_includes_code_past_the_second_heading() {
+        let mut doc = String::from(
+            "# Title\n\nbadge badges badges\n\n## Overview\n\nShort overview before the sample.\n\n",
+        );
+        while doc.len() < 3_800 {
+            doc.push_str("padding keeps the sample past the old 36 percent lead.\n");
+        }
+        doc.push_str("```rust\nfn echo() { TcpListener::bind(\"127.0.0.1:8080\"); }\n```\n\n");
+        while doc.len() < 9_200 {
+            doc.push_str(
+                "## Later section\n\nThis section is only a map entry after the lead.\n\n",
+            );
+        }
+        let out = smart_digest(&doc, 8_800, Some("md"), 0, &JumpHint::None);
+        let sample = out
+            .find("TcpListener::bind")
+            .unwrap_or_else(|| panic!("missing opening sample:\n{out}"));
+        let map_at = out.find("--- map").unwrap_or(out.len());
+        assert!(
+            sample < map_at,
+            "sample landed in the map instead of the lead:\n{out}"
+        );
+        assert!(out.contains("Later section"), "{out}");
+    }
+
+    #[test]
+    fn centered_snippet_and_query_chunks_never_cut_inside_open_fences() {
+        let mut raw =
+            String::from("intro paragraph without the keyword.\n\n```rust\nfn main() {\n");
+        raw.push_str("    let listener = TcpListener::bind(\"127.0.0.1:8080\");\n");
+        for i in 0..24 {
+            raw.push_str(&format!("    let step_{i} = {i};\n"));
+        }
+        raw.push_str("    socket.write_all(&buf);\n}\n```\n");
+        let terms = vec!["tcplistener".to_string()];
+        let out = centered_snippet(&raw, &terms, "tcplistener", 180, 1_500);
+        assert!(fence_is_closed(&out), "{out}");
+        assert!(out.contains("```rust"), "lost fence opener:\n{out}");
+        assert!(
+            out.contains("write_all"),
+            "fence should extend through the closer:\n{out}"
+        );
+
+        let mut huge =
+            String::from("intro paragraph with tcplistener mention.\n\n```rust\nfn main() {\n");
+        huge.push_str("    let listener = TcpListener::bind(\"127.0.0.1:8080\");\n");
+        for i in 0..200 {
+            huge.push_str(&format!("    let padding_{i} = {i};\n"));
+        }
+        huge.push_str("    socket.write_all(&buf);\n}\n```\n");
+        let dropped = centered_snippet(&huge, &terms, "tcplistener", 180, 600);
+        assert!(fence_is_closed(&dropped), "{dropped}");
+        assert!(
+            !dropped.contains("fn main()"),
+            "unclosable fence should be dropped before opener rather than cut mid-block:\n{dropped}"
+        );
+
+        // End-to-end query extraction under a tight total budget must never cut mid-fence.
+        let full_doc = format!("# Networking\n\n## Server\n{huge}\n## Notes\nPlain tcplistener note.\n");
+        let q_out = extract_query_chunks(&full_doc, "tcplistener", 500, Some("md"), 0, &JumpHint::None);
+        assert!(q_out.len() <= 500, "{}", q_out.len());
+        assert!(fence_is_closed(&q_out), "unclosed fence in query output:\n{q_out}");
     }
 }

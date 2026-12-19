@@ -3,6 +3,7 @@
 Reproducible Windows 11 benchmarks comparing stock AI agent tooling against `fastsh`, plus `smart_digest` web distillation and local microbenchmarks.
 
 - **Machine:** Windows 11 (`x86_64`, build `26300`), AMD Ryzen 9 9950X3D (`16C/32T`), statically linked release build (`+crt-static`).
+- **Build scope:** Section 1 preserves the recorded 22-check end-to-end AI agent runs (`v1.1.0`); Sections 2 and 3 were re-measured on `v1.4.0+` (`main`, with 16-way sharded CLOCK cache, singleflight cold walk, SIMD fast-reject, zero-syscall watched cache hits, and zero-syscall cold-walk cache commits).
 - **Defaults:** `run` cap `16,384 B`, `run_batch` cap `8,800 B`. Run `fastsh doctor` locally to compare against PowerShell 5.1 on your own machine.
 
 ---
@@ -36,25 +37,28 @@ First `fetch <url>` retrieves live HTTPS (SChannel TLS) and caches distilled Mar
 
 | Target | Raw Size | Distilled Output | Compression | Cold / Warm Map | Warm `--query` | Recall |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| **4-site parallel `run_batch`** | 402.8 KB | **6,840 B** inline | **58.9×** | **488 ms** cold | **23.3 ms** | All 4 fit inline |
-| **arXiv `2405.07987` (HTML)** | 132.5 KB | **8,389 B** | **15.8×** | **1.5 ms** warm | **4.6 ms** | **4/4** buried facts vs `0/4` blind head+tail |
-| **Rust `std::String` docs (HTML)** | 146.8 KB | **2,488 B** | **59.0×** | **3.5 ms** warm | **9.5 ms** | Full heading map (`L5–L6058`) |
-| **GitHub Releases API (JSON)** | 106.7 KB | **1,496 B** | **71.3×** | **1.5 ms** warm | — | Schema + indexed entries |
-| **Cloudflare `llms.txt` (Markdown)** | 16.8 KB | **1,543 B** | **10.9×** | **0.7 ms** warm | — | Full link-hub map |
+| **4-site parallel `run_batch`** | 402.8 KB | **7,387 B** inline | **54.5×** | **523 ms** cold / **10.8 ms** warm | — | All 4 fit inline |
+| **arXiv `2405.07987` (HTML)** | 132.5 KB | **8,375 B** | **15.8×** | **1 ms** (`2.8 ms` RPC) | **5.8 ms** | **4/4** buried facts vs `0/4` blind head+tail |
+| **Rust `std::String` docs (HTML)** | 146.8 KB | **2,472 B** | **59.4×** | **2 ms** (`6.7 ms` RPC) | **12.4 ms** | Full heading map (`L5–L6058`) |
+| **GitHub Releases API (JSON)** | 106.7 KB | **2,153 B** | **49.6×** | **0.6 ms** (`1.4 ms` RPC) | — | Schema + indexed entries |
+| **Cloudflare `llms.txt` (Markdown)** | 16.8 KB | **1,557 B** | **10.8×** | **0.5 ms** (`0.9 ms` RPC) | — | Full link-hub map |
 
 ---
 
 ## 3. Local Microbenchmarks & Quick Check
 
-| Workload | `fastsh` | Baseline | Result |
+Measured via live `fastsh mcp` stdio JSON-RPC (medians across repeated cold fresh-process and warm cached runs) on the `7,134`-file `django/django` + `60k`-line log benchmark workspace (NTFS):
+
+| Workload | `fastsh` (`v1.4.0+`) | Baseline | Result |
 | --- | ---: | ---: | --- |
-| Tiny command (`echo ok`, median of 5) | **0.09 – 0.11 ms** | PowerShell 5.1 `-NoProfile`: 145.1 – 151.5 ms | **~1,400× – 1,700× faster** |
-| 6x parallel `rg` (cold → warm RAM cache) | **289 – 299 ms → 89 – 98 ms** | — | **~3× warm cache speedup** |
-| Multi-pattern `rg --counts` (`7,105` files) | **119 ms** | 6 separate grep passes | Single Aho-Corasick walk |
-| Largest `.py` scan (`fd \| xargs wc -l`) | **89 ms** | Process-spawning shell pipelines | Zero child spawns |
-| 60k-line log analytics (`awk`, 24 files) | **38.5 ms** | Python subprocess | Zero interpreter startup |
-| 8-job batch + `worker_boot.py` pipe stall | **198 ms** | 25 s – 60 s pipe-EOF stall | Zero hangs (150 ms pipe close) |
-| 8 live Rust stdlib `fetch --lines 35` batch | **802 ms** (`11.7 KB`) | Sequential web calls | Parallel HTTP/2 + SChannel |
+| Tiny command (`echo ok`, median of 5) | **0.03 ms** | PowerShell 5.1 `-NoProfile`: `106.5 ms` | **~3,500× faster** |
+| 6× parallel `rg` (`7,134` files, cold → warm) | **107.4 ms → 7.5 ms** | v1.1.0: `289–299 ms → 89–98 ms` | **~14× warm speedup** (~12× faster warm vs v1.1.0) |
+| Multi-pattern `rg --counts` (`7,134` files, 6 pats) | **99.5 ms → 6.6 ms** | 6 separate grep passes | Single Aho-Corasick walk (~15× warm) |
+| Largest `.py` scan (`fd \| xargs wc -l`) | **59.9 ms → 38.3 ms** | Process-spawning shell pipelines | Zero child spawns |
+| 60k-line log analytics (`awk`, 24 files) | **28.5 ms → 25.9 ms** | Python subprocess | Zero interpreter startup |
+| `outline --match 'fn run_' src` (74 matches) | **12.4 ms → 3.3 ms** | Manual grep + file slices | Declaration-only regex filter |
+| Orphaned-pipe stall (`worker_boot.py`) | **75–99 ms** (`240.6 ms` in 8-job cold batch) | `25 s – 60 s` pipe-EOF stall | Zero hangs (IOCP + 150 ms pipe close) |
+| 8 live Rust stdlib `fetch --lines 1-35` batch | **204.0 ms** (`7.7 KB`) → **4.2 ms** warm | Sequential web calls | Parallel HTTP/2 + SChannel |
 
 ```powershell
 fastsh doctor
@@ -68,5 +72,5 @@ fastsh run "fetch --fresh https://doc.rust-lang.org/std/string/struct.String.htm
 
 1. **Upstream `struct.AtomicUsize.html` HTTP 404 (Track 3):** Upstream docs moved `AtomicUsize` to `type.AtomicUsize.html`; `fastsh` reported HTTP 404 instead of guessing while the substring grader still matched `"AtomicUsize"`.
 2. **`xargs wc -l` batch `total` lines:** Like GNU/BSD `xargs`, `fastsh` chunks long arg lists (`16 KB` / `4,096` args). In Claude Desktop, omitting `grep -v ' total$'` let batch `total` lines hide ranks #2–#3 while #1 (`query.py`, `3,145`) passed. Always filter with `grep -v ' total$'`.
-3. **Warm vs. cold cache:** Long-lived `fastsh mcp` keeps a 64 MB RAM cache (`ReadDirectoryChangesW`-invalidated) + 1-hour disk web cache; one-shot `fastsh run` starts with a cold RAM cache.
+3. **Warm vs. cold cache:** Long-lived `fastsh mcp`, `fastsh batch`, and compound CLI scripts (`a ; b`) share a 64 MB RAM cache (`ReadDirectoryChangesW`-invalidated) + 1-hour disk web cache; standalone one-shot CLI `fastsh run "<single_cmd>"` intentionally skips watcher/cache setup so cold single-command invocations avoid dead startup overhead.
 4. **Volume filesystem:** `fastsh` built-ins avoid per-spawn Windows Defender overhead on `NTFS`; `fastsh doctor` reports your active volume (`NTFS` / `ReFS`).

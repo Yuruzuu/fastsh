@@ -1,9 +1,10 @@
 [package]
 name = "fastsh"
-version = "1.2.0"
+version = "1.6.0"
 edition = "2021"
+rust-version = "1.88"
 license = "MIT"
-description = "Fast native Windows 10/11 command runner, web distiller, and MCP server"
+description = "Native macOS and Windows command runner, web distiller, and MCP server"
 repository = "https://github.com/QwinkleTee/fastsh"
 readme = "README.md"
 keywords = ["windows", "mcp", "shell", "cli", "ai"]
@@ -34,20 +35,27 @@ which = "8"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_Pipes",
+    "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_System_Time",
 ] }
 
 [profile.release]
 opt-level = 3
-lto = true
+lto = "thin"
 codegen-units = 1
 strip = true

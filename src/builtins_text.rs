@@ -1,11 +1,11 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
-use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader, ShellPipeWriter};
 use futures::future::LocalBoxFuture;
@@ -14,13 +14,21 @@ use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
 use ignore::WalkBuilder;
 
+use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 use crate::output;
-use crate::runner;
+use crate::runner_win;
+use crate::shell::fence::{
+    resolve_safe_write_target, DirTargetPolicy, NullDevicePolicy, ResolvedWriteTarget,
+};
 use crate::shell::{
-    arg_strings, dispatch_subcommand, display_path, env_names_equal, read_text_inputs, ExecCtx,
-    ExecStats, PathAccess,
+    arg_strings, dispatch_subcommand_raw, format_path_display, lookup_env_ci,
+    raw_implies_dir_target, read_text_inputs, read_text_inputs_with_eol, stdin_is_connected,
+    utc_ymdhms_from_secs, write_pipes_async, ExecCtx, ExecStats, PathAccess, RegexClassMode,
+    RegexClassState, SubcommandOutput,
 };
 use crate::workspace_cache;
+
+const MAX_FMT_WIDTH: usize = 4096;
 
 fn pipe_bytes(stdout: &mut ShellPipeWriter, stderr: &mut ShellPipeWriter, out: &[u8], err: &[u8]) {
     if !out.is_empty() {
@@ -29,6 +37,125 @@ fn pipe_bytes(stdout: &mut ShellPipeWriter, stderr: &mut ShellPipeWriter, out: &
     if !err.is_empty() {
         let _ = stderr.write_all(err);
     }
+}
+
+/// Formats a `resolve_safe_write_target` refusal for `cmd`. The resolver's messages already
+/// name the operand (`out/: Is a directory`) and carry no command prefix, so this only adds
+/// `cmd: `; the bracketed `--root` fence message stays unprefixed like everywhere else.
+fn write_target_err(cmd: &str, msg: &str) -> String {
+    if msg.starts_with('[') {
+        msg.to_string()
+    } else {
+        format!("{cmd}: {msg}")
+    }
+}
+
+// ============================================================================
+// Nested command dispatch shared by `xargs`, `env`, `time`, and `find -exec`
+// ============================================================================
+
+/// How many wrapper built-ins may nest on one thread (`env time env ... cmd`). Every level
+/// re-enters the dispatcher synchronously on the caller's stack, so an argv made of thousands
+/// of `env` words would otherwise overflow it.
+pub(crate) const MAX_NESTED_DISPATCH_DEPTH: usize = 32;
+
+/// Exit code reported when the nesting bound is hit (GNU `env`/`xargs` use 125 for
+/// "the wrapper itself failed").
+pub(crate) const NESTED_DISPATCH_DEPTH_EXIT: i32 = 125;
+
+thread_local! {
+    static NESTED_DISPATCH_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn nested_dispatch_depth() -> usize {
+    NESTED_DISPATCH_DEPTH.with(std::cell::Cell::get)
+}
+
+/// Carries the caller's nesting depth onto a freshly spawned worker thread (`xargs -P`),
+/// whose thread-local counter would otherwise restart at zero.
+fn inherit_nested_dispatch_depth(depth: usize) {
+    NESTED_DISPATCH_DEPTH.with(|d| d.set(depth));
+}
+
+struct NestedDispatchGuard;
+
+impl NestedDispatchGuard {
+    fn enter() -> Option<Self> {
+        NESTED_DISPATCH_DEPTH.with(|d| {
+            if d.get() >= MAX_NESTED_DISPATCH_DEPTH {
+                None
+            } else {
+                d.set(d.get() + 1);
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for NestedDispatchGuard {
+    fn drop(&mut self) {
+        NESTED_DISPATCH_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+/// Records on `ctx.stats` that a nested command's captured output was cut at the capture cap.
+/// The wrapper replays the already-cut bytes, so the outer capture would never notice; the
+/// run footer hint is the one place the loss is still reported. Same wording as the pipeline
+/// stage notice in `shell/exec.rs`; one notice per run, so `xargs` over thousands of
+/// truncating invocations cannot grow the footer without bound.
+fn note_nested_truncation(ctx: &ExecCtx, name: &str, stdout_dropped: u64, stderr_dropped: u64) {
+    if stdout_dropped == 0 && stderr_dropped == 0 {
+        return;
+    }
+    const MARKER: &str = "MiB capture cap";
+    let cap_mib = runner_win::MAX_PIPE_CAPTURE_BYTES / (1024 * 1024);
+    let note = format!(
+        "'{name}' output exceeded the {cap_mib} {MARKER} ({stdout_dropped} stdout / {stderr_dropped} stderr bytes dropped)"
+    );
+    let mut meta = ctx.stats.meta.lock();
+    meta.hint = Some(match meta.hint.take() {
+        Some(existing) if existing.contains(MARKER) => existing,
+        Some(existing) if !existing.is_empty() => format!("{existing} · {note}"),
+        _ => note,
+    });
+}
+
+/// Runs `cmd_name args...` for a wrapper built-in through the binary-clean dispatcher and
+/// returns its raw stdout/stderr bytes. Also applies the three rules every wrapper shares:
+/// the nesting bound, `used_external` accounting, and capture-cap truncation reporting.
+pub(crate) fn dispatch_nested_raw(
+    wrapper: &str,
+    cmd_name: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
+    ctx: &ExecCtx,
+    stdin: Option<ShellPipeReader>,
+) -> SubcommandOutput {
+    let Some(_guard) = NestedDispatchGuard::enter() else {
+        return SubcommandOutput {
+            exit_code: NESTED_DISPATCH_DEPTH_EXIT,
+            stdout: Vec::new(),
+            stderr: format!(
+                "{wrapper}: nested command depth exceeds maximum ({MAX_NESTED_DISPATCH_DEPTH})\n"
+            )
+            .into_bytes(),
+            truncated_stdout_bytes: 0,
+            truncated_stderr_bytes: 0,
+            external: false,
+        };
+    };
+    let out = dispatch_subcommand_raw(cmd_name, args, cwd, env, ctx, stdin);
+    if out.external {
+        ctx.stats.used_external.store(true, Ordering::Relaxed);
+    }
+    note_nested_truncation(
+        ctx,
+        cmd_name,
+        out.truncated_stdout_bytes,
+        out.truncated_stderr_bytes,
+    );
+    out
 }
 
 // ============================================================================
@@ -74,19 +201,44 @@ impl RangeSpec {
                 return Err(format!("cut: invalid range '{spec}'"));
             }
             if let Some((a, b)) = p.split_once('-') {
-                let start = if a.is_empty() {
+                let a_tr = a.trim();
+                let b_tr = b.trim();
+                if a_tr.is_empty() && b_tr.is_empty() {
+                    return Err(format!("cut: invalid range '{spec}'"));
+                }
+                let start = if a_tr.is_empty() {
                     1
                 } else {
-                    a.parse::<usize>().map_err(|_| format!("cut: invalid range '{spec}'"))?.max(1)
+                    let v = a_tr
+                        .parse::<usize>()
+                        .map_err(|_| format!("cut: invalid range '{spec}'"))?;
+                    if v == 0 {
+                        return Err(format!("cut: fields and positions are numbered from 1: '{spec}'"));
+                    }
+                    v
                 };
-                let end = if b.is_empty() {
+                let end = if b_tr.is_empty() {
                     None
                 } else {
-                    Some(b.parse::<usize>().map_err(|_| format!("cut: invalid range '{spec}'"))?.max(1))
+                    let v = b_tr
+                        .parse::<usize>()
+                        .map_err(|_| format!("cut: invalid range '{spec}'"))?;
+                    if v == 0 {
+                        return Err(format!("cut: fields and positions are numbered from 1: '{spec}'"));
+                    }
+                    if v < start {
+                        return Err(format!("cut: invalid decreasing range '{spec}'"));
+                    }
+                    Some(v)
                 };
                 ranges.push((start, end));
             } else {
-                let idx = p.parse::<usize>().map_err(|_| format!("cut: invalid range '{spec}'"))?.max(1);
+                let idx = p
+                    .parse::<usize>()
+                    .map_err(|_| format!("cut: invalid range '{spec}'"))?;
+                if idx == 0 {
+                    return Err(format!("cut: fields and positions are numbered from 1: '{spec}'"));
+                }
                 ranges.push((idx, Some(idx)));
             }
         }
@@ -100,6 +252,61 @@ impl RangeSpec {
     }
 }
 
+fn read_raw_inputs(
+    files: &[String],
+    cwd: &Path,
+    ctx: &ExecCtx,
+    stdin: &ShellPipeReader,
+    cmd_name: &str,
+    stderr: &mut ShellPipeWriter,
+) -> Result<Vec<Arc<Vec<u8>>>, i32> {
+    let targets = if files.is_empty() {
+        vec!["-".to_string()]
+    } else {
+        files.to_vec()
+    };
+    let mut out = Vec::with_capacity(targets.len());
+    for f in targets {
+        let data: Arc<Vec<u8>> = if f == "-" {
+            let mut buf = Vec::new();
+            if let Err(e) = stdin.clone().pipe_to(&mut buf) {
+                let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
+                return Err(2);
+            }
+            Arc::new(buf)
+        } else if crate::shell::fence::is_null_device(&f) {
+            Arc::new(Vec::new())
+        } else {
+            let full = match ctx.resolve_path(cwd, &f, PathAccess::Read) {
+                Ok(p) => p,
+                Err(msg) => {
+                    let _ = stderr.write_line(&msg);
+                    return Err(1);
+                }
+            };
+            match workspace_cache::global().read_file_verified(&full) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
+                    return Err(2);
+                }
+            }
+        };
+        out.push(data);
+    }
+    Ok(out)
+}
+
+pub(crate) const CUT_SPECS: &[FlagSpec] = &[
+    FlagSpec::flag("only_delimited", Some('s'), Some("only-delimited")),
+    FlagSpec::flag("complement", None, Some("complement")),
+    FlagSpec::str("delimiter", Some('d'), Some("delimiter")),
+    FlagSpec::str("fields", Some('f'), Some("fields")),
+    FlagSpec::str("chars", Some('c'), Some("characters")),
+    FlagSpec::str("bytes", Some('b'), Some("bytes")),
+    FlagSpec::flag("help", Some('h'), Some("help")),
+];
+
 pub(crate) fn run_cut_sync(
     args: &[String],
     cwd: &Path,
@@ -108,130 +315,142 @@ pub(crate) fn run_cut_sync(
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
-    let mut delim = '\t';
-    let mut fields: Option<RangeSpec> = None;
-    let mut chars_spec: Option<RangeSpec> = None;
-    let mut only_delimited = false;
-    let mut complement = false;
-    let mut files = Vec::new();
-    let mut after_dashdash = false;
-    let mut i = 0;
-
-    while i < args.len() {
-        let arg = &args[i];
-        if !after_dashdash && arg == "--" {
-            after_dashdash = true;
-            i += 1;
-            continue;
+    let parsed = match PosixArgParser::parse("cut", CUT_SPECS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = stderr.write_line(&e);
+            return 1;
         }
-        if !after_dashdash {
-            match arg.as_str() {
-                "-s" | "--only-delimited" => only_delimited = true,
-                "--complement" => complement = true,
-                "-d" | "--delimiter" => {
-                    i += 1;
-                    let Some(v) = args.get(i) else {
-                        let _ = stderr.write_line("cut: -d requires a delimiter");
-                        return 1;
-                    };
-                    delim = v.chars().next().unwrap_or('\0');
-                }
-                "-f" | "--fields" => {
-                    i += 1;
-                    let Some(v) = args.get(i) else {
-                        let _ = stderr.write_line("cut: -f requires a field list");
-                        return 1;
-                    };
-                    match RangeSpec::parse(v) {
-                        Ok(r) => fields = Some(r),
-                        Err(e) => {
-                            let _ = stderr.write_line(&e);
-                            return 1;
-                        }
-                    }
-                }
-                "-c" | "--characters" | "-b" => {
-                    i += 1;
-                    let Some(v) = args.get(i) else {
-                        let _ = stderr.write_line("cut: -c requires a range list");
-                        return 1;
-                    };
-                    match RangeSpec::parse(v) {
-                        Ok(r) => chars_spec = Some(r),
-                        Err(e) => {
-                            let _ = stderr.write_line(&e);
-                            return 1;
-                        }
-                    }
-                }
-                s if s.starts_with("-d") && s.len() > 2 => {
-                    delim = s[2..].chars().next().unwrap_or('\0');
-                }
-                s if s.starts_with("-f") && s.len() > 2 => match RangeSpec::parse(&s[2..]) {
-                    Ok(r) => fields = Some(r),
-                    Err(e) => {
-                        let _ = stderr.write_line(&e);
-                        return 1;
-                    }
-                },
-                s if s.starts_with("-c") && s.len() > 2 => match RangeSpec::parse(&s[2..]) {
-                    Ok(r) => chars_spec = Some(r),
-                    Err(e) => {
-                        let _ = stderr.write_line(&e);
-                        return 1;
-                    }
-                },
-                s if s.starts_with('-') && s.len() > 1 => {
-                    let _ = stderr.write_line(&format!("cut: unsupported flag '{s}' (supported: -d, -f, -c, -s, --complement)"));
-                    return 1;
-                }
-                _ => files.push(arg.clone()),
+    };
+    if parsed.has("help") {
+        let usage = PosixArgParser::format_usage(
+            "cut",
+            "[OPTIONS] [FILE...]",
+            "Print selected parts of lines from each FILE or stdin.",
+            CUT_SPECS,
+        );
+        pipe_bytes(stdout, stderr, usage.as_bytes(), b"");
+        return 0;
+    }
+    let delim = parsed
+        .last_str("delimiter")
+        .and_then(|v| v.chars().next())
+        .unwrap_or('\t');
+    let only_delimited = parsed.has("only_delimited");
+    let complement = parsed.has("complement");
+    let mode = parsed.last_of(&["fields", "chars", "bytes"]);
+    let fields = match parsed.last_str("fields") {
+        Some(v) => match RangeSpec::parse(v) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                let _ = stderr.write_line(&e);
+                return 1;
             }
-        } else {
-            files.push(arg.clone());
-        }
-        i += 1;
-    }
+        },
+        None => None,
+    };
+    let chars_spec = match parsed.last_str("chars") {
+        Some(v) => match RangeSpec::parse(v) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                let _ = stderr.write_line(&e);
+                return 1;
+            }
+        },
+        None => None,
+    };
+    let bytes_spec = match parsed.last_str("bytes") {
+        Some(v) => match RangeSpec::parse(v) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                let _ = stderr.write_line(&e);
+                return 1;
+            }
+        },
+        None => None,
+    };
+    let files = parsed.into_positionals();
 
-    if fields.is_none() && chars_spec.is_none() {
-        let _ = stderr.write_line("cut: specify -f <fields> or -c <chars>");
+    let Some(active_mode) = mode else {
+        let _ = stderr.write_line("cut: specify -f <fields>, -c <chars>, or -b <bytes>");
         return 1;
+    };
+
+    let mut out_bytes = Vec::new();
+    if active_mode == "bytes" {
+        if let Some(ref spec) = bytes_spec {
+            let raw_chunks = match read_raw_inputs(&files, cwd, ctx, &stdin, "cut", stderr) {
+                Ok(c) => c,
+                Err(c) => return c,
+            };
+            for buf in raw_chunks {
+                if buf.is_empty() {
+                    continue;
+                }
+                let mut start = 0usize;
+                while start < buf.len() {
+                    let end = memchr::memchr(b'\n', &buf[start..])
+                        .map(|off| start + off)
+                        .unwrap_or(buf.len());
+                    let line = &buf[start..end];
+                    for (idx, &b) in line.iter().enumerate() {
+                        if spec.contains(idx + 1) ^ complement {
+                            out_bytes.push(b);
+                        }
+                    }
+                    out_bytes.push(b'\n');
+                    if end == buf.len() {
+                        break;
+                    }
+                    start = end + 1;
+                }
+            }
+        }
+        pipe_bytes(stdout, stderr, &out_bytes, b"");
+        return 0;
     }
 
-    let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "cut", stderr) {
+    let lines = match read_text_inputs_with_eol(&files, cwd, ctx, &stdin, "cut", stderr) {
         Ok(l) => l,
         Err(c) => return c,
     };
 
-    let mut out = String::new();
-    for line in lines {
-        let clean = line.trim_end_matches('\r');
-        if let Some(ref spec) = chars_spec {
-            for (idx, ch) in clean.chars().enumerate() {
-                if spec.contains(idx + 1) ^ complement {
-                    out.push(ch);
+    for (clean, eol) in lines {
+        let out_eol = if eol.is_empty() { "\n" } else { eol };
+        match active_mode {
+            "chars" => {
+                if let Some(ref spec) = chars_spec {
+                    let mut tmp = [0u8; 4];
+                    for (idx, ch) in clean.chars().enumerate() {
+                        if spec.contains(idx + 1) ^ complement {
+                            out_bytes.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                        }
+                    }
+                    out_bytes.extend_from_slice(out_eol.as_bytes());
                 }
             }
-            out.push('\n');
-        } else if let Some(ref spec) = fields {
-            if !clean.contains(delim) {
-                if !only_delimited {
-                    out.push_str(clean);
-                    out.push('\n');
+            _ => {
+                if let Some(ref spec) = fields {
+                    if !clean.contains(delim) {
+                        if !only_delimited {
+                            out_bytes.extend_from_slice(clean.as_bytes());
+                            out_bytes.extend_from_slice(out_eol.as_bytes());
+                        }
+                        continue;
+                    }
+                    let mut picked = Vec::new();
+                    for (idx, part) in clean.split(delim).enumerate() {
+                        if spec.contains(idx + 1) ^ complement {
+                            picked.push(part);
+                        }
+                    }
+                    out_bytes.extend_from_slice(picked.join(&delim.to_string()).as_bytes());
+                    out_bytes.extend_from_slice(out_eol.as_bytes());
                 }
-                continue;
             }
-            let mut picked = Vec::new();
-            for (idx, part) in clean.split(delim).enumerate() {
-                if spec.contains(idx + 1) ^ complement {
-                    picked.push(part);
-                }
-            }
-            out.push_str(&picked.join(&delim.to_string()));
-            out.push('\n');
         }
     }
-    pipe_bytes(stdout, stderr, out.as_bytes(), b"");
+    pipe_bytes(stdout, stderr, &out_bytes, b"");
     0
 }
 
@@ -260,62 +479,145 @@ impl ShellCommand for TrCommand {
     }
 }
 
-fn expand_tr_set(spec: &str) -> Vec<char> {
+fn parse_tr_atom(bytes: &[u8], i: &mut usize) -> u8 {
+    if bytes[*i] == b'\\' && *i + 1 < bytes.len() {
+        *i += 1;
+        match bytes[*i] {
+            b'a' => {
+                *i += 1;
+                0x07
+            }
+            b'b' => {
+                *i += 1;
+                0x08
+            }
+            b'f' => {
+                *i += 1;
+                0x0c
+            }
+            b'n' => {
+                *i += 1;
+                b'\n'
+            }
+            b'r' => {
+                *i += 1;
+                b'\r'
+            }
+            b't' => {
+                *i += 1;
+                b'\t'
+            }
+            b'v' => {
+                *i += 1;
+                0x0b
+            }
+            b'\\' => {
+                *i += 1;
+                b'\\'
+            }
+            d @ b'0'..=b'7' => {
+                let max_extra = if d <= b'3' { 2 } else { 1 };
+                let mut val = (d - b'0') as u16;
+                *i += 1;
+                for _ in 0..max_extra {
+                    if *i < bytes.len() && matches!(bytes[*i], b'0'..=b'7') {
+                        val = val * 8 + (bytes[*i] - b'0') as u16;
+                        *i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                val as u8
+            }
+            other => {
+                *i += 1;
+                other
+            }
+        }
+    } else {
+        let b = bytes[*i];
+        *i += 1;
+        b
+    }
+}
+
+fn expand_tr_set(spec: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let bytes = spec.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        let rest = &spec[i..];
-        if rest.starts_with("[:lower:]") {
-            out.extend('a'..='z');
-            i += 9;
-            continue;
-        } else if rest.starts_with("[:upper:]") {
-            out.extend('A'..='Z');
-            i += 9;
-            continue;
-        } else if rest.starts_with("[:digit:]") {
-            out.extend('0'..='9');
-            i += 9;
-            continue;
-        } else if rest.starts_with("[:space:]") {
-            out.extend([' ', '\t', '\n', '\r']);
-            i += 9;
+        let rest = &bytes[i..];
+        let class_hit: Option<(usize, &[u8])> = if rest.starts_with(b"[:lower:]") {
+            out.extend(b'a'..=b'z');
+            Some((9, &[]))
+        } else if rest.starts_with(b"[:upper:]") {
+            out.extend(b'A'..=b'Z');
+            Some((9, &[]))
+        } else if rest.starts_with(b"[:digit:]") {
+            out.extend(b'0'..=b'9');
+            Some((9, &[]))
+        } else if rest.starts_with(b"[:alpha:]") {
+            out.extend(b'A'..=b'Z');
+            out.extend(b'a'..=b'z');
+            Some((9, &[]))
+        } else if rest.starts_with(b"[:alnum:]") {
+            out.extend((0u8..=127).filter(|b| b.is_ascii_alphanumeric()));
+            Some((9, &[]))
+        } else if rest.starts_with(b"[:xdigit:]") {
+            out.extend((0u8..=127).filter(|b| b.is_ascii_hexdigit()));
+            Some((10, &[]))
+        } else if rest.starts_with(b"[:blank:]") {
+            out.extend(*b"\t ");
+            Some((9, &[]))
+        } else if rest.starts_with(b"[:space:]") {
+            out.extend(*b"\t\n\x0b\x0c\r ");
+            Some((9, &[]))
+        } else if rest.starts_with(b"[:cntrl:]") {
+            out.extend(0u8..=31);
+            out.push(127);
+            Some((9, &[]))
+        } else if rest.starts_with(b"[:punct:]") {
+            out.extend((0u8..=127).filter(|b| b.is_ascii_punctuation()));
+            Some((9, &[]))
+        } else if rest.starts_with(b"[:print:]") {
+            out.extend(0x20u8..=0x7e);
+            Some((9, &[]))
+        } else if rest.starts_with(b"[:graph:]") {
+            out.extend(0x21u8..=0x7e);
+            Some((9, &[]))
+        } else {
+            None
+        };
+        if let Some((advance, _)) = class_hit {
+            i += advance;
             continue;
         }
-        let ch = rest.chars().next().unwrap();
-        let clen = ch.len_utf8();
-        let actual = if ch == '\\' && i + 1 < bytes.len() {
-            let esc = spec[i + 1..].chars().next().unwrap();
-            i += 1 + esc.len_utf8();
-            match esc {
-                'n' => '\n',
-                'r' => '\r',
-                't' => '\t',
-                '0' => '\0',
-                '\\' => '\\',
-                other => other,
+
+        let actual = parse_tr_atom(bytes, &mut i);
+        if i < bytes.len() && bytes[i] == b'-' && i + 1 < bytes.len() && !bytes[i + 1..].starts_with(b"[:") {
+            i += 1;
+            let end_b = parse_tr_atom(bytes, &mut i);
+            if actual > end_b {
+                return Err(format!(
+                    "tr: range-endpoints of '{}-{}' are in reverse collating sequence order",
+                    actual as char, end_b as char
+                ));
             }
-        } else {
-            i += clen;
-            ch
-        };
-        if i < bytes.len() && bytes[i] == b'-' && i + 1 < bytes.len() {
-            let end_ch = spec[i + 1..].chars().next().unwrap();
-            if actual as u32 <= end_ch as u32 {
-                for code in (actual as u32)..=(end_ch as u32) {
-                    if let Some(c) = char::from_u32(code) {
-                        out.push(c);
-                    }
-                }
-                i += 1 + end_ch.len_utf8();
-                continue;
-            }
+            out.extend(actual..=end_b);
+            continue;
         }
         out.push(actual);
     }
-    out
+    Ok(out)
 }
+
+pub(crate) const TR_SPECS: &[FlagSpec] = &[
+    FlagSpec::flag("delete", Some('d'), Some("delete")),
+    FlagSpec::flag("squeeze", Some('s'), Some("squeeze-repeats")),
+    FlagSpec::flag("complement", Some('c'), Some("complement")),
+    FlagSpec::flag("complement", Some('C'), None),
+    FlagSpec::flag("help", Some('h'), Some("help")),
+];
 
 pub(crate) fn run_tr_sync(
     args: &[String],
@@ -323,87 +625,109 @@ pub(crate) fn run_tr_sync(
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
-    let mut delete = false;
-    let mut squeeze = false;
-    let mut complement = false;
-    let mut sets = Vec::new();
-    let mut after_dashdash = false;
-
-    for a in args {
-        if !after_dashdash && a == "--" {
-            after_dashdash = true;
-            continue;
+    let parsed = match PosixArgParser::parse("tr", TR_SPECS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = stderr.write_line(&e);
+            return 1;
         }
-        if !after_dashdash && a.starts_with('-') && a.len() > 1 {
-            for ch in a[1..].chars() {
-                match ch {
-                    'd' => delete = true,
-                    's' => squeeze = true,
-                    'c' | 'C' => complement = true,
-                    other => {
-                        let _ = stderr.write_line(&format!("tr: unsupported flag '-{other}'"));
-                        return 1;
-                    }
-                }
-            }
-        } else {
-            sets.push(a.clone());
-        }
+    };
+    if parsed.has("help") {
+        let usage = PosixArgParser::format_usage(
+            "tr",
+            "[OPTIONS] SET1 [SET2]",
+            "Translate, squeeze, or delete bytes from standard input.",
+            TR_SPECS,
+        );
+        pipe_bytes(stdout, stderr, usage.as_bytes(), b"");
+        return 0;
     }
+    let delete = parsed.has("delete");
+    let squeeze = parsed.has("squeeze");
+    let complement = parsed.has("complement");
+    let sets = parsed.into_positionals();
     if sets.is_empty() {
         let _ = stderr.write_line("tr: missing set1");
         return 1;
     }
+
+    let set1_raw = match expand_tr_set(&sets[0]) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = stderr.write_line(&e);
+            return 1;
+        }
+    };
+    let set2 = match sets.get(1) {
+        Some(s) => match expand_tr_set(s) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = stderr.write_line(&e);
+                return 1;
+            }
+        },
+        None => Vec::new(),
+    };
 
     let mut raw = Vec::new();
     if let Err(e) = stdin.pipe_to(&mut raw) {
         let _ = stderr.write_line(&format!("tr: {e}"));
         return 1;
     }
-    let text = String::from_utf8_lossy(&raw);
-    let set1 = expand_tr_set(&sets[0]);
-    let set2 = sets.get(1).map(|s| expand_tr_set(s)).unwrap_or_default();
 
-    let mut out = String::with_capacity(text.len());
-    let mut last_out: Option<char> = None;
+    let mut set1_mask = [false; 256];
+    for &b in &set1_raw {
+        set1_mask[b as usize] = true;
+    }
+    let effective_set1: Vec<u8> = if complement {
+        (0u8..=255).filter(|&b| !set1_mask[b as usize]).collect()
+    } else {
+        set1_raw
+    };
 
-    for ch in text.chars() {
-        let in_set1 = set1.contains(&ch);
-        if delete && (if complement { !in_set1 } else { in_set1 }) {
+    let mut delete_mask = [false; 256];
+    if delete {
+        for &b in &effective_set1 {
+            delete_mask[b as usize] = true;
+        }
+    }
+
+    let mut trans_map: [u8; 256] = std::array::from_fn(|i| i as u8);
+    if !delete && !set2.is_empty() {
+        let last_s2 = set2[set2.len() - 1];
+        for (idx, &b) in effective_set1.iter().enumerate() {
+            trans_map[b as usize] = set2.get(idx).copied().unwrap_or(last_s2);
+        }
+    }
+
+    let mut squeeze_mask = [false; 256];
+    if squeeze {
+        if !set2.is_empty() {
+            for &b in &set2 {
+                squeeze_mask[b as usize] = true;
+            }
+        } else if !delete {
+            for &b in &effective_set1 {
+                squeeze_mask[b as usize] = true;
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(raw.len());
+    let mut last_out: Option<u8> = None;
+    for &b in &raw {
+        if delete && delete_mask[b as usize] {
             continue;
         }
-        let mapped = if !delete && !set2.is_empty() {
-            if complement {
-                if !in_set1 {
-                    *set2.last().unwrap_or(&ch)
-                } else {
-                    ch
-                }
-            } else if let Some(pos) = set1.iter().position(|&c| c == ch) {
-                set2[pos.min(set2.len() - 1)]
-            } else {
-                ch
-            }
-        } else {
-            ch
-        };
-        let in_squeeze = if delete {
-            !set2.is_empty() && set2.contains(&mapped)
-        } else if !set2.is_empty() {
-            set2.contains(&mapped)
-        } else if complement {
-            !set1.contains(&mapped)
-        } else {
-            set1.contains(&mapped)
-        };
-        if squeeze && in_squeeze && last_out == Some(mapped) {
+        let mapped = trans_map[b as usize];
+        if squeeze && squeeze_mask[mapped as usize] && last_out == Some(mapped) {
             continue;
         }
         out.push(mapped);
         last_out = Some(mapped);
     }
 
-    pipe_bytes(stdout, stderr, out.as_bytes(), b"");
+    pipe_bytes(stdout, stderr, &out, b"");
     0
 }
 
@@ -436,6 +760,12 @@ impl ShellCommand for TeeCommand {
     }
 }
 
+const TEE_SPECS: &[FlagSpec] = &[
+    FlagSpec::flag("append", Some('a'), Some("append")),
+    FlagSpec::flag("ignore_interrupts", Some('i'), Some("ignore-interrupts")),
+    FlagSpec::flag("help", Some('h'), Some("help")),
+];
+
 pub(crate) fn run_tee_sync(
     args: &[String],
     cwd: &Path,
@@ -444,24 +774,25 @@ pub(crate) fn run_tee_sync(
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
-    let mut append = false;
-    let mut files = Vec::new();
-    let mut after_dashdash = false;
-    for a in args {
-        if !after_dashdash && a == "--" {
-            after_dashdash = true;
-            continue;
-        }
-        if !after_dashdash && (a == "-a" || a == "--append") {
-            append = true;
-        } else if !after_dashdash && a == "-i" {
-        } else if !after_dashdash && a.starts_with('-') && a.len() > 1 {
-            let _ = stderr.write_line(&format!("tee: unsupported flag '{a}'"));
+    let parsed = match PosixArgParser::parse("tee", TEE_SPECS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = stderr.write_line(&e);
             return 1;
-        } else {
-            files.push(a.clone());
         }
+    };
+    if parsed.has("help") {
+        let usage = PosixArgParser::format_usage(
+            "tee",
+            "[OPTIONS] [FILE...]",
+            "Copy standard input to each FILE, and also to standard output.",
+            TEE_SPECS,
+        );
+        pipe_bytes(stdout, stderr, usage.as_bytes(), b"");
+        return 0;
     }
+    let append = parsed.has("append");
+    let files = parsed.into_positionals();
     let mut data = Vec::new();
     if let Err(e) = stdin.pipe_to(&mut data) {
         let _ = stderr.write_line(&format!("tee: {e}"));
@@ -470,13 +801,36 @@ pub(crate) fn run_tee_sync(
     let _ = stdout.write_all(&data);
     let mut code = 0;
     for f in files {
-        let clean = match ctx.resolve_path(cwd, &f, PathAccess::Write) {
-            Ok(c) => c,
+        if raw_implies_dir_target(&f) {
+            let _ = stderr.write_line(&format!("tee: {f}: Is a directory"));
+            code = 1;
+            continue;
+        }
+        let target = match resolve_safe_write_target(
+            &f,
+            cwd,
+            ctx.root.as_deref(),
+            DirTargetPolicy::Error,
+            NullDevicePolicy::AllowSink,
+        ) {
+            Ok(t) => t,
             Err(msg) => {
-                let _ = stderr.write_line(&msg);
+                let _ = stderr.write_line(&write_target_err("tee", &msg));
                 code = 1;
                 continue;
             }
+        };
+        let clean = match target {
+            ResolvedWriteTarget::NullSink => continue,
+            ResolvedWriteTarget::Stdout => {
+                let _ = stdout.write_all(&data);
+                continue;
+            }
+            ResolvedWriteTarget::Stderr => {
+                let _ = stderr.write_all(&data);
+                continue;
+            }
+            ResolvedWriteTarget::File(path) => path,
         };
         let res = if append {
             OpenOptions::new().create(true).append(true).open(&clean)
@@ -524,15 +878,27 @@ impl ShellCommand for XargsCommand {
     }
 }
 
-fn split_xargs_items(bytes: &[u8], null_sep: bool, line_mode: bool) -> Vec<String> {
-    let raw = String::from_utf8_lossy(bytes);
+fn split_xargs_items(
+    bytes: &[u8],
+    null_sep: bool,
+    line_mode: bool,
+    ctx: &ExecCtx,
+) -> Vec<String> {
+    let pref = ctx.fallback_preference();
     if null_sep {
-        return raw
-            .split('\0')
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
+        return bytes
+            .split(|&b| b == 0)
+            .filter(|seg| !seg.is_empty())
+            .map(|seg| {
+                let dec = crate::encoding::decode_bytes_smart(seg, pref, true);
+                ctx.record_lossy_replacements(dec.invalid_sequences);
+                dec.text
+            })
             .collect();
     }
+    let dec = crate::encoding::decode_bytes_smart(bytes, pref, true);
+    ctx.record_lossy_replacements(dec.invalid_sequences);
+    let raw = dec.text;
     if line_mode {
         return raw
             .lines()
@@ -602,7 +968,17 @@ fn chunk_xargs_args(base_args: &[String], items: &[String], max_args: Option<usi
     out
 }
 
-fn run_xargs_sync(
+pub(crate) const XARGS_SPECS: &[FlagSpec] = &[
+    FlagSpec::flag("null", Some('0'), Some("null")),
+    FlagSpec::flag("no_run_empty", Some('r'), Some("no-run-if-empty")),
+    FlagSpec::flag("trace", Some('t'), Some("verbose")),
+    FlagSpec::usize_range("max_args", Some('n'), Some("max-args"), 1, usize::MAX),
+    FlagSpec::usize_range("max_procs", Some('P'), Some("max-procs"), 0, usize::MAX),
+    FlagSpec::str("replace", Some('I'), Some("replace")),
+    FlagSpec::flag("help", Some('h'), Some("help")),
+];
+
+pub(crate) fn run_xargs_sync(
     args: &[String],
     cwd: &Path,
     env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
@@ -611,171 +987,176 @@ fn run_xargs_sync(
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
-    let mut null_sep = false;
-    let mut no_run_empty = false;
-    let mut max_args: Option<usize> = None;
-    let mut replace_str: Option<String> = None;
-    let mut max_procs: usize = 1;
-    let mut cmd_idx = args.len();
-
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        match a.as_str() {
-            "-0" | "--null" => null_sep = true,
-            "-r" | "--no-run-if-empty" => no_run_empty = true,
-            "-t" => {}
-            "-n" | "--max-args" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = stderr.write_line("xargs: -n requires a number");
-                    return 1;
-                };
-                match v.parse::<usize>() {
-                    Ok(n) if n > 0 => max_args = Some(n),
-                    _ => {
-                        let _ = stderr.write_line(&format!("xargs: invalid -n '{v}'"));
-                        return 1;
-                    }
-                }
-            }
-            "-P" | "--max-procs" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = stderr.write_line("xargs: -P requires a number");
-                    return 1;
-                };
-                let parsed = v.parse::<usize>().unwrap_or(1);
-                max_procs = if parsed == 0 {
-                    std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(4)
-                        .clamp(1, 16)
-                } else {
-                    parsed.clamp(1, 16)
-                };
-            }
-            "-I" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = stderr.write_line("xargs: -I requires a placeholder string");
-                    return 1;
-                };
-                replace_str = Some(v.clone());
-            }
-            s if s.starts_with("-n") && s.len() > 2 => {
-                max_args = s[2..].parse::<usize>().ok().filter(|&n| n > 0);
-            }
-            s if s.starts_with("-P") && s.len() > 2 => {
-                let parsed = s[2..].parse::<usize>().unwrap_or(1);
-                max_procs = if parsed == 0 {
-                    std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(4)
-                        .clamp(1, 16)
-                } else {
-                    parsed.clamp(1, 16)
-                };
-            }
-            s if s.starts_with("-I") && s.len() > 2 => {
-                replace_str = Some(s[2..].to_string());
-            }
-            "--" => {
-                cmd_idx = i + 1;
-                break;
-            }
-            s if s.starts_with('-') && s.len() > 1 => {
-                let _ = stderr.write_line(&format!("xargs: unsupported flag '{s}'"));
-                return 1;
-            }
-            _ => {
-                cmd_idx = i;
-                break;
-            }
+    let parsed = match PosixArgParser::parse(
+        "xargs",
+        XARGS_SPECS,
+        args,
+        ParseOptions {
+            stop_at_first_positional: true,
+            ..Default::default()
+        },
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = stderr.write_line(&e);
+            return 1;
         }
-        i += 1;
+    };
+    if parsed.has("help") {
+        let usage = PosixArgParser::format_usage(
+            "xargs",
+            "[OPTIONS] [COMMAND [INITIAL-ARGS...]]",
+            "Build and execute command lines from standard input.",
+            XARGS_SPECS,
+        );
+        pipe_bytes(stdout, stderr, usage.as_bytes(), b"");
+        return 0;
     }
+    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+        return 124;
+    }
+    let null_sep = parsed.has("null");
+    let no_run_empty = parsed.has("no_run_empty");
+    let trace = parsed.has("trace");
+    let max_args = parsed.last_usize("max_args");
+    let replace_str = parsed.last_str("replace").map(str::to_string);
+    if replace_str.as_deref() == Some("") {
+        let _ = stderr.write_line("xargs: replace-str must not be empty");
+        return 1;
+    }
+    let max_procs: usize = match parsed.last_usize("max_procs") {
+        Some(0) => std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 16),
+        Some(n) => n.clamp(1, 16),
+        None => 1,
+    };
+    let pos = parsed.into_positionals();
 
     let mut data = Vec::new();
     if let Err(e) = stdin.pipe_to(&mut data) {
         let _ = stderr.write_line(&format!("xargs: {e}"));
         return 1;
     }
-    let items = split_xargs_items(&data, null_sep, replace_str.is_some());
-    let (cmd_name, base_args): (String, Vec<String>) = if cmd_idx < args.len() {
-        (args[cmd_idx].clone(), args[cmd_idx + 1..].to_vec())
+    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+        return 124;
+    }
+    let items = split_xargs_items(&data, null_sep, replace_str.is_some(), ctx);
+    let (cmd_name, base_args): (String, Vec<String>) = if let Some(first) = pos.first() {
+        (first.clone(), pos[1..].to_vec())
+    } else if let Some(ref repl) = replace_str {
+        ("echo".to_string(), vec![repl.clone()])
     } else {
         ("echo".to_string(), Vec::new())
+    };
+
+    let format_trace = |c: &str, inv_args: &[String]| -> String {
+        let mut line = String::from(c);
+        for a in inv_args {
+            line.push(' ');
+            line.push_str(a);
+        }
+        line.push('\n');
+        line
     };
 
     if items.is_empty() {
         if no_run_empty || replace_str.is_some() {
             return 0;
         }
-        let (code, o, e, used_ext) = dispatch_subcommand(&cmd_name, &base_args, cwd, env, ctx);
-        if used_ext {
-            ctx.stats.used_external.store(true, Ordering::Relaxed);
+        if trace {
+            let _ = stderr.write_all(format_trace(&cmd_name, &base_args).as_bytes());
         }
-        pipe_bytes(stdout, stderr, o.as_bytes(), e.as_bytes());
-        return code;
+        let out = dispatch_nested_raw("xargs", &cmd_name, &base_args, cwd, env, ctx, None);
+        pipe_bytes(stdout, stderr, &out.stdout, &out.stderr);
+        return if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+            124
+        } else {
+            out.exit_code
+        };
     }
 
-    let invocations: Vec<Vec<String>> = if let Some(ref repl) = replace_str {
+    let invocations: Vec<(String, Vec<String>)> = if let Some(ref repl) = replace_str {
         items
             .into_iter()
             .map(|item| {
-                base_args
+                let c = cmd_name.replace(repl, &item);
+                let a = base_args
                     .iter()
-                    .map(|a| a.replace(repl, &item))
-                    .collect::<Vec<_>>()
+                    .map(|arg| arg.replace(repl, &item))
+                    .collect::<Vec<_>>();
+                (c, a)
             })
             .collect()
     } else {
         chunk_xargs_args(&base_args, &items, max_args)
+            .into_iter()
+            .map(|a| (cmd_name.clone(), a))
+            .collect()
     };
 
     let mut overall_code = 0;
     if max_procs <= 1 || invocations.len() <= 1 {
-        for inv in invocations {
+        for (inv_cmd, inv_args) in invocations {
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-                return if overall_code != 0 { overall_code } else { 124 };
+                return 124;
             }
-            let (code, o, e, used_ext) = dispatch_subcommand(&cmd_name, &inv, cwd, env, ctx);
-            if used_ext {
-                ctx.stats.used_external.store(true, Ordering::Relaxed);
+            if trace {
+                let _ = stderr.write_all(format_trace(&inv_cmd, &inv_args).as_bytes());
             }
-            pipe_bytes(stdout, stderr, o.as_bytes(), e.as_bytes());
-            if code != 0 {
-                overall_code = code;
+            let out = dispatch_nested_raw("xargs", &inv_cmd, &inv_args, cwd, env, ctx, None);
+            pipe_bytes(stdout, stderr, &out.stdout, &out.stderr);
+            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                return 124;
+            }
+            if out.exit_code != 0 {
+                overall_code = out.exit_code;
             }
         }
     } else {
+        // Parallel workers never touch the real pipes: each invocation's raw stdout/stderr
+        // bytes are buffered whole and replayed in input order after the join, so output
+        // from different workers can never interleave (not even mid-byte-sequence).
         let workers = max_procs.min(invocations.len());
-        let queue = parking_lot::Mutex::new(invocations.into_iter().enumerate().collect::<VecDeque<_>>());
-        let results = parking_lot::Mutex::new(Vec::<(usize, i32, String, String, bool)>::new());
+        let queue =
+            parking_lot::Mutex::new(invocations.into_iter().enumerate().collect::<VecDeque<_>>());
+        let results = parking_lot::Mutex::new(Vec::<(usize, SubcommandOutput)>::new());
+        let parent_depth = nested_dispatch_depth();
         std::thread::scope(|s| {
             for _ in 0..workers {
-                s.spawn(|| loop {
-                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-                        break;
+                s.spawn(|| {
+                    inherit_nested_dispatch_depth(parent_depth);
+                    loop {
+                        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let next = queue.lock().pop_front();
+                        let Some((idx, (inv_cmd, inv_args))) = next else {
+                            break;
+                        };
+                        let mut out =
+                            dispatch_nested_raw("xargs", &inv_cmd, &inv_args, cwd, env, ctx, None);
+                        if trace {
+                            let mut traced = format_trace(&inv_cmd, &inv_args).into_bytes();
+                            traced.extend_from_slice(&out.stderr);
+                            out.stderr = traced;
+                        }
+                        results.lock().push((idx, out));
                     }
-                    let next = queue.lock().pop_front();
-                    let Some((idx, inv)) = next else { break };
-                    let (code, o, e, used_ext) = dispatch_subcommand(&cmd_name, &inv, cwd, env, ctx);
-                    results.lock().push((idx, code, o, e, used_ext));
                 });
             }
         });
         let mut done = results.into_inner();
         done.sort_by_key(|r| r.0);
-        for (_, code, o, e, used_ext) in done {
-            if used_ext {
-                ctx.stats.used_external.store(true, Ordering::Relaxed);
+        for (_, out) in done {
+            pipe_bytes(stdout, stderr, &out.stdout, &out.stderr);
+            if out.exit_code != 0 {
+                overall_code = out.exit_code;
             }
-            pipe_bytes(stdout, stderr, o.as_bytes(), e.as_bytes());
-            if code != 0 {
-                overall_code = code;
-            }
+        }
+        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+            return 124;
         }
     }
     overall_code
@@ -810,6 +1191,14 @@ impl ShellCommand for NlCommand {
     }
 }
 
+pub(crate) const NL_SPECS: &[FlagSpec] = &[
+    FlagSpec::str("body_numbering", Some('b'), Some("body-numbering")),
+    FlagSpec::usize_range("width", Some('w'), Some("number-width"), 1, usize::MAX),
+    FlagSpec::str("sep", Some('s'), Some("number-separator")),
+    FlagSpec::usize_range("start", Some('v'), Some("starting-line-number"), 0, usize::MAX),
+    FlagSpec::flag("help", Some('h'), Some("help")),
+];
+
 pub(crate) fn run_nl_sync(
     args: &[String],
     cwd: &Path,
@@ -818,65 +1207,48 @@ pub(crate) fn run_nl_sync(
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
-    let mut number_empty = false;
-    let mut width = 6usize;
-    let mut sep = "\t".to_string();
-    let mut start_num = 1usize;
-    let mut files = Vec::new();
-    let mut after_dashdash = false;
-    let mut i = 0;
-    while i < args.len() {
-        if !after_dashdash && args[i] == "--" {
-            after_dashdash = true;
-            i += 1;
-            continue;
+    let parsed = match PosixArgParser::parse("nl", NL_SPECS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = stderr.write_line(&e);
+            return 1;
         }
-        if !after_dashdash {
-            match args[i].as_str() {
-                "-ba" => number_empty = true,
-                "-bt" => number_empty = false,
-                "-w" => {
-                    i += 1;
-                    if let Some(v) = args.get(i) {
-                        width = v.parse().unwrap_or(6).max(1);
-                    }
-                }
-                "-s" => {
-                    i += 1;
-                    if let Some(v) = args.get(i) {
-                        sep = v.clone();
-                    }
-                }
-                "-v" => {
-                    i += 1;
-                    if let Some(v) = args.get(i) {
-                        start_num = v.parse().unwrap_or(1);
-                    }
-                }
-                s if s.starts_with("-b") && s.len() > 2 => number_empty = s == "-ba",
-                s if s.starts_with('-') && s.len() > 1 => {
-                    let _ = stderr.write_line(&format!("nl: unsupported flag '{s}'"));
-                    return 1;
-                }
-                _ => files.push(args[i].clone()),
-            }
-        } else {
-            files.push(args[i].clone());
-        }
-        i += 1;
+    };
+    if parsed.has("help") {
+        let usage = PosixArgParser::format_usage(
+            "nl",
+            "[OPTIONS] [FILE...]",
+            "Number lines of files or standard input.",
+            NL_SPECS,
+        );
+        pipe_bytes(stdout, stderr, usage.as_bytes(), b"");
+        return 0;
     }
-    let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "nl", stderr) {
+    let number_empty = match parsed.last_str("body_numbering") {
+        None | Some("t") => false,
+        Some("a") => true,
+        Some(other) => {
+            let _ = stderr.write_line(&format!("nl: invalid body numbering style '{other}' (expected a or t)"));
+            return 1;
+        }
+    };
+    let width = parsed.last_usize("width").unwrap_or(6).min(MAX_FMT_WIDTH);
+    let sep = parsed.last_str("sep").unwrap_or("\t").to_string();
+    let start_num = parsed.last_usize("start").unwrap_or(1);
+    let files = parsed.into_positionals();
+    let lines = match read_text_inputs_with_eol(&files, cwd, ctx, &stdin, "nl", stderr) {
         Ok(l) => l,
         Err(c) => return c,
     };
+    let width = width.clamp(1, MAX_FMT_WIDTH);
     let mut out = String::new();
     let mut num = start_num;
-    for line in lines {
-        let clean = line.trim_end_matches('\r');
+    for (clean, eol) in lines {
+        let out_eol = if eol.is_empty() { "\n" } else { eol };
         if !number_empty && clean.trim().is_empty() {
-            out.push_str(&format!("{:>width$}{sep}{clean}\n", ""));
+            out.push_str(&format!("{:>width$}{sep}{clean}{out_eol}", ""));
         } else {
-            out.push_str(&format!("{num:>width$}{sep}{clean}\n"));
+            out.push_str(&format!("{num:>width$}{sep}{clean}{out_eol}"));
             num += 1;
         }
     }
@@ -910,27 +1282,142 @@ impl ShellCommand for StatCommand {
     }
 }
 
-pub(crate) fn run_stat_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
-    let mut show_lines = false;
-    let mut paths = Vec::new();
-    let mut after_dashdash = false;
-    for a in args {
-        if !after_dashdash && a == "--" {
-            after_dashdash = true;
-            continue;
-        }
-        if !after_dashdash && (a == "--lines" || a == "-l") {
-            show_lines = true;
-        } else if !after_dashdash && a.starts_with('-') && a.len() > 1 {
-            return (
-                1,
-                String::new(),
-                format!("stat: unsupported flag '{a}' (use --lines)\n"),
-            );
+pub(crate) const STAT_SPECS: &[FlagSpec] = &[
+    FlagSpec::flag("lines", Some('l'), Some("lines")),
+    FlagSpec::str("format", Some('c'), Some("format")),
+    FlagSpec::flag("help", Some('h'), Some("help")),
+];
+
+fn system_time_epoch_secs(res: std::io::Result<SystemTime>) -> u64 {
+    res.ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn format_stat_line(
+    fmt: &str,
+    display_name: &str,
+    meta: Option<&fs::Metadata>,
+    is_symlink: bool,
+) -> String {
+    // `meta == None` is the virtual null device (`/dev/null`, `NUL`): an empty
+    // world-writable character device, reported without touching the host FS.
+    let (len, is_dir, is_file, readonly) = match meta {
+        Some(m) => (m.len(), m.is_dir(), m.is_file(), m.permissions().readonly()),
+        None => (0, false, false, false),
+    };
+    let epoch = |f: fn(&fs::Metadata) -> std::io::Result<SystemTime>| {
+        meta.map_or(0, |m| system_time_epoch_secs(f(m)))
+    };
+    let mut out = String::new();
+    let mut chars = fmt.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '%' {
+            match chars.next() {
+                Some('%') => out.push('%'),
+                Some('s') => out.push_str(&len.to_string()),
+                Some('n') => out.push_str(display_name),
+                Some('N') => {
+                    out.push('\'');
+                    out.push_str(display_name);
+                    out.push('\'');
+                }
+                Some('F') => {
+                    let desc = if meta.is_none() {
+                        "character special file"
+                    } else if is_symlink {
+                        "symbolic link"
+                    } else if is_dir {
+                        "directory"
+                    } else if is_file {
+                        "regular file"
+                    } else {
+                        "other"
+                    };
+                    out.push_str(desc);
+                }
+                Some('Y') => out.push_str(&epoch(fs::Metadata::modified).to_string()),
+                Some('X') => out.push_str(&epoch(fs::Metadata::accessed).to_string()),
+                Some('Z') | Some('W') => out.push_str(&epoch(fs::Metadata::created).to_string()),
+                Some('b') => out.push_str(&len.div_ceil(512).to_string()),
+                Some('B') => out.push_str("512"),
+                Some('a') => {
+                    let mode = if meta.is_none() {
+                        "666"
+                    } else if readonly {
+                        "444"
+                    } else if is_dir {
+                        "755"
+                    } else {
+                        "644"
+                    };
+                    out.push_str(mode);
+                }
+                Some('A') => {
+                    let perm = if meta.is_none() {
+                        "crw-rw-rw-"
+                    } else if is_symlink {
+                        "lrwxrwxrwx"
+                    } else if is_dir {
+                        if readonly {
+                            "dr-xr-xr-x"
+                        } else {
+                            "drwxr-xr-x"
+                        }
+                    } else if readonly {
+                        "-r--r--r--"
+                    } else {
+                        "-rw-r--r--"
+                    };
+                    out.push_str(perm);
+                }
+                Some(other) => {
+                    out.push('%');
+                    out.push(other);
+                }
+                None => out.push('%'),
+            }
+        } else if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
         } else {
-            paths.push(a.clone());
+            out.push(ch);
         }
     }
+    out.push('\n');
+    out
+}
+
+pub(crate) fn run_stat_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
+    let parsed = match PosixArgParser::parse("stat", STAT_SPECS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => return (1, String::new(), format!("{e}\n")),
+    };
+    if parsed.has("help") {
+        return (
+            0,
+            PosixArgParser::format_usage(
+                "stat",
+                "[OPTIONS] FILE...",
+                "Display file or directory metadata.",
+                STAT_SPECS,
+            ),
+            String::new(),
+        );
+    }
+    let show_lines = parsed.has("lines");
+    let custom_fmt = parsed.last_str("format").map(str::to_string);
+    let paths = parsed.into_positionals();
     if paths.is_empty() {
         return (1, String::new(), "stat: missing operand\n".to_string());
     }
@@ -938,6 +1425,15 @@ pub(crate) fn run_stat_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32,
     let mut out = String::new();
     let mut err = String::new();
     for p in paths {
+        if crate::shell::fence::is_null_device(&p) {
+            // Never `symlink_metadata("NUL")` (`os error 1`) or fence-join it.
+            match custom_fmt {
+                Some(ref fmt) => out.push_str(&format_stat_line(fmt, &p, None, false)),
+                None if show_lines => out.push_str(&format!("{p}\tchar\t0\t0 lines\n")),
+                None => out.push_str(&format!("{p}\tchar\t0 bytes\n")),
+            }
+            continue;
+        }
         let full = match ctx.resolve_path(cwd, &p, PathAccess::Read) {
             Ok(f) => f,
             Err(msg) => {
@@ -946,23 +1442,37 @@ pub(crate) fn run_stat_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32,
                 continue;
             }
         };
+        let is_symlink = fs::symlink_metadata(&full)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
         match fs::metadata(&full) {
             Ok(meta) => {
-                let kind = if meta.is_dir() {
-                    "dir"
-                } else if meta.is_file() {
-                    "file"
+                if let Some(ref fmt) = custom_fmt {
+                    out.push_str(&format_stat_line(fmt, &p, Some(&meta), is_symlink));
                 } else {
-                    "other"
-                };
-                if show_lines && meta.is_file() {
-                    let lines = workspace_cache::global()
-                        .read_file_verified(&full)
-                        .map(|b| memchr::memchr_iter(b'\n', &b).count())
-                        .unwrap_or(0);
-                    out.push_str(&format!("{p}\t{kind}\t{}\t{lines} lines\n", meta.len()));
-                } else {
-                    out.push_str(&format!("{p}\t{kind}\t{} bytes\n", meta.len()));
+                    let kind = if meta.is_dir() {
+                        "dir"
+                    } else if meta.is_file() {
+                        "file"
+                    } else {
+                        "other"
+                    };
+                    if show_lines && meta.is_file() {
+                        let lines = workspace_cache::global()
+                            .read_file_verified(&full)
+                            .map(|b| {
+                                if b.is_empty() {
+                                    0
+                                } else {
+                                    let nl = memchr::memchr_iter(b'\n', &b).count();
+                                    if b.ends_with(b"\n") { nl } else { nl + 1 }
+                                }
+                            })
+                            .unwrap_or(0);
+                        out.push_str(&format!("{p}\t{kind}\t{}\t{lines} lines\n", meta.len()));
+                    } else {
+                        out.push_str(&format!("{p}\t{kind}\t{} bytes\n", meta.len()));
+                    }
                 }
             }
             Err(e) => {
@@ -1000,52 +1510,56 @@ impl ShellCommand for DuCommand {
     }
 }
 
-pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
-    let mut summarize = false;
-    let mut human = false;
-    let mut max_depth: Option<usize> = None;
-    let mut paths = Vec::new();
-    let mut after_dashdash = false;
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if !after_dashdash && a == "--" {
-            after_dashdash = true;
-            i += 1;
-            continue;
-        }
-        if !after_dashdash && (a == "-d" || a == "--max-depth") {
-            i += 1;
-            let Some(v) = args.get(i) else {
-                return (1, String::new(), "du: -d requires a depth\n".to_string());
-            };
-            match v.parse::<usize>() {
-                Ok(n) => max_depth = Some(n),
-                Err(_) => return (1, String::new(), format!("du: invalid depth '{v}'\n")),
-            }
-        } else if !after_dashdash && a.starts_with("--max-depth=") {
-            let v = &a["--max-depth=".len()..];
-            match v.parse::<usize>() {
-                Ok(n) => max_depth = Some(n),
-                Err(_) => return (1, String::new(), format!("du: invalid depth '{v}'\n")),
-            }
-        } else if !after_dashdash && a.starts_with("-d") && a.len() > 2 && a[2..].bytes().all(|b| b.is_ascii_digit()) {
-            max_depth = a[2..].parse().ok();
-        } else if !after_dashdash && a.starts_with('-') && a.len() > 1 {
-            for ch in a[1..].chars() {
-                match ch {
-                    's' => summarize = true,
-                    'h' => human = true,
-                    other => {
-                        return (1, String::new(), format!("du: unsupported flag '-{other}'\n"));
-                    }
-                }
-            }
-        } else {
-            paths.push(a.clone());
-        }
-        i += 1;
+pub(crate) const DU_SPECS: &[FlagSpec] = &[
+    FlagSpec::flag("summarize", Some('s'), Some("summarize")),
+    FlagSpec::flag("human", Some('h'), Some("human-readable")),
+    FlagSpec::usize_range("max_depth", Some('d'), Some("max-depth"), 0, usize::MAX),
+    FlagSpec::flag("help", None, Some("help")),
+];
+
+fn normalize_drive_upper_str(s: &str) -> String {
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        let mut out = String::with_capacity(s.len());
+        out.push((b[0] as char).to_ascii_uppercase());
+        out.push_str(&s[1..]);
+        out
+    } else {
+        s.to_string()
     }
+}
+
+fn normalize_drive_upper_path(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    let norm = normalize_drive_upper_str(&s);
+    if norm == s.as_ref() {
+        p.to_path_buf()
+    } else {
+        PathBuf::from(norm)
+    }
+}
+
+pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
+    let parsed = match PosixArgParser::parse("du", DU_SPECS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => return (1, String::new(), format!("{e}\n")),
+    };
+    if parsed.has("help") {
+        return (
+            0,
+            PosixArgParser::format_usage(
+                "du",
+                "[OPTIONS] [PATH...]",
+                "Estimate file and directory space usage.",
+                DU_SPECS,
+            ),
+            String::new(),
+        );
+    }
+    let summarize = parsed.has("summarize");
+    let human = parsed.has("human");
+    let max_depth = parsed.last_usize("max_depth");
+    let mut paths = parsed.into_positionals();
     if paths.is_empty() {
         paths.push(".".to_string());
     }
@@ -1054,7 +1568,10 @@ pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
     let mut err = String::new();
     let mut code = 0;
     for p in paths {
-        let root = match ctx.resolve_path(cwd, &p, PathAccess::Read) {
+        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+            return (124, String::new(), String::new());
+        }
+        let root_raw = match ctx.resolve_path(cwd, &p, PathAccess::Read) {
             Ok(r) => r,
             Err(msg) => {
                 err.push_str(&format!("{msg}\n"));
@@ -1062,6 +1579,8 @@ pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 continue;
             }
         };
+        let root = normalize_drive_upper_path(&root_raw);
+        let p_disp = normalize_drive_upper_str(&p.replace('\\', "/"));
         let meta = match fs::metadata(&root) {
             Ok(m) => m,
             Err(e) => {
@@ -1077,13 +1596,33 @@ pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             } else {
                 format!("{}", sz.div_ceil(1024))
             };
-            out.push_str(&format!("{disp}\t{p}\n"));
+            out.push_str(&format!("{disp}\t{p_disp}\n"));
             continue;
         }
 
-        let mut totals: HashMap<PathBuf, u64> = HashMap::new();
-        totals.insert(root.clone(), 0);
-        for entry in WalkBuilder::new(&root).standard_filters(false).threads(4).build().flatten() {
+        // One serial, depth-first pass. `total` is the running byte count of every file seen
+        // so far; each directory that will be printed is pushed on `open` with the count at
+        // the moment the walk entered it, so its own size is `total - start` when the walk
+        // leaves it (the first entry at the same or a shallower depth). Nothing is re-added
+        // per ancestor, and only printed directories are tracked.
+        let summary_only = summarize || max_depth == Some(0);
+        let mut total = 0u64;
+        let mut rows: Vec<(PathBuf, u64)> = Vec::new();
+        let mut open: Vec<(PathBuf, u64)> = Vec::new();
+        for entry in WalkBuilder::new(&root).standard_filters(false).build() {
+            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                return (124, String::new(), String::new());
+            }
+            // An unreadable directory or entry is reported and costs exit code 1, but the
+            // walk keeps going so the readable part still gets (partial) totals.
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    err.push_str(&format!("du: {e}\n"));
+                    code = 1;
+                    continue;
+                }
+            };
             if ctx.root.is_some()
                 && entry.path_is_symlink()
                 && ctx
@@ -1092,44 +1631,52 @@ pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             {
                 continue;
             }
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                totals.entry(entry.path().to_path_buf()).or_insert(0);
-            } else if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                let mut cur = entry.path().parent();
-                while let Some(dir) = cur {
-                    *totals.entry(dir.to_path_buf()).or_insert(0) += sz;
-                    if dir == root {
+            if !summary_only {
+                while open.len() > entry.depth() {
+                    let Some((dir, start)) = open.pop() else {
                         break;
+                    };
+                    rows.push((dir, total - start));
+                }
+                if entry.file_type().is_some_and(|t| t.is_dir())
+                    && max_depth.is_none_or(|limit| entry.depth() <= limit)
+                {
+                    open.push((entry.path().to_path_buf(), total));
+                }
+            }
+            if entry.file_type().is_some_and(|t| t.is_file()) {
+                match entry.metadata() {
+                    Ok(m) => total += m.len(),
+                    Err(e) => {
+                        err.push_str(&format!("du: {e}\n"));
+                        code = 1;
                     }
-                    cur = dir.parent();
                 }
             }
         }
-        if summarize {
-            let tot = totals.get(&root).copied().unwrap_or(0);
-            let disp = if human {
-                crate::web::format_bytes(tot as usize)
-            } else {
-                format!("{}", tot.div_ceil(1024))
-            };
-            out.push_str(&format!("{disp}\t{p}\n"));
+        if summary_only {
+            rows.push((root, total));
         } else {
-            let mut rows: Vec<(PathBuf, u64)> = totals.into_iter().collect();
+            rows.extend(open.into_iter().map(|(dir, start)| (dir, total - start)));
             rows.sort_by(|a, b| a.0.cmp(&b.0));
-            for (dir, sz) in rows {
-                let depth = dir.strip_prefix(&root).map(|r| r.components().count()).unwrap_or(0);
-                if max_depth.map(|m| depth <= m).unwrap_or(true) {
-                    let disp = if human {
-                        crate::web::format_bytes(sz as usize)
-                    } else {
-                        format!("{}", sz.div_ceil(1024))
-                    };
-                    let rel = display_path(dir.strip_prefix(cwd).unwrap_or(&dir));
-                    let label = if rel.is_empty() { "." } else { &rel };
-                    out.push_str(&format!("{disp}\t{label}\n"));
-                }
-            }
+        }
+        for (dir, sz) in rows {
+            let disp = if human {
+                crate::web::format_bytes(sz as usize)
+            } else {
+                format!("{}", sz.div_ceil(1024))
+            };
+            let label = if summarize {
+                p_disp.clone()
+            } else {
+                normalize_drive_upper_str(&format_path_display(cwd, &dir))
+            };
+            let label = if label.is_empty() {
+                "."
+            } else {
+                label.as_str()
+            };
+            out.push_str(&format!("{disp}\t{label}\n"));
         }
     }
     (code, out, err)
@@ -1147,18 +1694,40 @@ pub enum PathUtilKind {
     Realpath,
 }
 
+fn exec_blocking_triple<F>(
+    context: ShellCommandContext,
+    f: F,
+) -> LocalBoxFuture<'static, ExecuteResult>
+where
+    F: FnOnce() -> (i32, String, String) + Send + 'static,
+{
+    let mut stdout = context.stdout;
+    let mut stderr = context.stderr;
+    async move {
+        let code = tokio::task::spawn_blocking(move || {
+            let (c, out, err) = f();
+            pipe_bytes(&mut stdout, &mut stderr, out.as_bytes(), err.as_bytes());
+            c
+        })
+        .await
+        .unwrap_or(1);
+        ExecuteResult::from_exit_code(code)
+    }
+    .boxed_local()
+}
+
 impl ShellCommand for PathUtilCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let kind = self.kind;
+        let ctx = self.ctx.clone();
         let args = arg_strings(&context.args);
         let cwd = context.state.cwd().clone();
-        let mut stdout = context.stdout;
-        let mut stderr = context.stderr;
-        let (code, out, err) = run_path_util_sync(self.kind, &args, &cwd, &self.ctx);
-        pipe_bytes(&mut stdout, &mut stderr, out.as_bytes(), err.as_bytes());
-        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(code)))
+        exec_blocking_triple(context, move || run_path_util_sync(kind, &args, &cwd, &ctx))
     }
 }
+
+pub(crate) const PATH_UTIL_SPECS: &[FlagSpec] = &[FlagSpec::flag("help", Some('h'), Some("help"))];
 
 pub(crate) fn run_path_util_sync(
     kind: PathUtilKind,
@@ -1166,25 +1735,38 @@ pub(crate) fn run_path_util_sync(
     cwd: &Path,
     ctx: &ExecCtx,
 ) -> (i32, String, String) {
-    let mut after_dashdash = false;
-    let mut positional = Vec::new();
-    for a in args {
-        if !after_dashdash && a == "--" {
-            after_dashdash = true;
-            continue;
-        }
-        positional.push(a);
+    let cmd_name = match kind {
+        PathUtilKind::Basename => "basename",
+        PathUtilKind::Dirname => "dirname",
+        PathUtilKind::Realpath => "realpath",
+    };
+    let parsed = match PosixArgParser::parse(cmd_name, PATH_UTIL_SPECS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => return (1, String::new(), format!("{e}\n")),
+    };
+    if parsed.has("help") {
+        let (synopsis, desc) = match kind {
+            PathUtilKind::Basename => ("NAME [SUFFIX]", "Strip directory and optional suffix from filenames."),
+            PathUtilKind::Dirname => ("NAME", "Strip last component from file name."),
+            PathUtilKind::Realpath => ("PATH", "Print the resolved canonical path."),
+        };
+        return (
+            0,
+            PosixArgParser::format_usage(cmd_name, synopsis, desc, PATH_UTIL_SPECS),
+            String::new(),
+        );
     }
+    let positional = parsed.into_positionals();
     let Some(raw) = positional.first() else {
         return (1, String::new(), "missing path operand\n".to_string());
     };
-    let norm = display_path(Path::new(raw));
+    let norm = raw.replace('\\', "/");
     match kind {
         PathUtilKind::Basename => {
-            let mut b = Path::new(norm.as_ref())
+            let mut b = Path::new(&norm)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| norm.into_owned());
+                .unwrap_or(norm);
             if let Some(suffix) = positional.get(1) {
                 if b.len() > suffix.len() && b.ends_with(suffix.as_str()) {
                     b.truncate(b.len() - suffix.len());
@@ -1193,13 +1775,23 @@ pub(crate) fn run_path_util_sync(
             (0, format!("{b}\n"), String::new())
         }
         PathUtilKind::Dirname => {
-            let d = Path::new(norm.as_ref())
-                .parent()
-                .map(|p| {
-                    let s = p.to_string_lossy().into_owned();
-                    if s.is_empty() { ".".to_string() } else { s }
-                })
-                .unwrap_or_else(|| ".".to_string());
+            let trimmed = norm.trim_end_matches('/');
+            let d = if norm.starts_with('/') && trimmed.is_empty() {
+                "/".to_string()
+            } else if norm.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic())
+                && norm.as_bytes().get(1) == Some(&b':')
+                && (norm.len() == 2 || norm[2..].bytes().all(|b| b == b'/'))
+            {
+                format!("{}/", &norm[..2])
+            } else {
+                Path::new(&norm)
+                    .parent()
+                    .map(|p| {
+                        let s = p.to_string_lossy().into_owned();
+                        if s.is_empty() { ".".to_string() } else { s }
+                    })
+                    .unwrap_or_else(|| ".".to_string())
+            };
             (0, format!("{d}\n"), String::new())
         }
         PathUtilKind::Realpath => match ctx.resolve_path(cwd, raw, PathAccess::Read) {
@@ -1212,7 +1804,7 @@ pub(crate) fn run_path_util_sync(
                 }
                 (
                     0,
-                    format!("{}\n", display_path(&canonical)),
+                    format!("{}\n", canonical.to_string_lossy().replace('\\', "/")),
                     String::new(),
                 )
             }
@@ -1226,49 +1818,93 @@ pub struct TouchCommand {
 }
 
 impl ShellCommand for TouchCommand {
-    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let ctx = self.ctx.clone();
         let args = arg_strings(&context.args);
         let cwd = context.state.cwd().clone();
-        let (code, out, err) = run_touch_sync(&args, &cwd, &self.ctx);
-        pipe_bytes(&mut context.stdout, &mut context.stderr, out.as_bytes(), err.as_bytes());
-        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(code)))
+        exec_blocking_triple(context, move || run_touch_sync(&args, &cwd, &ctx))
     }
 }
 
+const TOUCH_SPECS: &[FlagSpec] = &[
+    FlagSpec::flag("no_create", Some('c'), Some("no-create")),
+    FlagSpec::flag("help", Some('h'), Some("help")),
+];
+
 pub(crate) fn run_touch_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
-    let mut no_create = false;
-    let mut files = Vec::new();
-    let mut after_dashdash = false;
-    for a in args {
-        if !after_dashdash && a == "--" {
-            after_dashdash = true;
-            continue;
-        }
-        if !after_dashdash && (a == "-c" || a == "--no-create") {
-            no_create = true;
-        } else if !after_dashdash && a.starts_with('-') && a.len() > 1 {
-            return (1, String::new(), format!("touch: unsupported flag '{a}'\n"));
-        } else {
-            files.push(a.clone());
-        }
+    let parsed = match PosixArgParser::parse("touch", TOUCH_SPECS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => return (1, String::new(), format!("{e}\n")),
+    };
+    if parsed.has("help") {
+        return (
+            0,
+            PosixArgParser::format_usage(
+                "touch",
+                "[OPTIONS] FILE...",
+                "Update file or directory timestamps or create empty files.",
+                TOUCH_SPECS,
+            ),
+            String::new(),
+        );
     }
+    let no_create = parsed.has("no_create");
+    let files = parsed.into_positionals();
     if files.is_empty() {
         return (1, String::new(), "touch: missing file operand\n".to_string());
     }
     let mut code = 0;
     let mut err = String::new();
     for a in files {
-        let clean = match ctx.resolve_path(cwd, &a, PathAccess::Write) {
-            Ok(c) => c,
+        // One shared resolver decides what a write target is: it applies the `--root` fence
+        // and refuses NTFS streams and reserved device names, while still letting an existing
+        // directory (`touch dir/`) and the null device through.
+        let target = match resolve_safe_write_target(
+            &a,
+            cwd,
+            ctx.root.as_deref(),
+            DirTargetPolicy::AllowExisting,
+            NullDevicePolicy::AllowSink,
+        ) {
+            Ok(t) => t,
             Err(msg) => {
-                err.push_str(&format!("{msg}\n"));
+                err.push_str(&write_target_err("touch", &msg));
+                err.push('\n');
                 code = 1;
                 continue;
             }
         };
+        let clean = match target {
+            ResolvedWriteTarget::File(path) => path,
+            // `/dev/null`, `/dev/stdout` and `/dev/stderr` have no timestamp to update and
+            // nothing to create: touching them succeeds without doing anything.
+            ResolvedWriteTarget::NullSink
+            | ResolvedWriteTarget::Stdout
+            | ResolvedWriteTarget::Stderr => continue,
+        };
         if clean.exists() {
-            match OpenOptions::new().write(true).open(&clean) {
+            #[cfg(windows)]
+            let open_res = {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+                    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+                };
+                if clean.is_dir() {
+                    OpenOptions::new()
+                        .access_mode(FILE_WRITE_ATTRIBUTES)
+                        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                        .open(&clean)
+                } else {
+                    OpenOptions::new().write(true).open(&clean)
+                }
+            };
+            #[cfg(not(windows))]
+            let open_res = OpenOptions::new().read(true).open(&clean);
+
+            match open_res {
                 Ok(file) => {
                     if let Err(e) = file.set_modified(SystemTime::now()) {
                         err.push_str(&format!("touch: {a}: {e}\n"));
@@ -1283,6 +1919,11 @@ pub(crate) fn run_touch_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32
                 }
             }
         } else if !no_create {
+            if raw_implies_dir_target(&a) {
+                err.push_str(&format!("touch: cannot touch '{a}': No such file or directory\n"));
+                code = 1;
+                continue;
+            }
             match OpenOptions::new().create(true).write(true).truncate(false).open(&clean) {
                 Ok(_) => workspace_cache::global().invalidate_file_mutation(&clean, true),
                 Err(e) => {
@@ -1300,32 +1941,272 @@ pub struct PrintfCommand {
 }
 
 impl ShellCommand for PrintfCommand {
-    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.stats.used_builtin.store(true, Ordering::Relaxed);
         let args = arg_strings(&context.args);
         let (code, out, err) = run_printf_sync(&args);
-        pipe_bytes(&mut context.stdout, &mut context.stderr, out.as_bytes(), err.as_bytes());
-        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(code)))
+        let stdout = context.stdout;
+        let stderr = context.stderr;
+        async move {
+            write_pipes_async(stdout, stderr, out.into_bytes(), err.into_bytes()).await;
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
     }
 }
+
+const PRINTF_SPECS: &[FlagSpec] = &[FlagSpec::flag("help", Some('h'), Some("help"))];
 
 pub(crate) fn run_printf_sync(args: &[String]) -> (i32, String, String) {
     if args.is_empty() {
         return (0, String::new(), String::new());
     }
-    let start_idx = if args[0] == "--" { 1 } else { 0 };
-    if start_idx >= args.len() {
+    if args[0] == "--help" || (args.len() == 1 && args[0] == "-h") {
+        return (
+            0,
+            PosixArgParser::format_usage(
+                "printf",
+                "FORMAT [ARGUMENT...]",
+                "Format and print data.",
+                PRINTF_SPECS,
+            ),
+            String::new(),
+        );
+    }
+    let slice = if args[0] == "--" { &args[1..] } else { args };
+    if slice.is_empty() {
         return (0, String::new(), String::new());
     }
-    let formatted = format_printf(&args[start_idx], &args[start_idx + 1..]);
+    let formatted = format_printf(&slice[0], &slice[1..]);
     (0, formatted, String::new())
 }
 
 pub fn format_printf(fmt: &str, args: &[String]) -> String {
-    format_printf_inner(fmt, args, true)
+    format_printf_inner(fmt, args, true, true)
+}
+
+fn parse_printf_i64(val: &str) -> i64 {
+    let t = val.trim();
+    if let Some(rest) = t.strip_prefix('\'').or_else(|| t.strip_prefix('"')) {
+        return rest.chars().next().map(|c| c as i64).unwrap_or(0);
+    }
+    if let Ok(n) = t.parse::<i64>() {
+        return n;
+    }
+    if let Ok(u) = t.parse::<u64>() {
+        return u as i64;
+    }
+    let (neg, body) = if let Some(r) = t.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = t.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, t)
+    };
+    if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        if let Ok(u) = u64::from_str_radix(hex, 16) {
+            return if neg { (u as i64).wrapping_neg() } else { u as i64 };
+        }
+    }
+    t.parse::<f64>().unwrap_or(0.0) as i64
+}
+
+fn parse_printf_u64(val: &str) -> u64 {
+    let t = val.trim();
+    if let Some(rest) = t.strip_prefix('\'').or_else(|| t.strip_prefix('"')) {
+        return rest.chars().next().map(|c| c as u64).unwrap_or(0);
+    }
+    if let Ok(u) = t.parse::<u64>() {
+        return u;
+    }
+    if let Ok(n) = t.parse::<i64>() {
+        return n as u64;
+    }
+    let (neg, body) = if let Some(r) = t.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = t.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, t)
+    };
+    if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        if let Ok(u) = u64::from_str_radix(hex, 16) {
+            return if neg { u.wrapping_neg() } else { u };
+        }
+    }
+    t.parse::<f64>().unwrap_or(0.0).max(0.0) as u64
+}
+
+fn apply_int_precision(digits: String, prec: Option<usize>) -> String {
+    let Some(p) = prec else {
+        return digits;
+    };
+    if p == 0 && digits == "0" {
+        return String::new();
+    }
+    let p = p.min(MAX_FMT_WIDTH);
+    if digits.len() < p {
+        format!("{}{digits}", "0".repeat(p - digits.len()))
+    } else {
+        digits
+    }
+}
+
+fn decode_printf_hex(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    max_digits: usize,
+) -> Option<u32> {
+    let mut val = 0u32;
+    let mut count = 0usize;
+    while count < max_digits {
+        let Some(&hc) = chars.peek() else { break };
+        let Some(d) = hc.to_digit(16) else { break };
+        chars.next();
+        val = val.saturating_mul(16).saturating_add(d);
+        count += 1;
+    }
+    (count > 0).then_some(val)
+}
+
+fn decode_octal_byte(
+    first: char,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    is_b_spec: bool,
+) -> u32 {
+    let extra = if is_b_spec && first == '0' { 3 } else { 2 };
+    let mut val = (first as u8 - b'0') as u32;
+    for _ in 0..extra {
+        if let Some(&nd @ '0'..='7') = chars.peek() {
+            chars.next();
+            val = val * 8 + (nd as u8 - b'0') as u32;
+        } else {
+            break;
+        }
+    }
+    val & 0xFF
+}
+
+/// Pushes the byte written by a `\xHH` / `\ddd` escape. A run of such escapes that spells
+/// one valid UTF-8 sequence (e.g. `\xc3\xa9` or `\303\251`) becomes that character, matching
+/// POSIX/bash `printf` and `awk`; anything else keeps the one-char-per-byte fallback.
+fn push_byte_escape_run(
+    out: &mut String,
+    first: u32,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    is_b_spec: bool,
+) {
+    let seq_len = match first {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => 1,
+    };
+    if seq_len > 1 {
+        let mut ahead = chars.clone();
+        let mut buf = [first as u8, 0, 0, 0];
+        let mut len = 1;
+        while len < seq_len && ahead.next() == Some('\\') {
+            let byte = match ahead.next() {
+                Some('x') => decode_printf_hex(&mut ahead, 2),
+                Some(d @ '0'..='7') => Some(decode_octal_byte(d, &mut ahead, is_b_spec)),
+                _ => None,
+            };
+            match byte {
+                Some(b @ 0x80..=0xBF) => {
+                    buf[len] = b as u8;
+                    len += 1;
+                }
+                _ => break,
+            }
+        }
+        if len == seq_len {
+            if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+                out.push_str(s);
+                *chars = ahead;
+                return;
+            }
+        }
+    }
+    if let Some(c) = char::from_u32(first) {
+        out.push(c);
+    }
+}
+
+fn push_printf_escape(
+    out: &mut String,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    is_b_spec: bool,
+) -> bool {
+    match chars.next() {
+        Some('n') => out.push('\n'),
+        Some('t') => out.push('\t'),
+        Some('r') => out.push('\r'),
+        Some('\\') => out.push('\\'),
+        Some('"') => out.push('"'),
+        Some('\'') => out.push('\''),
+        Some('a') => out.push('\x07'),
+        Some('b') => out.push('\x08'),
+        Some('e') | Some('E') => out.push('\x1b'),
+        Some('f') => out.push('\x0c'),
+        Some('v') => out.push('\x0b'),
+        Some('c') if is_b_spec => return true,
+        Some('x') => {
+            if let Some(v) = decode_printf_hex(chars, 2) {
+                push_byte_escape_run(out, v, chars, is_b_spec);
+            } else {
+                out.push_str("\\x");
+            }
+        }
+        Some('u') => {
+            if let Some(v) = decode_printf_hex(chars, 4) {
+                if let Some(c) = char::from_u32(v) {
+                    out.push(c);
+                }
+            } else {
+                out.push_str("\\u");
+            }
+        }
+        Some('U') => {
+            if let Some(v) = decode_printf_hex(chars, 8) {
+                if let Some(c) = char::from_u32(v) {
+                    out.push(c);
+                }
+            } else {
+                out.push_str("\\U");
+            }
+        }
+        Some(d @ '0'..='7') => {
+            let val = decode_octal_byte(d, chars, is_b_spec);
+            push_byte_escape_run(out, val, chars, is_b_spec);
+        }
+        Some(o) => {
+            if is_b_spec {
+                out.push('\\');
+            }
+            out.push(o);
+        }
+        None => out.push('\\'),
+    }
+    false
+}
+
+fn unescape_printf_b_arg(arg: &str) -> (String, bool) {
+    let mut out = String::with_capacity(arg.len());
+    let mut chars = arg.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if push_printf_escape(&mut out, &mut chars, true) {
+                return (out, true);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    (out, false)
 }
 
 fn format_printf_arg_padded(rendered: String, left_align: bool, zero_pad: bool, width: usize) -> String {
+    let width = width.min(MAX_FMT_WIDTH);
     let char_len = rendered.chars().count();
     if width <= char_len {
         return rendered;
@@ -1336,6 +2217,8 @@ fn format_printf_arg_padded(rendered: String, left_align: bool, zero_pad: bool, 
     } else if zero_pad {
         if let Some(sign) = rendered.chars().next().filter(|c| matches!(c, '-' | '+' | ' ')) {
             format!("{sign}{}{}", "0".repeat(pad), &rendered[sign.len_utf8()..])
+        } else if let Some(prefix) = rendered.get(..2).filter(|p| *p == "0x" || *p == "0X") {
+            format!("{prefix}{}{}", "0".repeat(pad), &rendered[2..])
         } else {
             format!("{}{rendered}", "0".repeat(pad))
         }
@@ -1344,7 +2227,7 @@ fn format_printf_arg_padded(rendered: String, left_align: bool, zero_pad: bool, 
     }
 }
 
-fn format_printf_inner(fmt: &str, args: &[String], unescape_fmt: bool) -> String {
+fn format_printf_inner(fmt: &str, args: &[String], unescape_fmt: bool, repeat_fmt: bool) -> String {
     let mut out = String::new();
     let mut arg_idx = 0usize;
     loop {
@@ -1352,34 +2235,7 @@ fn format_printf_inner(fmt: &str, args: &[String], unescape_fmt: bool) -> String
         let mut chars = fmt.chars().peekable();
         while let Some(ch) = chars.next() {
             if unescape_fmt && ch == '\\' {
-                match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('r') => out.push('\r'),
-                    Some('\\') => out.push('\\'),
-                    Some('"') => out.push('"'),
-                    Some('\'') => out.push('\''),
-                    Some('a') => out.push('\x07'),
-                    Some('b') => out.push('\x08'),
-                    Some('f') => out.push('\x0c'),
-                    Some('v') => out.push('\x0b'),
-                    Some(d @ '0'..='7') => {
-                        let mut val = (d as u8 - b'0') as u32;
-                        for _ in 0..2 {
-                            if let Some(&nd @ '0'..='7') = chars.peek() {
-                                chars.next();
-                                val = val * 8 + (nd as u8 - b'0') as u32;
-                            } else {
-                                break;
-                            }
-                        }
-                        if let Some(c) = char::from_u32(val) {
-                            out.push(c);
-                        }
-                    }
-                    Some(o) => out.push(o),
-                    None => out.push('\\'),
-                }
+                let _ = push_printf_escape(&mut out, &mut chars, false);
             } else if ch == '%' {
                 if chars.peek() == Some(&'%') {
                     chars.next();
@@ -1390,13 +2246,14 @@ fn format_printf_inner(fmt: &str, args: &[String], unescape_fmt: bool) -> String
                 let mut zero_pad = false;
                 let mut plus_sign = false;
                 let mut space_sign = false;
+                let mut alt_form = false;
                 while let Some(&f) = chars.peek() {
                     match f {
                         '-' => left_align = true,
                         '0' => zero_pad = true,
                         '+' => plus_sign = true,
                         ' ' => space_sign = true,
-                        '#' => {}
+                        '#' => alt_form = true,
                         _ => break,
                     }
                     chars.next();
@@ -1404,29 +2261,62 @@ fn format_printf_inner(fmt: &str, args: &[String], unescape_fmt: bool) -> String
                 if left_align {
                     zero_pad = false;
                 }
-                let mut width_str = String::new();
-                while let Some(&c) = chars.peek() {
-                    if c.is_ascii_digit() {
-                        width_str.push(c);
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                let width: usize = width_str.parse().unwrap_or(0);
-                let mut prec: Option<usize> = None;
-                if chars.peek() == Some(&'.') {
+                let width: usize = if chars.peek() == Some(&'*') {
                     chars.next();
-                    let mut prec_str = String::new();
+                    let w_arg = args.get(arg_idx).map(String::as_str).unwrap_or("0");
+                    arg_idx += 1;
+                    let w_val = parse_printf_i64(w_arg);
+                    if w_val < 0 {
+                        left_align = true;
+                        zero_pad = false;
+                        w_val.unsigned_abs().min(MAX_FMT_WIDTH as u64) as usize
+                    } else {
+                        (w_val as u64).min(MAX_FMT_WIDTH as u64) as usize
+                    }
+                } else {
+                    let mut width_str = String::new();
                     while let Some(&c) = chars.peek() {
                         if c.is_ascii_digit() {
-                            prec_str.push(c);
+                            width_str.push(c);
                             chars.next();
                         } else {
                             break;
                         }
                     }
-                    prec = Some(prec_str.parse().unwrap_or(0));
+                    if width_str.is_empty() {
+                        0
+                    } else {
+                        width_str.parse::<usize>().unwrap_or(MAX_FMT_WIDTH).min(MAX_FMT_WIDTH)
+                    }
+                };
+                let mut prec: Option<usize> = None;
+                if chars.peek() == Some(&'.') {
+                    chars.next();
+                    if chars.peek() == Some(&'*') {
+                        chars.next();
+                        let p_arg = args.get(arg_idx).map(String::as_str).unwrap_or("0");
+                        arg_idx += 1;
+                        let p_val = parse_printf_i64(p_arg);
+                        if p_val >= 0 {
+                            prec = Some((p_val as u64).min(MAX_FMT_WIDTH as u64) as usize);
+                        }
+                    } else {
+                        let mut prec_str = String::new();
+                        while let Some(&c) = chars.peek() {
+                            if c.is_ascii_digit() {
+                                prec_str.push(c);
+                                chars.next();
+                            } else {
+                                break;
+                            }
+                        }
+                        let parsed_prec = if prec_str.is_empty() {
+                            0
+                        } else {
+                            prec_str.parse::<usize>().unwrap_or(MAX_FMT_WIDTH).min(MAX_FMT_WIDTH)
+                        };
+                        prec = Some(parsed_prec);
+                    }
                 }
                 // Optional length modifiers like l/ll/h
                 while let Some(&c) = chars.peek() {
@@ -1439,33 +2329,56 @@ fn format_printf_inner(fmt: &str, args: &[String], unescape_fmt: bool) -> String
                 let kind = chars.next().unwrap_or('s');
                 let val = args.get(arg_idx).map(String::as_str).unwrap_or("");
                 arg_idx += 1;
+                let int_zero_pad = zero_pad && prec.is_none();
                 match kind {
                     'd' | 'i' => {
-                        let n = val.trim().parse::<f64>().unwrap_or(0.0) as i64;
-                        let s = if n >= 0 && plus_sign {
-                            format!("+{n}")
-                        } else if n >= 0 && space_sign {
-                            format!(" {n}")
+                        let n = parse_printf_i64(val);
+                        let digits = apply_int_precision(n.unsigned_abs().to_string(), prec);
+                        let s = if n < 0 {
+                            format!("-{digits}")
+                        } else if plus_sign {
+                            format!("+{digits}")
+                        } else if space_sign {
+                            format!(" {digits}")
                         } else {
-                            n.to_string()
+                            digits
                         };
-                        out.push_str(&format_printf_arg_padded(s, left_align, zero_pad, width));
+                        out.push_str(&format_printf_arg_padded(s, left_align, int_zero_pad, width));
                     }
                     'u' => {
-                        let n = val.trim().parse::<f64>().unwrap_or(0.0).max(0.0) as u64;
-                        out.push_str(&format_printf_arg_padded(n.to_string(), left_align, zero_pad, width));
+                        let n = parse_printf_u64(val);
+                        let digits = apply_int_precision(n.to_string(), prec);
+                        out.push_str(&format_printf_arg_padded(digits, left_align, int_zero_pad, width));
                     }
                     'x' => {
-                        let n = val.trim().parse::<f64>().unwrap_or(0.0) as i64;
-                        out.push_str(&format_printf_arg_padded(format!("{n:x}"), left_align, zero_pad, width));
+                        let n = parse_printf_u64(val);
+                        let digits = apply_int_precision(format!("{n:x}"), prec);
+                        let raw = if alt_form && n != 0 {
+                            format!("0x{digits}")
+                        } else {
+                            digits
+                        };
+                        out.push_str(&format_printf_arg_padded(raw, left_align, int_zero_pad, width));
                     }
                     'X' => {
-                        let n = val.trim().parse::<f64>().unwrap_or(0.0) as i64;
-                        out.push_str(&format_printf_arg_padded(format!("{n:X}"), left_align, zero_pad, width));
+                        let n = parse_printf_u64(val);
+                        let digits = apply_int_precision(format!("{n:X}"), prec);
+                        let raw = if alt_form && n != 0 {
+                            format!("0X{digits}")
+                        } else {
+                            digits
+                        };
+                        out.push_str(&format_printf_arg_padded(raw, left_align, int_zero_pad, width));
                     }
                     'o' => {
-                        let n = val.trim().parse::<f64>().unwrap_or(0.0) as i64;
-                        out.push_str(&format_printf_arg_padded(format!("{n:o}"), left_align, zero_pad, width));
+                        let n = parse_printf_u64(val);
+                        let digits = apply_int_precision(format!("{n:o}"), prec);
+                        let raw = if alt_form && n != 0 && !digits.starts_with('0') {
+                            format!("0{digits}")
+                        } else {
+                            digits
+                        };
+                        out.push_str(&format_printf_arg_padded(raw, left_align, int_zero_pad, width));
                     }
                     'f' | 'F' => {
                         let n = val.trim().parse::<f64>().unwrap_or(0.0);
@@ -1484,6 +2397,18 @@ fn format_printf_inner(fmt: &str, args: &[String], unescape_fmt: bool) -> String
                         let c_str = val.chars().next().map(|c| c.to_string()).unwrap_or_default();
                         out.push_str(&format_printf_arg_padded(c_str, left_align, false, width));
                     }
+                    'b' => {
+                        let (decoded, stop) = unescape_printf_b_arg(val);
+                        let s = if let Some(p) = prec {
+                            decoded.chars().take(p).collect::<String>()
+                        } else {
+                            decoded
+                        };
+                        out.push_str(&format_printf_arg_padded(s, left_align, false, width));
+                        if stop {
+                            return out;
+                        }
+                    }
                     _ => {
                         let s = if let Some(p) = prec {
                             val.chars().take(p).collect::<String>()
@@ -1497,7 +2422,7 @@ fn format_printf_inner(fmt: &str, args: &[String], unescape_fmt: bool) -> String
                 out.push(ch);
             }
         }
-        if arg_idx >= args.len() || arg_idx == start_arg_idx {
+        if !repeat_fmt || arg_idx >= args.len() || arg_idx == start_arg_idx {
             break;
         }
     }
@@ -1509,40 +2434,82 @@ pub struct WhichCommand {
 }
 
 impl ShellCommand for WhichCommand {
-    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.stats.used_builtin.store(true, Ordering::Relaxed);
         let args = arg_strings(&context.args);
         let cwd = context.state.cwd().clone();
         let env = context.state.env_vars().clone();
-        let (code, out, err) = run_which_sync(&args, &cwd, &env);
-        pipe_bytes(&mut context.stdout, &mut context.stderr, out.as_bytes(), err.as_bytes());
-        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(code)))
+        exec_blocking_triple(context, move || run_which_sync(&args, &cwd, &env))
     }
 }
+
+const WHICH_SPECS: &[FlagSpec] = &[
+    FlagSpec::flag("all", Some('a'), Some("all")),
+    FlagSpec::flag("silent", Some('s'), Some("silent")),
+    FlagSpec::flag("help", Some('h'), Some("help")),
+];
 
 pub(crate) fn run_which_sync(
     args: &[String],
     cwd: &Path,
     env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
 ) -> (i32, String, String) {
+    let parsed = match PosixArgParser::parse("which", WHICH_SPECS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => return (1, String::new(), format!("{e}\n")),
+    };
+    if parsed.has("help") {
+        return (
+            0,
+            PosixArgParser::format_usage(
+                "which",
+                "[OPTIONS] COMMAND...",
+                "Locate a command as a built-in or on PATH.",
+                WHICH_SPECS,
+            ),
+            String::new(),
+        );
+    }
+    let all = parsed.has("all");
+    let silent = parsed.has("silent");
+    let names = parsed.into_positionals();
     let mut code = 0;
     let mut out = String::new();
     let mut err = String::new();
-    let mut after_dashdash = false;
-    for name in args {
-        if !after_dashdash && name == "--" {
-            after_dashdash = true;
-            continue;
-        }
-        if !after_dashdash && name.starts_with('-') {
-            continue;
-        }
-        if crate::shell::is_builtin_name(name) {
-            out.push_str(&format!("{name}: fastsh built-in\n"));
-        } else if let Ok(p) = runner::resolve_executable(std::ffi::OsStr::new(name), cwd, env) {
-            out.push_str(&format!("{}\n", display_path(&p)));
+    for name in &names {
+        let is_builtin = crate::shell::is_builtin_name(name);
+        if all {
+            let mut found = false;
+            if is_builtin {
+                found = true;
+                if !silent {
+                    out.push_str(&format!("{name}: fastsh built-in\n"));
+                }
+            }
+            for p in runner_win::resolve_all_executables(std::ffi::OsStr::new(name), cwd, env) {
+                found = true;
+                if !silent {
+                    out.push_str(&format!("{}\n", p.to_string_lossy().replace('\\', "/")));
+                }
+            }
+            if !found {
+                if !silent {
+                    err.push_str(&format!("{name} not found\n"));
+                }
+                code = 1;
+            }
+        } else if is_builtin {
+            if !silent {
+                out.push_str(&format!("{name}: fastsh built-in\n"));
+            }
+        } else if let Ok(p) = runner_win::resolve_executable(std::ffi::OsStr::new(name), cwd, env) {
+            if !silent {
+                out.push_str(&format!("{}\n", p.to_string_lossy().replace('\\', "/")));
+            }
         } else {
-            err.push_str(&format!("{name} not found\n"));
+            if !silent {
+                err.push_str(&format!("{name} not found\n"));
+            }
             code = 1;
         }
     }
@@ -1561,10 +2528,15 @@ impl ShellCommand for EnvCommand {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
             let env_orig = context.state.env_vars().clone();
+            let stdin_opt = if stdin_is_connected(&context.stdin) {
+                Some(context.stdin)
+            } else {
+                None
+            };
             let mut stdout = context.stdout;
             let mut stderr = context.stderr;
             let code = tokio::task::spawn_blocking(move || {
-                run_env_sync(&args, &cwd, &env_orig, &ctx, &mut stdout, &mut stderr)
+                run_env_sync(&args, &cwd, &env_orig, &ctx, stdin_opt, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(1);
@@ -1574,51 +2546,58 @@ impl ShellCommand for EnvCommand {
     }
 }
 
+const ENV_SPECS: &[FlagSpec] = &[
+    FlagSpec::flag("ignore_env", Some('i'), Some("ignore-environment")),
+    FlagSpec::str("unset", Some('u'), Some("unset")),
+    FlagSpec::flag("help", Some('h'), Some("help")),
+];
+
 pub(crate) fn run_env_sync(
     args: &[String],
     cwd: &Path,
     env_orig: &HashMap<std::ffi::OsString, std::ffi::OsString>,
     ctx: &ExecCtx,
+    stdin: Option<ShellPipeReader>,
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
-    let mut clear_env = false;
-    let mut unsets: Vec<String> = Vec::new();
-    let mut assigns: Vec<(String, String)> = Vec::new();
-    let mut cmd_idx = args.len();
-    let mut after_dashdash = false;
-    let mut i = 0;
-
-    while i < args.len() {
-        let a = &args[i];
-        if !after_dashdash && a == "--" {
-            after_dashdash = true;
-            i += 1;
-            continue;
-        }
-        if !after_dashdash && (a == "-i" || a == "--ignore-environment") {
-            clear_env = true;
-        } else if !after_dashdash && a == "-u" {
-            i += 1;
-            let Some(k) = args.get(i) else {
-                let _ = stderr.write_line("env: -u requires a variable name");
-                return 125;
-            };
-            unsets.push(k.clone());
-        } else if !after_dashdash && a.starts_with("--unset=") {
-            unsets.push(a["--unset=".len()..].to_string());
-        } else if !after_dashdash && a.starts_with("-u") && a.len() > 2 {
-            unsets.push(a[2..].to_string());
-        } else if !after_dashdash && a.starts_with('-') && a.len() > 1 {
-            let _ = stderr.write_line(&format!("env: unsupported flag '{a}'"));
+    let parsed = match PosixArgParser::parse(
+        "env",
+        ENV_SPECS,
+        args,
+        ParseOptions {
+            stop_at_first_positional: true,
+            ..Default::default()
+        },
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = stderr.write_line(&e);
             return 125;
-        } else if let Some((k, v)) = a.split_once('=') {
+        }
+    };
+    if parsed.has("help") {
+        let usage = PosixArgParser::format_usage(
+            "env",
+            "[OPTIONS] [NAME=VALUE...] [COMMAND [ARG...]]",
+            "Run a program in a modified environment or print environment variables.",
+            ENV_SPECS,
+        );
+        pipe_bytes(stdout, stderr, usage.as_bytes(), b"");
+        return 0;
+    }
+    let clear_env = parsed.has("ignore_env");
+    let unsets: Vec<String> = parsed.strs("unset").into_iter().map(str::to_string).collect();
+    let pos = parsed.into_positionals();
+    let mut assigns: Vec<(String, String)> = Vec::new();
+    let mut cmd_idx = pos.len();
+    for (idx, a) in pos.iter().enumerate() {
+        if let Some((k, v)) = a.split_once('=') {
             assigns.push((k.to_string(), v.to_string()));
         } else {
-            cmd_idx = i;
+            cmd_idx = idx;
             break;
         }
-        i += 1;
     }
 
     let mut env_map: HashMap<std::ffi::OsString, std::ffi::OsString> = if clear_env {
@@ -1627,22 +2606,33 @@ pub(crate) fn run_env_sync(
         env_orig.clone()
     };
     for u in unsets {
-        env_map.retain(|key, _| !env_names_equal(key, OsStr::new(&u)));
+        let stale: Vec<_> = env_map
+            .keys()
+            .filter(|k| k.to_string_lossy().eq_ignore_ascii_case(&u))
+            .cloned()
+            .collect();
+        for k in stale {
+            env_map.remove(&k);
+        }
     }
     for (k, v) in assigns {
-        env_map.retain(|key, _| !env_names_equal(key, OsStr::new(&k)));
+        let stale: Vec<_> = env_map
+            .keys()
+            .filter(|ek| ek.to_string_lossy().eq_ignore_ascii_case(&k))
+            .cloned()
+            .collect();
+        for sk in stale {
+            env_map.remove(&sk);
+        }
         env_map.insert(std::ffi::OsString::from(k), std::ffi::OsString::from(v));
     }
 
-    if cmd_idx < args.len() {
-        let cmd_name = &args[cmd_idx];
-        let cmd_args = &args[cmd_idx + 1..];
-        let (code, o, e, used_ext) = dispatch_subcommand(cmd_name, cmd_args, cwd, &env_map, ctx);
-        if used_ext {
-            ctx.stats.used_external.store(true, Ordering::Relaxed);
-        }
-        pipe_bytes(stdout, stderr, o.as_bytes(), e.as_bytes());
-        code
+    if cmd_idx < pos.len() {
+        let cmd_name = &pos[cmd_idx];
+        let cmd_args = &pos[cmd_idx + 1..];
+        let out = dispatch_nested_raw("env", cmd_name, cmd_args, cwd, &env_map, ctx, stdin);
+        pipe_bytes(stdout, stderr, &out.stdout, &out.stderr);
+        out.exit_code
     } else {
         let mut pairs: Vec<(String, String)> = env_map
             .iter()
@@ -1656,6 +2646,606 @@ pub(crate) fn run_env_sync(
         pipe_bytes(stdout, stderr, out.as_bytes(), b"");
         0
     }
+}
+
+// ============================================================================
+// Zero-spawn POSIX helpers: `date`, `hostname`, `whoami`, `printenv`, `time`
+// ============================================================================
+
+#[derive(Clone, Copy)]
+pub enum SysUtilKind {
+    Date,
+    Hostname,
+    Whoami,
+}
+
+pub struct SysUtilCommand {
+    pub(crate) ctx: ExecCtx,
+    pub kind: SysUtilKind,
+}
+
+impl ShellCommand for SysUtilCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let kind = self.kind;
+        let args = arg_strings(&context.args);
+        let env_map = context.state.env_vars().clone();
+        exec_blocking_triple(context, move || match kind {
+            SysUtilKind::Date => run_date_sync(&args),
+            SysUtilKind::Hostname => run_hostname_sync(&args, &env_map),
+            SysUtilKind::Whoami => run_whoami_sync(&args, &env_map),
+        })
+    }
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian civil date.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Local UTC offset (seconds east of UTC) in effect at UTC epoch `secs`, via
+/// the active Windows time zone (DST-aware for that instant).
+#[cfg(windows)]
+fn local_utc_offset_secs(secs: i64) -> Option<i32> {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
+    let (y, m, d, hour, min, sec) = utc_ymdhms_from_secs(secs);
+    if !(1601..=30827).contains(&y) {
+        return None;
+    }
+    let utc = SYSTEMTIME {
+        wYear: y as u16,
+        wMonth: m as u16,
+        wDayOfWeek: 0,
+        wDay: d as u16,
+        wHour: hour as u16,
+        wMinute: min as u16,
+        wSecond: sec as u16,
+        wMilliseconds: 0,
+    };
+    // SAFETY: both pointers reference valid stack `SYSTEMTIME`s for the whole
+    // call; a null zone pointer selects the currently active time zone.
+    let mut local: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    let ok = unsafe { SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) } != 0;
+    if !ok {
+        return None;
+    }
+    let local_secs = days_from_civil(local.wYear as i64, local.wMonth as i64, local.wDay as i64)
+        * 86_400
+        + local.wHour as i64 * 3600
+        + local.wMinute as i64 * 60
+        + local.wSecond as i64;
+    let off = local_secs - secs;
+    // Real zones span UTC-12..UTC+14; anything else is a broken conversion.
+    (off.abs() <= 18 * 3600).then_some(off as i32)
+}
+
+#[cfg(not(windows))]
+fn local_utc_offset_secs(secs: i64) -> Option<i32> {
+    // localtime_r writes to the caller-owned tm and applies DST at this instant.
+    let mut tm = std::mem::MaybeUninit::uninit();
+    let ptr = unsafe { libc::localtime_r(&secs, tm.as_mut_ptr()) };
+    if ptr.is_null() {
+        return None;
+    }
+    unsafe { (*ptr).tm_gmtoff.try_into().ok() }
+}
+
+/// `UTC` for a zero offset, else `UTC+05:30` / `UTC-08:00`: whitespace-free
+/// (unlike Windows zone display names) so `awk` field splitting stays stable.
+fn utc_offset_label(offset_secs: i32) -> String {
+    if offset_secs == 0 {
+        return "UTC".to_string();
+    }
+    let sign = if offset_secs < 0 { '-' } else { '+' };
+    let abs = offset_secs.unsigned_abs();
+    format!("UTC{sign}{:02}:{:02}", abs / 3600, (abs % 3600) / 60)
+}
+
+/// Decomposes UTC epoch `secs` into local
+/// `(year, month, day, hour, minute, second, utc_offset_secs, zone_label)`.
+/// Shared by `date` and `ls -l`; falls back to UTC when the zone lookup fails.
+pub(crate) fn local_ymdhms_from_secs(secs: i64) -> (i32, u32, u32, u32, u32, u32, i32, String) {
+    let offset = local_utc_offset_secs(secs).unwrap_or(0);
+    let (y, m, d, hour, min, sec) = utc_ymdhms_from_secs(secs + offset as i64);
+    (
+        y as i32,
+        m as u32,
+        d as u32,
+        hour as u32,
+        min as u32,
+        sec as u32,
+        offset,
+        utc_offset_label(offset),
+    )
+}
+
+const DATE_WEEKDAYS: [&str; 7] = [
+    "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+];
+const DATE_MONTHS: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September",
+    "October", "November", "December",
+];
+
+/// GNU `date` default output layout.
+const DATE_DEFAULT_FMT: &str = "%a %b %e %H:%M:%S %Z %Y";
+
+/// Formats `secs` with a `strftime` subset. Unknown `%X` specifiers are an
+/// error (GNU would print something; echoing `%X` back silently lies).
+fn format_date_pattern(fmt: &str, secs: i64, utc: bool) -> Result<String, String> {
+    let (y, m, d, hour, min, sec, offset, zone) = if utc {
+        let (y, m, d, h, mi, s) = utc_ymdhms_from_secs(secs);
+        (y as i32, m as u32, d as u32, h as u32, mi as u32, s as u32, 0, "UTC".to_string())
+    } else {
+        local_ymdhms_from_secs(secs)
+    };
+    let days = days_from_civil(y as i64, m as i64, d as i64);
+    let wday = (days + 4).rem_euclid(7) as usize; // 1970-01-01 was a Thursday
+    let yday = days - days_from_civil(y as i64, 1, 1) + 1;
+    let weekday = DATE_WEEKDAYS[wday];
+    let month = DATE_MONTHS[(m as usize).clamp(1, 12) - 1];
+    let off_sign = if offset < 0 { '-' } else { '+' };
+    let off_abs = offset.unsigned_abs();
+    let (off_h, off_m) = (off_abs / 3600, (off_abs % 3600) / 60);
+    let hour12 = if hour % 12 == 0 { 12 } else { hour % 12 };
+
+    let mut out = String::with_capacity(fmt.len() + 16);
+    let mut chars = fmt.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('%') => out.push('%'),
+            Some('Y') => out.push_str(&format!("{y:04}")),
+            Some('y') => out.push_str(&format!("{:02}", y.rem_euclid(100))),
+            Some('C') => out.push_str(&format!("{:02}", y.div_euclid(100))),
+            Some('m') => out.push_str(&format!("{m:02}")),
+            Some('d') => out.push_str(&format!("{d:02}")),
+            Some('e') => out.push_str(&format!("{d:>2}")),
+            Some('j') => out.push_str(&format!("{yday:03}")),
+            Some('H') => out.push_str(&format!("{hour:02}")),
+            Some('I') => out.push_str(&format!("{hour12:02}")),
+            Some('M') => out.push_str(&format!("{min:02}")),
+            Some('S') => out.push_str(&format!("{sec:02}")),
+            Some('p') => out.push_str(if hour < 12 { "AM" } else { "PM" }),
+            Some('s') => out.push_str(&secs.to_string()),
+            Some('F') => out.push_str(&format!("{y:04}-{m:02}-{d:02}")),
+            Some('D') => out.push_str(&format!("{m:02}/{d:02}/{:02}", y.rem_euclid(100))),
+            Some('T') => out.push_str(&format!("{hour:02}:{min:02}:{sec:02}")),
+            Some('R') => out.push_str(&format!("{hour:02}:{min:02}")),
+            Some('a') => out.push_str(&weekday[..3]),
+            Some('A') => out.push_str(weekday),
+            Some('b') | Some('h') => out.push_str(&month[..3]),
+            Some('B') => out.push_str(month),
+            Some('u') => out.push_str(&(if wday == 0 { 7 } else { wday }).to_string()),
+            Some('w') => out.push_str(&wday.to_string()),
+            Some('Z') => out.push_str(&zone),
+            Some('z') => out.push_str(&format!("{off_sign}{off_h:02}{off_m:02}")),
+            Some(':') if chars.clone().next() == Some('z') => {
+                chars.next();
+                out.push_str(&format!("{off_sign}{off_h:02}:{off_m:02}"));
+            }
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some(other) => {
+                return Err(format!("date: unsupported format specifier '%{other}'"));
+            }
+            None => out.push('%'),
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn run_date_sync(args: &[String]) -> (i32, String, String) {
+    #[derive(Clone, Copy)]
+    enum DateFmt {
+        Default,
+        IsoDate,
+        IsoMinutes,
+        IsoSeconds,
+    }
+    fn iso_mode(spec: &str) -> Option<DateFmt> {
+        match spec {
+            "" | "date" => Some(DateFmt::IsoDate),
+            "minutes" => Some(DateFmt::IsoMinutes),
+            "seconds" => Some(DateFmt::IsoSeconds),
+            _ => None,
+        }
+    }
+    let mut mode = DateFmt::Default;
+    let mut utc = false;
+    let mut custom_fmt: Option<String> = None;
+    for a in args {
+        if a == "-h" || a == "--help" {
+            return (
+                0,
+                "usage: date [-u|--utc] [-I[date|minutes|seconds]|--iso-8601[=SPEC]] [+FORMAT]\n"
+                    .to_string(),
+                String::new(),
+            );
+        } else if a == "-u" || a == "--utc" || a == "--universal" {
+            utc = true;
+        } else if let Some(spec) = a
+            .strip_prefix("--iso-8601")
+            .and_then(|r| if r.is_empty() { Some("") } else { r.strip_prefix('=') })
+        {
+            match iso_mode(spec) {
+                Some(m) => mode = m,
+                None => {
+                    return (1, String::new(), format!("date: unsupported ISO-8601 precision '{spec}'\n"))
+                }
+            }
+            custom_fmt = None;
+        } else if let Some(f) = a.strip_prefix('+') {
+            custom_fmt = Some(f.to_string());
+        } else if a.starts_with('-') && a.len() > 1 && !a.starts_with("--") {
+            let flags = &a[1..];
+            if let Some(pos) = flags.find('I') {
+                // `-I` consumes the rest of the cluster as its precision (`-Iseconds`, `-uI`).
+                if !flags[..pos].chars().all(|c| c == 'u') {
+                    let bad = flags[..pos].chars().find(|&c| c != 'u').unwrap_or('?');
+                    return (1, String::new(), format!("date: unsupported flag '-{bad}'\n"));
+                }
+                if pos > 0 {
+                    utc = true;
+                }
+                let spec = &flags[pos + 1..];
+                match iso_mode(spec) {
+                    Some(m) => mode = m,
+                    None => {
+                        return (1, String::new(), format!("date: unsupported ISO-8601 precision '{spec}'\n"))
+                    }
+                }
+                custom_fmt = None;
+            } else {
+                for ch in flags.chars() {
+                    match ch {
+                        'u' => utc = true,
+                        _ => return (1, String::new(), format!("date: unsupported flag '-{ch}'\n")),
+                    }
+                }
+            }
+        } else if a.starts_with('-') {
+            return (1, String::new(), format!("date: unsupported flag '{a}'\n"));
+        } else {
+            return (1, String::new(), format!("date: unsupported operand '{a}'\n"));
+        }
+    }
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    // `-u` ISO output keeps the historical `Z` suffix; local time uses `+HH:MM`.
+    let iso_zone = if utc { "Z" } else { "%:z" };
+    let fmt: Cow<'_, str> = match (&custom_fmt, mode) {
+        (Some(f), _) => Cow::Borrowed(f.as_str()),
+        (None, DateFmt::Default) => Cow::Borrowed(DATE_DEFAULT_FMT),
+        (None, DateFmt::IsoDate) => Cow::Borrowed("%F"),
+        (None, DateFmt::IsoMinutes) => Cow::Owned(format!("%FT%H:%M{iso_zone}")),
+        (None, DateFmt::IsoSeconds) => Cow::Owned(format!("%FT%T{iso_zone}")),
+    };
+    match format_date_pattern(&fmt, secs, utc) {
+        Ok(body) => (0, format!("{body}\n"), String::new()),
+        Err(msg) => (1, String::new(), format!("{msg}\n")),
+    }
+}
+
+fn env_or_proc(env: &HashMap<std::ffi::OsString, std::ffi::OsString>, key: &str) -> String {
+    lookup_env_ci(env, key)
+        .map(|v| v.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var(key).ok().filter(|s| !s.is_empty()))
+        .unwrap_or_default()
+}
+
+/// `hostname`, `hostname -s` and `hostname -f`.
+#[cfg(target_os = "macos")]
+fn native_hostname_sync(args: &[String]) -> Option<(i32, String, String)> {
+    let short = match args {
+        [] => false,
+        [flag] if flag == "-s" || flag == "--short" => true,
+        [flag] if flag == "-f" || flag == "--fqdn" => false,
+        _ => return None,
+    };
+    let mut buf = [0u8; 256];
+    // SAFETY: `gethostname` writes at most `buf.len()` bytes into `buf`.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0)?;
+    let mut name = String::from_utf8(buf[..end].to_vec()).ok()?;
+    if short {
+        if let Some(dot) = name.find('.') {
+            name.truncate(dot);
+        }
+    }
+    name.push('\n');
+    Some((0, name, String::new()))
+}
+
+/// `whoami`: the effective user's login name.
+#[cfg(target_os = "macos")]
+fn native_whoami_sync(args: &[String]) -> Option<(i32, String, String)> {
+    if !args.is_empty() {
+        return None;
+    }
+    // SAFETY: `getpwuid_r` fills `pwd` from `buf`; `result` is null unless the entry was found.
+    unsafe {
+        let mut pwd: libc::passwd = std::mem::zeroed();
+        let mut buf = vec![0 as libc::c_char; 4096];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = libc::getpwuid_r(
+            libc::geteuid(),
+            &mut pwd,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut result,
+        );
+        if rc != 0 || result.is_null() || pwd.pw_name.is_null() {
+            return None;
+        }
+        let name = std::ffi::CStr::from_ptr(pwd.pw_name).to_str().ok()?;
+        Some((0, format!("{name}\n"), String::new()))
+    }
+}
+
+pub(crate) fn run_hostname_sync(
+    args: &[String],
+    env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
+) -> (i32, String, String) {
+    for a in args {
+        match a.as_str() {
+            "-h" | "--help" => {
+                return (
+                    0,
+                    "usage: hostname [-s|--short|-f|--fqdn]\n".to_string(),
+                    String::new(),
+                );
+            }
+            "-s" | "--short" | "-f" | "--fqdn" | "-F" => {}
+            s if s.starts_with('-') => {
+                return (1, String::new(), format!("hostname: unsupported flag '{s}'\n"));
+            }
+            other => {
+                return (
+                    1,
+                    String::new(),
+                    format!("hostname: unsupported operand '{other}'\n"),
+                );
+            }
+        }
+    }
+    let name = env_or_proc(env, "COMPUTERNAME");
+    #[cfg(target_os = "macos")]
+    if name.is_empty() {
+        if let Some(result) = native_hostname_sync(args) {
+            return result;
+        }
+    }
+    let out = if name.is_empty() {
+        "unknown".to_string()
+    } else {
+        name
+    };
+    (0, format!("{out}\n"), String::new())
+}
+
+pub(crate) fn run_whoami_sync(
+    args: &[String],
+    env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
+) -> (i32, String, String) {
+    if let Some(a) = args.first() {
+        match a.as_str() {
+            "-h" | "--help" => {
+                return (0, "usage: whoami\n".to_string(), String::new());
+            }
+            s if s.starts_with('-') => {
+                return (1, String::new(), format!("whoami: unsupported flag '{s}'\n"));
+            }
+            other => {
+                return (
+                    1,
+                    String::new(),
+                    format!("whoami: unsupported operand '{other}'\n"),
+                );
+            }
+        }
+    }
+    let user = env_or_proc(env, "USERNAME");
+    #[cfg(target_os = "macos")]
+    if user.is_empty() {
+        if let Some(result) = native_whoami_sync(args) {
+            return result;
+        }
+    }
+    let domain = env_or_proc(env, "USERDOMAIN");
+    let out = if user.is_empty() {
+        "unknown\n".to_string()
+    } else if domain.is_empty() {
+        format!("{user}\n")
+    } else {
+        format!("{domain}\\{user}\n")
+    };
+    (0, out, String::new())
+}
+
+pub struct PrintenvCommand {
+    pub(crate) ctx: ExecCtx,
+}
+
+impl ShellCommand for PrintenvCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let args = arg_strings(&context.args);
+        let env_map = context.state.env_vars().clone();
+        let mut stdout = context.stdout;
+        let mut stderr = context.stderr;
+        async move {
+            let code = tokio::task::spawn_blocking(move || {
+                run_printenv_sync(&args, &env_map, &mut stdout, &mut stderr)
+            })
+            .await
+            .unwrap_or(1);
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
+const PRINTENV_SPECS: &[FlagSpec] = &[
+    FlagSpec::flag("null", Some('0'), Some("null")),
+    FlagSpec::flag("help", Some('h'), Some("help")),
+];
+
+pub(crate) fn run_printenv_sync(
+    args: &[String],
+    env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
+    stdout: &mut ShellPipeWriter,
+    stderr: &mut ShellPipeWriter,
+) -> i32 {
+    let parsed = match PosixArgParser::parse("printenv", PRINTENV_SPECS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => {
+            pipe_bytes(stdout, stderr, b"", format!("{e}\n").as_bytes());
+            return 2;
+        }
+    };
+    if parsed.has("help") {
+        let usage = PosixArgParser::format_usage(
+            "printenv",
+            "[OPTION]... [VARIABLE]...",
+            "Print the values of the specified environment VARIABLE(s), or all variables.",
+            PRINTENV_SPECS,
+        );
+        pipe_bytes(stdout, stderr, usage.as_bytes(), b"");
+        return 0;
+    }
+    let sep = if parsed.has("null") { '\0' } else { '\n' };
+    let names = parsed.into_positionals();
+    if names.is_empty() {
+        let mut pairs: Vec<(String, String)> = env
+            .iter()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+            .collect();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut out = String::new();
+        for (k, v) in pairs {
+            out.push_str(&format!("{k}={v}{sep}"));
+        }
+        pipe_bytes(stdout, stderr, out.as_bytes(), b"");
+        0
+    } else {
+        let mut code = 0;
+        let mut out = String::new();
+        for name in &names {
+            match lookup_env_ci(env, name) {
+                Some(v) => out.push_str(&format!("{}{sep}", v.to_string_lossy())),
+                None => code = 1,
+            }
+        }
+        pipe_bytes(stdout, stderr, out.as_bytes(), b"");
+        code
+    }
+}
+
+pub struct TimeCommand {
+    pub(crate) ctx: ExecCtx,
+}
+
+impl ShellCommand for TimeCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let ctx = self.ctx.clone();
+        async move {
+            let args = arg_strings(&context.args);
+            let cwd = context.state.cwd().clone();
+            let env_map = context.state.env_vars().clone();
+            let stdin_opt = if stdin_is_connected(&context.stdin) {
+                Some(context.stdin)
+            } else {
+                None
+            };
+            let mut stdout = context.stdout;
+            let mut stderr = context.stderr;
+            let code = tokio::task::spawn_blocking(move || {
+                run_time_sync(&args, &cwd, &env_map, &ctx, stdin_opt, &mut stdout, &mut stderr)
+            })
+            .await
+            .unwrap_or(1);
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
+const TIME_SPECS: &[FlagSpec] = &[
+    FlagSpec::flag("posix", Some('p'), Some("portability")),
+    FlagSpec::flag("help", Some('h'), Some("help")),
+];
+
+pub(crate) fn run_time_sync(
+    args: &[String],
+    cwd: &Path,
+    env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
+    ctx: &ExecCtx,
+    stdin: Option<ShellPipeReader>,
+    stdout: &mut ShellPipeWriter,
+    stderr: &mut ShellPipeWriter,
+) -> i32 {
+    let parsed = match PosixArgParser::parse(
+        "time",
+        TIME_SPECS,
+        args,
+        ParseOptions {
+            stop_at_first_positional: true,
+            ..Default::default()
+        },
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            pipe_bytes(stdout, stderr, b"", format!("{e}\n").as_bytes());
+            return 2;
+        }
+    };
+    if parsed.has("help") {
+        let usage = PosixArgParser::format_usage(
+            "time",
+            "[-p] [--] COMMAND [ARG]...",
+            "Time a command and report elapsed wall-clock time on stderr.",
+            TIME_SPECS,
+        );
+        pipe_bytes(stdout, stderr, usage.as_bytes(), b"");
+        return 0;
+    }
+    let posix = parsed.has("posix");
+    let rest = parsed.into_positionals();
+    if rest.is_empty() {
+        pipe_bytes(stdout, stderr, b"", b"time: missing command\n");
+        return 2;
+    }
+    let start = Instant::now();
+    let out = dispatch_nested_raw("time", &rest[0], &rest[1..], cwd, env, ctx, stdin);
+    let elapsed = start.elapsed();
+    let timing = if posix {
+        format!("real {:.3}\nuser 0.000\nsys 0.000\n", elapsed.as_secs_f64())
+    } else {
+        format!("real\t{}ms\nuser\t0ms\nsys\t0ms\n", elapsed.as_millis())
+    };
+    // The timed command's stdout and stderr stay byte-exact; the report is appended to the
+    // stderr bytes rather than being spliced into a lossily decoded string.
+    let mut full_err = out.stderr;
+    full_err.extend_from_slice(timing.as_bytes());
+    pipe_bytes(stdout, stderr, &out.stdout, &full_err);
+    out.exit_code
 }
 
 pub struct FoldCommand {
@@ -1731,6 +3321,13 @@ fn wrap_fold_line(line: &str, width: usize, break_spaces: bool, by_bytes: bool, 
     }
 }
 
+const FOLD_SPECS: &[FlagSpec] = &[
+    FlagSpec::flag("spaces", Some('s'), Some("spaces")),
+    FlagSpec::flag("bytes", Some('b'), Some("bytes")),
+    FlagSpec::usize_range("width", Some('w'), Some("width"), 1, usize::MAX),
+    FlagSpec::flag("help", Some('h'), Some("help")),
+];
+
 pub(crate) fn run_fold_sync(
     args: &[String],
     cwd: &Path,
@@ -1739,76 +3336,27 @@ pub(crate) fn run_fold_sync(
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
-    let mut width = 80usize;
-    let mut break_spaces = false;
-    let mut by_bytes = false;
-    let mut files = Vec::new();
-    let mut after_dashdash = false;
-    let mut i = 0;
-
-    while i < args.len() {
-        let a = &args[i];
-        if !after_dashdash && a == "--" {
-            after_dashdash = true;
-            i += 1;
-            continue;
+    let parsed = match PosixArgParser::parse("fold", FOLD_SPECS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = stderr.write_line(&e);
+            return 1;
         }
-        if !after_dashdash {
-            match a.as_str() {
-                "-s" | "--spaces" => break_spaces = true,
-                "-b" | "--bytes" => by_bytes = true,
-                "-w" | "--width" => {
-                    i += 1;
-                    let Some(v) = args.get(i) else {
-                        let _ = stderr.write_line("fold: -w requires a width");
-                        return 1;
-                    };
-                    match v.parse::<usize>() {
-                        Ok(w) if w > 0 => width = w,
-                        _ => {
-                            let _ = stderr.write_line(&format!("fold: invalid width '{v}'"));
-                            return 1;
-                        }
-                    }
-                }
-                s if s.starts_with("--width=") => {
-                    let v = &s["--width=".len()..];
-                    match v.parse::<usize>() {
-                        Ok(w) if w > 0 => width = w,
-                        _ => {
-                            let _ = stderr.write_line(&format!("fold: invalid width '{v}'"));
-                            return 1;
-                        }
-                    }
-                }
-                s if s.starts_with("-w") && s.len() > 2 => {
-                    match s[2..].parse::<usize>() {
-                        Ok(w) if w > 0 => width = w,
-                        _ => {
-                            let _ = stderr.write_line(&format!("fold: invalid width '{}'", &s[2..]));
-                            return 1;
-                        }
-                    }
-                }
-                s if s.starts_with('-') && s.len() > 1 => {
-                    for ch in s[1..].chars() {
-                        match ch {
-                            's' => break_spaces = true,
-                            'b' => by_bytes = true,
-                            _ => {
-                                let _ = stderr.write_line(&format!("fold: unsupported flag '{s}'"));
-                                return 1;
-                            }
-                        }
-                    }
-                }
-                _ => files.push(a.clone()),
-            }
-        } else {
-            files.push(a.clone());
-        }
-        i += 1;
+    };
+    if parsed.has("help") {
+        let usage = PosixArgParser::format_usage(
+            "fold",
+            "[OPTIONS] [FILE...]",
+            "Wrap each input line to fit in specified width.",
+            FOLD_SPECS,
+        );
+        pipe_bytes(stdout, stderr, usage.as_bytes(), b"");
+        return 0;
     }
+    let width = parsed.last_usize("width").unwrap_or(80);
+    let break_spaces = parsed.has("spaces");
+    let by_bytes = parsed.has("bytes");
+    let files = parsed.into_positionals();
 
     let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "fold", stderr) {
         Ok(l) => l,
@@ -1847,6 +3395,8 @@ impl ShellCommand for CompactCommand {
     }
 }
 
+const COMPACT_SPECS: &[FlagSpec] = &[FlagSpec::flag("help", Some('h'), Some("help"))];
+
 pub(crate) fn run_compact_sync(
     args: &[String],
     cwd: &Path,
@@ -1855,19 +3405,24 @@ pub(crate) fn run_compact_sync(
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
-    let mut files = Vec::new();
-    let mut after_dashdash = false;
-    for a in args {
-        if !after_dashdash && a == "--" {
-            after_dashdash = true;
-            continue;
-        }
-        if !after_dashdash && a.starts_with('-') && a.len() > 1 {
-            let _ = stderr.write_line(&format!("compact: unsupported flag '{a}'"));
+    let parsed = match PosixArgParser::parse("compact", COMPACT_SPECS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = stderr.write_line(&e);
             return 1;
         }
-        files.push(a.clone());
+    };
+    if parsed.has("help") {
+        let usage = PosixArgParser::format_usage(
+            "compact",
+            "[OPTIONS] [FILE...]",
+            "Strip ANSI escapes and collapse repetitive log lines.",
+            COMPACT_SPECS,
+        );
+        pipe_bytes(stdout, stderr, usage.as_bytes(), b"");
+        return 0;
     }
+    let files = parsed.into_positionals();
     let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "compact", stderr) {
         Ok(l) => l,
         Err(c) => return c,
@@ -1910,13 +3465,14 @@ impl ShellCommand for AwkCommand {
     }
 }
 
+const MAX_EVAL_DEPTH: usize = 64;
+
 #[derive(Clone, Debug, PartialEq)]
 enum AwkTok {
     Ident(String),
     Str(String),
     Regex(String),
     Num(f64),
-    Field(Box<AwkTok>),
     Sym(String),
     Newline,
 }
@@ -1927,7 +3483,8 @@ enum AwkPat {
     Begin,
     End,
     Regex(grep_regex::RegexMatcher),
-    Expr(Vec<AwkTok>),
+    Expr(AwkExpr),
+    Range(AwkExpr, AwkExpr),
 }
 
 #[derive(Clone, Debug)]
@@ -1936,468 +3493,1575 @@ struct AwkRule {
     body: Vec<AwkStmt>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AwkUnaryOp {
+    Neg,
+    Pos,
+    Not,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AwkBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    Concat,
+    Lt,
+    Le,
+    Eq,
+    Ne,
+    Ge,
+    Gt,
+    Match,
+    NotMatch,
+    And,
+    Or,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AwkAssignOp {
+    Assign,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+}
+
+#[derive(Clone, Debug)]
+enum AwkLValue {
+    Var(String),
+    Field(Box<AwkExpr>),
+    ArrElem { arr: String, keys: Vec<AwkExpr> },
+}
+
+#[derive(Clone, Debug)]
+enum AwkExpr {
+    Num(f64),
+    Str(String),
+    Regex(String),
+    Var(String),
+    Field(Box<AwkExpr>),
+    Index {
+        arr: String,
+        keys: Vec<AwkExpr>,
+    },
+    In {
+        keys: Vec<AwkExpr>,
+        arr: String,
+    },
+    Unary {
+        op: AwkUnaryOp,
+        expr: Box<AwkExpr>,
+    },
+    PreInc {
+        target: AwkLValue,
+        delta: f64,
+    },
+    PostInc {
+        target: AwkLValue,
+        delta: f64,
+    },
+    BinOp {
+        op: AwkBinOp,
+        lhs: Box<AwkExpr>,
+        rhs: Box<AwkExpr>,
+    },
+    Ternary {
+        cond: Box<AwkExpr>,
+        then_e: Box<AwkExpr>,
+        else_e: Box<AwkExpr>,
+    },
+    Assign {
+        target: AwkLValue,
+        op: AwkAssignOp,
+        rhs: Box<AwkExpr>,
+    },
+    Call {
+        name: String,
+        args: Vec<AwkExpr>,
+    },
+    /// `getline`, `getline var`, `getline < file`, `getline var < file`.
+    /// `file: None` reads the next record of the main input.
+    /// Boxed to keep `AwkExpr` compact on tight (512 KiB / ARM64) stacks.
+    Getline(Box<AwkGetlineExpr>),
+}
+
+#[derive(Clone, Debug)]
+struct AwkGetlineExpr {
+    target: Option<AwkLValue>,
+    file: Option<AwkExpr>,
+}
+
+/// Output redirection of one `print` / `printf` statement: `> target` or `>> target`.
+#[derive(Clone, Debug)]
+struct AwkRedirect {
+    append: bool,
+    target: AwkExpr,
+}
+
 #[derive(Clone, Debug)]
 enum AwkStmt {
-    Print(Vec<Vec<AwkTok>>),
-    Printf(Vec<Vec<AwkTok>>),
-    Assign { name: String, idx: Option<Vec<AwkTok>>, op: String, rhs: Vec<AwkTok> },
-    AssignField { idx_toks: Vec<AwkTok>, op: String, rhs: Vec<AwkTok> },
-    Inc { name: String, idx: Option<Vec<AwkTok>>, delta: f64 },
-    Delete { arr: String, idx: Option<Vec<AwkTok>> },
-    If { cond: Vec<AwkTok>, then_b: Vec<AwkStmt>, else_b: Vec<AwkStmt> },
-    ForIn { var: String, arr: String, body: Vec<AwkStmt> },
+    Print(Vec<AwkExpr>, Option<Box<AwkRedirect>>),
+    Printf(Vec<AwkExpr>, Option<Box<AwkRedirect>>),
+    Delete {
+        arr: String,
+        keys: Option<Vec<AwkExpr>>,
+    },
+    If {
+        cond: AwkExpr,
+        then_b: Vec<AwkStmt>,
+        else_b: Vec<AwkStmt>,
+    },
+    ForIn {
+        var: String,
+        arr: String,
+        body: Vec<AwkStmt>,
+    },
     ForC {
         init: Option<Box<AwkStmt>>,
-        cond: Vec<AwkTok>,
+        cond: Option<AwkExpr>,
         step: Option<Box<AwkStmt>>,
         body: Vec<AwkStmt>,
     },
-    While { cond: Vec<AwkTok>, body: Vec<AwkStmt> },
+    While { cond: AwkExpr, body: Vec<AwkStmt> },
     Break,
     Continue,
     Next,
-    Exit(Option<Vec<AwkTok>>),
-    ExprStmt(Vec<AwkTok>),
+    Exit(Option<AwkExpr>),
+    ExprStmt(AwkExpr),
+    Noop,
 }
 
+impl Drop for AwkExpr {
+    fn drop(&mut self) {
+        fn drain_lvalue(lv: &mut AwkLValue, stack: &mut Vec<AwkExpr>) {
+            match lv {
+                AwkLValue::Var(_) => {}
+                AwkLValue::Field(inner) => {
+                    stack.push(std::mem::replace(inner.as_mut(), AwkExpr::Num(0.0)));
+                }
+                AwkLValue::ArrElem { keys, .. } => {
+                    stack.extend(std::mem::take(keys));
+                }
+            }
+        }
+        fn drain_expr(expr: &mut AwkExpr, stack: &mut Vec<AwkExpr>) {
+            match expr {
+                AwkExpr::Num(_) | AwkExpr::Str(_) | AwkExpr::Regex(_) | AwkExpr::Var(_) => {}
+                AwkExpr::Field(inner) | AwkExpr::Unary { expr: inner, .. } => {
+                    stack.push(std::mem::replace(inner.as_mut(), AwkExpr::Num(0.0)));
+                }
+                AwkExpr::Index { keys, .. } | AwkExpr::In { keys, .. } => {
+                    stack.extend(std::mem::take(keys));
+                }
+                AwkExpr::PreInc { target, .. } | AwkExpr::PostInc { target, .. } => {
+                    drain_lvalue(target, stack);
+                }
+                AwkExpr::BinOp { lhs, rhs, .. } => {
+                    stack.push(std::mem::replace(lhs.as_mut(), AwkExpr::Num(0.0)));
+                    stack.push(std::mem::replace(rhs.as_mut(), AwkExpr::Num(0.0)));
+                }
+                AwkExpr::Ternary { cond, then_e, else_e } => {
+                    stack.push(std::mem::replace(cond.as_mut(), AwkExpr::Num(0.0)));
+                    stack.push(std::mem::replace(then_e.as_mut(), AwkExpr::Num(0.0)));
+                    stack.push(std::mem::replace(else_e.as_mut(), AwkExpr::Num(0.0)));
+                }
+                AwkExpr::Assign { target, rhs, .. } => {
+                    drain_lvalue(target, stack);
+                    stack.push(std::mem::replace(rhs.as_mut(), AwkExpr::Num(0.0)));
+                }
+                AwkExpr::Call { args, .. } => {
+                    stack.extend(std::mem::take(args));
+                }
+                AwkExpr::Getline(gl) => {
+                    if let Some(lv) = &mut gl.target {
+                        drain_lvalue(lv, stack);
+                    }
+                    if let Some(f) = &mut gl.file {
+                        stack.push(std::mem::replace(f, AwkExpr::Num(0.0)));
+                    }
+                }
+            }
+        }
+        let mut stack = Vec::new();
+        drain_expr(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            drain_expr(&mut node, &mut stack);
+        }
+    }
+}
+
+impl Drop for AwkStmt {
+    fn drop(&mut self) {
+        fn drain_stmt(stmt: &mut AwkStmt, stack: &mut Vec<AwkStmt>) {
+            match stmt {
+                AwkStmt::If { then_b, else_b, .. } => {
+                    stack.extend(std::mem::take(then_b));
+                    stack.extend(std::mem::take(else_b));
+                }
+                AwkStmt::ForIn { body, .. } | AwkStmt::While { body, .. } => {
+                    stack.extend(std::mem::take(body));
+                }
+                AwkStmt::ForC { init, step, body, .. } => {
+                    if let Some(s) = init.take() {
+                        stack.push(*s);
+                    }
+                    if let Some(s) = step.take() {
+                        stack.push(*s);
+                    }
+                    stack.extend(std::mem::take(body));
+                }
+                AwkStmt::Print(..)
+                | AwkStmt::Printf(..)
+                | AwkStmt::Delete { .. }
+                | AwkStmt::Break
+                | AwkStmt::Continue
+                | AwkStmt::Next
+                | AwkStmt::Exit(_)
+                | AwkStmt::ExprStmt(_)
+                | AwkStmt::Noop => {}
+            }
+        }
+        let mut stack = Vec::new();
+        drain_stmt(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            drain_stmt(&mut node, &mut stack);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+enum AwkVal {
+    #[default]
+    Uninit,
+    Num(f64),
+    Str(String),
+    NumStr(String, f64),
+}
+
+impl AwkVal {
+    fn from_input(s: String) -> Self {
+        if let Some(n) = parse_strict_awk_num(&s) {
+            AwkVal::NumStr(s, n)
+        } else {
+            AwkVal::Str(s)
+        }
+    }
+
+    fn as_num(&self) -> f64 {
+        match self {
+            AwkVal::Uninit => 0.0,
+            AwkVal::Num(n) | AwkVal::NumStr(_, n) => *n,
+            AwkVal::Str(s) => parse_awk_num_prefix(s),
+        }
+    }
+
+    fn to_awk_str(&self) -> Cow<'_, str> {
+        match self {
+            AwkVal::Uninit => Cow::Borrowed(""),
+            AwkVal::Num(n) => Cow::Owned(fmt_awk_num(*n)),
+            AwkVal::Str(s) | AwkVal::NumStr(s, _) => Cow::Borrowed(s.as_str()),
+        }
+    }
+
+    fn is_truthy(&self) -> bool {
+        match self {
+            AwkVal::Uninit => false,
+            AwkVal::Num(n) | AwkVal::NumStr(_, n) => *n != 0.0 && !n.is_nan(),
+            AwkVal::Str(s) => !s.is_empty(),
+        }
+    }
+
+    fn is_numeric_for_cmp(&self) -> bool {
+        matches!(self, AwkVal::Num(_) | AwkVal::NumStr(_, _))
+    }
+}
+
+fn norm_zero(n: f64) -> f64 {
+    if n == 0.0 { 0.0 } else { n }
+}
+
+fn parse_awk_num_span(s: &str) -> Option<(f64, usize)> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let mut has_digits = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        has_digits = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            has_digits = true;
+            i += 1;
+        }
+    }
+    if !has_digits {
+        return None;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let exp_start = i;
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let mut exp_digits = false;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            exp_digits = true;
+            i += 1;
+        }
+        if !exp_digits {
+            i = exp_start;
+        }
+    }
+    let f = s[start..i].parse::<f64>().ok()?;
+    if f.is_finite() {
+        Some((norm_zero(f), i))
+    } else {
+        None
+    }
+}
+
+fn parse_strict_awk_num(s: &str) -> Option<f64> {
+    let (n, end) = parse_awk_num_span(s)?;
+    if s[end..].trim().is_empty() {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+fn parse_awk_num_prefix(s: &str) -> f64 {
+    parse_awk_num_span(s).map(|(n, _)| n).unwrap_or(0.0)
+}
+
+fn awk_cmp(a: &AwkVal, b: &AwkVal) -> std::cmp::Ordering {
+    match (a, b) {
+        (AwkVal::Uninit, AwkVal::Uninit) => std::cmp::Ordering::Equal,
+        (AwkVal::Uninit, AwkVal::Num(n)) | (AwkVal::Uninit, AwkVal::NumStr(_, n)) => {
+            0.0f64.total_cmp(&norm_zero(*n))
+        }
+        (AwkVal::Num(n), AwkVal::Uninit) | (AwkVal::NumStr(_, n), AwkVal::Uninit) => {
+            norm_zero(*n).total_cmp(&0.0)
+        }
+        (AwkVal::Uninit, AwkVal::Str(s)) => "".cmp(s.as_str()),
+        (AwkVal::Str(s), AwkVal::Uninit) => s.as_str().cmp(""),
+        _ if a.is_numeric_for_cmp() && b.is_numeric_for_cmp() => {
+            norm_zero(a.as_num()).total_cmp(&norm_zero(b.as_num()))
+        }
+        _ => a.to_awk_str().cmp(&b.to_awk_str()),
+    }
+}
+
+fn unescape_awk_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('a') => out.push('\x07'),
+            Some('b') => out.push('\x08'),
+            Some('f') => out.push('\x0c'),
+            Some('v') => out.push('\x0b'),
+            Some('\\') => out.push('\\'),
+            Some('"') => out.push('"'),
+            Some('\'') => out.push('\''),
+            Some('/') => out.push('/'),
+            Some(d @ '0'..='7') => {
+                let val = decode_octal_byte(d, &mut chars, false);
+                push_byte_escape_run(&mut out, val, &mut chars, false);
+            }
+            Some('x') => {
+                if let Some(v) = decode_printf_hex(&mut chars, 2) {
+                    push_byte_escape_run(&mut out, v, &mut chars, false);
+                } else {
+                    out.push('x');
+                }
+            }
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+const MAX_AWK_REGEX_CACHE: usize = 256;
+/// Upper bound for `$N = v` / `NF = n`: one assignment must not allocate an
+/// unbounded field vector (`$2000000000 = 1` would otherwise OOM).
+const MAX_AWK_FIELD_IDX: usize = 1_000_000;
+
+/// Upper bound on simultaneously open `getline < file` readers and on open `print > file`
+/// writers; a program that never calls `close()` fails cleanly instead of exhausting handles.
+const MAX_AWK_OPEN_STREAMS: usize = 256;
+/// Redirected output is buffered per file and written to disk in chunks of this size.
+const AWK_OUT_BUF_BYTES: usize = 64 * 1024;
+
+/// A failure that ends the whole `awk` run with a specific exit code.
+#[derive(Debug)]
+struct AwkFatal {
+    msg: String,
+    code: i32,
+}
+
+/// Decoded text of one input plus the offset of the next unread record. The main input and
+/// every `getline < file` reader are one of these, so a record is consumed exactly once no
+/// matter which construct asks for it.
+struct AwkTextCursor {
+    text: String,
+    pos: usize,
+}
+
+impl AwkTextCursor {
+    fn new(text: String) -> Self {
+        Self { text, pos: 0 }
+    }
+
+    fn has_record(&self) -> bool {
+        self.pos < self.text.len()
+    }
+
+    /// Next `\n`-terminated record without its line ending (trailing `\r` removed too).
+    fn next_record(&mut self) -> Option<&str> {
+        if !self.has_record() {
+            return None;
+        }
+        let rest = &self.text[self.pos..];
+        let (line, advance) = match memchr::memchr(b'\n', rest.as_bytes()) {
+            Some(nl) => (&rest[..nl], nl + 1),
+            None => (rest, rest.len()),
+        };
+        self.pos += advance;
+        Some(line.trim_end_matches('\r'))
+    }
+}
+
+/// Result of one `getline` read.
+enum AwkGetline {
+    Record(String),
+    Eof,
+    Error,
+}
+
+/// A file opened by `print > file` / `print >> file`. Bytes are buffered and the workspace
+/// cache is invalidated whenever the file on disk actually changes: on open, on every chunk
+/// written, and when the handle closes (which `Drop` guarantees on every exit path).
+struct AwkOutFile {
+    path: PathBuf,
+    file: Option<File>,
+    buf: Vec<u8>,
+}
+
+impl AwkOutFile {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.buf.extend_from_slice(bytes);
+        if self.buf.len() >= AWK_OUT_BUF_BYTES {
+            self.flush()
+        } else {
+            Ok(())
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let res = match self.file.as_mut() {
+            Some(file) => file.write_all(&self.buf).and_then(|()| file.flush()),
+            None => Ok(()),
+        };
+        self.buf.clear();
+        workspace_cache::global().invalidate_file_mutation(&self.path, false);
+        res
+    }
+}
+
+impl Drop for AwkOutFile {
+    fn drop(&mut self) {
+        let _ = self.flush();
+        // Close the handle before the final invalidation so size and mtime are settled.
+        self.file = None;
+        workspace_cache::global().invalidate_file_mutation(&self.path, false);
+    }
+}
+
+/// Where one redirect target name sends its output.
+enum AwkOutSink {
+    /// `/dev/null`: discarded.
+    Null,
+    /// `/dev/stdout`: appended to the program's normal output, in order.
+    Stdout,
+    /// `/dev/stderr`: collected and written to stderr on every exit path.
+    Stderr,
+    File(AwkOutFile),
+}
+
+/// Everything `awk` needs to read input and write redirected output.
 #[derive(Default)]
+struct AwkIo {
+    ctx: Option<ExecCtx>,
+    cwd: PathBuf,
+    stdin: Option<ShellPipeReader>,
+    /// Main-input operands not opened yet (`-` is stdin).
+    main_files: VecDeque<String>,
+    /// Main-input operand currently being read; shared by the rule loop and `getline`.
+    main_cur: Option<AwkTextCursor>,
+    /// Main-input failure seen by a `getline` (which only returns -1); the rule loop or the
+    /// end of the run reports it with its original exit code.
+    main_err: Option<AwkFatal>,
+    /// `getline < file` readers keyed by the file name as written in the program.
+    readers: HashMap<String, AwkTextCursor>,
+    /// `print > file` writers keyed by the file name as written in the program.
+    writers: HashMap<String, AwkOutSink>,
+}
+
 struct AwkVm {
-    vars: HashMap<String, String>,
-    arrays: HashMap<String, HashMap<String, String>>,
-    num_vars: HashMap<String, f64>,
-    num_arrs: HashMap<String, HashMap<String, f64>>,
+    vars: HashMap<String, AwkVal>,
+    arrays: HashMap<String, HashMap<String, AwkVal>>,
     pinned: u8,
-    fields: Vec<String>,
+    fields: Vec<AwkVal>,
+    field_count: usize,
     nr: usize,
     fnr: usize,
     fs: String,
     ofs: String,
+    subsep: String,
     out: String,
+    /// Text sent to `/dev/stderr` by redirected `print` / `printf`, plus stream warnings.
+    err_out: String,
     next_flag: bool,
     break_flag: bool,
     continue_flag: bool,
     exit_code: Option<i32>,
-    regex_cache: HashMap<String, Option<grep_regex::RegexMatcher>>,
+    regex_cache: HashMap<String, Result<Arc<grep_regex::RegexMatcher>, String>>,
+    stats: Option<Arc<ExecStats>>,
+    io: AwkIo,
+}
+
+impl Default for AwkVm {
+    fn default() -> Self {
+        Self {
+            vars: HashMap::new(),
+            arrays: HashMap::new(),
+            pinned: 0,
+            fields: Vec::new(),
+            field_count: 0,
+            nr: 0,
+            fnr: 0,
+            fs: " ".to_string(),
+            ofs: " ".to_string(),
+            subsep: "\x1c".to_string(),
+            out: String::new(),
+            err_out: String::new(),
+            next_flag: false,
+            break_flag: false,
+            continue_flag: false,
+            exit_code: None,
+            regex_cache: HashMap::new(),
+            stats: None,
+            io: AwkIo::default(),
+        }
+    }
 }
 
 impl AwkVm {
-    fn push_field(&mut self, n: &mut usize, s: &str) {
-        if *n < self.fields.len() { self.fields[*n].clear(); self.fields[*n].push_str(s); }
-        else { self.fields.push(s.to_string()); }
-        *n += 1;
+    fn aborted(&self) -> bool {
+        self.stats
+            .as_ref()
+            .is_some_and(|s| s.abort_flag.load(Ordering::Relaxed))
+    }
+
+    /// Reads and decodes one whole input (`-` or `/dev/stdin` is the command's stdin, read at
+    /// most once). File operands go through the `--root` read fence.
+    fn load_input_text(&mut self, name: &str) -> Result<String, AwkFatal> {
+        let Some(ctx) = self.io.ctx.as_ref() else {
+            return Err(AwkFatal {
+                msg: format!("awk: {name}: input is unavailable"),
+                code: 2,
+            });
+        };
+        let bytes: Arc<Vec<u8>> = if name == "-" || name == "/dev/stdin" {
+            let mut raw = Vec::new();
+            if let Some(stdin) = self.io.stdin.take() {
+                stdin.pipe_to(&mut raw).map_err(|e| AwkFatal {
+                    msg: format!("awk: {name}: {e}"),
+                    code: 2,
+                })?;
+            }
+            Arc::new(raw)
+        } else if crate::shell::fence::is_null_device(name) {
+            Arc::new(Vec::new())
+        } else {
+            let full = ctx
+                .resolve_path(&self.io.cwd, name, PathAccess::Read)
+                .map_err(|msg| AwkFatal { msg, code: 1 })?;
+            workspace_cache::global()
+                .read_file_verified(&full)
+                .map_err(|e| AwkFatal {
+                    msg: format!("awk: {name}: {e}"),
+                    code: 2,
+                })?
+        };
+        let dec = crate::encoding::decode_bytes_smart(&bytes, ctx.fallback_preference(), true);
+        ctx.record_lossy_replacements(dec.invalid_sequences);
+        Ok(dec.text)
+    }
+
+    /// Makes sure the main-input cursor points at an unread record, opening the next operand
+    /// (and restarting `FNR`) as needed. `Ok(false)` means the main input is exhausted.
+    fn ensure_main_record(&mut self) -> Result<bool, AwkFatal> {
+        if let Some(pending) = self.io.main_err.take() {
+            return Err(pending);
+        }
+        loop {
+            if self.io.main_cur.as_ref().is_some_and(|c| c.has_record()) {
+                return Ok(true);
+            }
+            self.io.main_cur = None;
+            let Some(name) = self.io.main_files.pop_front() else {
+                return Ok(false);
+            };
+            let text = self.load_input_text(&name)?;
+            self.fnr = 0;
+            self.pinned &= !awk_pin("FNR");
+            self.io.main_cur = Some(AwkTextCursor::new(text));
+        }
+    }
+
+    fn bump_record_counters(&mut self) {
+        self.nr = self.nr.saturating_add(1);
+        self.fnr = self.fnr.saturating_add(1);
+        self.pinned &= !(awk_pin("NR") | awk_pin("FNR"));
+    }
+
+    /// Advances the main input by one record and loads it into `$0`/`NF`, updating `NR` and
+    /// `FNR`. Used by the rule loop and by bare `getline`. `Ok(false)` at end of input.
+    fn next_main_record(&mut self) -> Result<bool, AwkFatal> {
+        if !self.ensure_main_record()? {
+            return Ok(false);
+        }
+        let Some(mut cur) = self.io.main_cur.take() else {
+            return Ok(false);
+        };
+        if let Some(line) = cur.next_record() {
+            self.bump_record_counters();
+            self.split_fields(line);
+        }
+        self.io.main_cur = Some(cur);
+        Ok(true)
+    }
+
+    /// Advances the main input by one record for `getline var`: `NR`/`FNR` move, `$0` and
+    /// `NF` are left alone.
+    fn next_main_record_text(&mut self) -> Result<Option<String>, AwkFatal> {
+        if !self.ensure_main_record()? {
+            return Ok(None);
+        }
+        let line = self
+            .io
+            .main_cur
+            .as_mut()
+            .and_then(|c| c.next_record())
+            .map(str::to_string);
+        if line.is_some() {
+            self.bump_record_counters();
+        }
+        Ok(line)
+    }
+
+    /// One record for `getline [var] < file`. Each file name keeps its own reader until
+    /// `close(name)`. An unreadable or fenced-off file is `AwkGetline::Error` (-1), as in awk.
+    fn next_file_record(&mut self, name: &str) -> Result<AwkGetline, String> {
+        if name.is_empty() {
+            return Ok(AwkGetline::Error);
+        }
+        if !self.io.readers.contains_key(name) {
+            if self.io.readers.len() >= MAX_AWK_OPEN_STREAMS {
+                return Err(format!(
+                    "awk: too many open getline files (max {MAX_AWK_OPEN_STREAMS}); close(file) the ones no longer needed"
+                ));
+            }
+            match self.load_input_text(name) {
+                Ok(text) => {
+                    self.io
+                        .readers
+                        .insert(name.to_string(), AwkTextCursor::new(text));
+                }
+                Err(fatal) => {
+                    // A `--root` refusal (code 1) is worth one visible line; a merely missing
+                    // file stays silent because scripts probe for those on purpose.
+                    if fatal.code == 1 && self.err_out.len() < AWK_OUT_BUF_BYTES {
+                        self.err_out.push_str(&fatal.msg);
+                        self.err_out.push('\n');
+                    }
+                    return Ok(AwkGetline::Error);
+                }
+            }
+        }
+        let line = self
+            .io
+            .readers
+            .get_mut(name)
+            .and_then(|c| c.next_record())
+            .map(str::to_string);
+        Ok(line.map_or(AwkGetline::Eof, AwkGetline::Record))
+    }
+
+    #[inline(never)]
+    fn eval_getline(
+        &mut self,
+        target: Option<&AwkLValue>,
+        file: Option<&AwkExpr>,
+        depth: usize,
+    ) -> Result<AwkVal, String> {
+        let got = match (file, target) {
+            (Some(file_expr), _) => {
+                let name_val = self.eval_expr(file_expr, depth + 1)?;
+                let name = name_val.to_awk_str().into_owned();
+                self.next_file_record(&name)?
+            }
+            (None, None) => {
+                // Bare `getline`: the shared cursor refills `$0`/`NF`/`NR`/`FNR` in place.
+                let status = match self.next_main_record() {
+                    Ok(true) => 1.0,
+                    Ok(false) => 0.0,
+                    Err(fatal) => {
+                        self.io.main_err = Some(fatal);
+                        -1.0
+                    }
+                };
+                return Ok(AwkVal::Num(status));
+            }
+            (None, Some(_)) => match self.next_main_record_text() {
+                Ok(Some(line)) => AwkGetline::Record(line),
+                Ok(None) => AwkGetline::Eof,
+                Err(fatal) => {
+                    self.io.main_err = Some(fatal);
+                    AwkGetline::Error
+                }
+            },
+        };
+        let status = match got {
+            AwkGetline::Record(line) => {
+                match target {
+                    Some(lv) => {
+                        let (_, key_opt, idx_opt) = self.eval_lvalue_get(lv, depth + 1)?;
+                        self.eval_lvalue_set(lv, key_opt, idx_opt, AwkVal::from_input(line))?;
+                    }
+                    None => self.split_fields(&line),
+                }
+                1.0
+            }
+            AwkGetline::Eof => 0.0,
+            AwkGetline::Error => -1.0,
+        };
+        Ok(AwkVal::Num(status))
+    }
+
+    /// Resolves and opens one redirect target. Every name goes through the shared safe-write
+    /// resolver, which applies the `--root` fence and refuses directories, NTFS alternate
+    /// data streams and reserved device names.
+    fn open_out_sink(&self, name: &str, append: bool) -> Result<AwkOutSink, String> {
+        let Some(ctx) = self.io.ctx.as_ref() else {
+            return Err("awk: output redirection is unavailable".into());
+        };
+        if name.is_empty() {
+            return Err("awk: output redirection target is an empty string".into());
+        }
+        let target = resolve_safe_write_target(
+            name,
+            &self.io.cwd,
+            ctx.root.as_deref(),
+            DirTargetPolicy::Error,
+            NullDevicePolicy::AllowSink,
+        )
+        .map_err(|msg| write_target_err("awk", &msg))?;
+        Ok(match target {
+            ResolvedWriteTarget::NullSink => AwkOutSink::Null,
+            ResolvedWriteTarget::Stdout => AwkOutSink::Stdout,
+            ResolvedWriteTarget::Stderr => AwkOutSink::Stderr,
+            ResolvedWriteTarget::File(path) => {
+                let mut opts = OpenOptions::new();
+                if append {
+                    opts.create(true).append(true);
+                } else {
+                    opts.create(true).write(true).truncate(true);
+                }
+                let file = opts.open(&path).map_err(|e| format!("awk: {name}: {e}"))?;
+                workspace_cache::global().invalidate_file_mutation(&path, true);
+                AwkOutSink::File(AwkOutFile {
+                    path,
+                    file: Some(file),
+                    buf: Vec::new(),
+                })
+            }
+        })
+    }
+
+    /// Sends `text` to the redirect target `name`. The target is opened on first use (`>`
+    /// truncates then, `>>` appends) and stays open, so later writes to the same name append
+    /// to it until `close(name)`.
+    #[inline(never)]
+    fn write_redirect(&mut self, name: &str, append: bool, text: &str) -> Result<(), String> {
+        if !self.io.writers.contains_key(name) {
+            if self.io.writers.len() >= MAX_AWK_OPEN_STREAMS {
+                return Err(format!(
+                    "awk: too many open output files (max {MAX_AWK_OPEN_STREAMS}); close(file) the ones no longer needed"
+                ));
+            }
+            let sink = self.open_out_sink(name, append)?;
+            self.io.writers.insert(name.to_string(), sink);
+        }
+        match self.io.writers.get_mut(name) {
+            Some(AwkOutSink::Stdout) => self.out.push_str(text),
+            Some(AwkOutSink::Stderr) => self.err_out.push_str(text),
+            Some(AwkOutSink::File(f)) => f
+                .write(text.as_bytes())
+                .map_err(|e| format!("awk: {name}: {e}"))?,
+            Some(AwkOutSink::Null) | None => {}
+        }
+        Ok(())
+    }
+
+    /// `close(name)`: flushes and drops the writer and/or reader opened under `name`.
+    /// Returns 0, or -1 when nothing was open under that name or the final write failed.
+    fn close_stream(&mut self, name: &str) -> i32 {
+        let writer = self.io.writers.remove(name);
+        let reader = self.io.readers.remove(name);
+        if writer.is_none() && reader.is_none() {
+            return -1;
+        }
+        if let Some(AwkOutSink::File(mut f)) = writer {
+            if let Err(e) = f.flush() {
+                self.err_out.push_str(&format!("awk: {name}: {e}\n"));
+                return -1;
+            }
+        }
+        0
+    }
+
+    /// `fflush()` / `fflush(name)`: writes buffered redirect output to disk.
+    fn flush_streams(&mut self, name: Option<&str>) -> i32 {
+        let mut status = 0;
+        match name {
+            Some(n) => match self.io.writers.get_mut(n) {
+                Some(AwkOutSink::File(f)) => {
+                    if f.flush().is_err() {
+                        status = -1;
+                    }
+                }
+                Some(_) => {}
+                None => status = -1,
+            },
+            None => {
+                for sink in self.io.writers.values_mut() {
+                    if let AwkOutSink::File(f) = sink {
+                        if f.flush().is_err() {
+                            status = -1;
+                        }
+                    }
+                }
+            }
+        }
+        status
+    }
+
+    /// Flushes and closes every redirect writer and drops every `getline` reader. Runs on
+    /// every way out of the program, including error exits. Returns the first write error.
+    fn close_all_streams(&mut self) -> Option<String> {
+        let mut first_err = None;
+        for (name, sink) in self.io.writers.drain() {
+            if let AwkOutSink::File(mut f) = sink {
+                if let Err(e) = f.flush() {
+                    first_err.get_or_insert_with(|| format!("awk: {name}: {e}"));
+                }
+            }
+        }
+        self.io.readers.clear();
+        self.io.main_cur = None;
+        first_err
+    }
+
+    fn render_print(&mut self, exprs: &[AwkExpr]) -> Result<String, String> {
+        let mut line = if exprs.is_empty() {
+            self.field_str(0).into_owned()
+        } else {
+            let mut vals = Vec::with_capacity(exprs.len());
+            for e in exprs {
+                vals.push(self.eval_expr(e, 0)?.to_awk_str().into_owned());
+            }
+            vals.join(&self.ofs)
+        };
+        line.push('\n');
+        Ok(line)
+    }
+
+    fn render_printf(&mut self, exprs: &[AwkExpr]) -> Result<String, String> {
+        let Some(fmt_expr) = exprs.first() else {
+            return Ok(String::new());
+        };
+        let fmt = self.eval_expr(fmt_expr, 0)?.to_awk_str().into_owned();
+        let mut vals = Vec::with_capacity(exprs.len().saturating_sub(1));
+        for e in &exprs[1..] {
+            vals.push(self.eval_expr(e, 0)?.to_awk_str().into_owned());
+        }
+        Ok(format_printf_inner(&fmt, &vals, false, false))
+    }
+
+    /// `print`/`printf` with or without a redirect: the text is rendered first, then the
+    /// redirect target (if any) is evaluated, as in awk.
+    #[inline(never)]
+    fn exec_output(
+        &mut self,
+        exprs: &[AwkExpr],
+        redirect: Option<&AwkRedirect>,
+        is_printf: bool,
+    ) -> Result<(), String> {
+        let text = if is_printf {
+            self.render_printf(exprs)?
+        } else {
+            self.render_print(exprs)?
+        };
+        match redirect {
+            None => {
+                self.out.push_str(&text);
+                Ok(())
+            }
+            Some(rd) => {
+                let name = self.eval_expr(&rd.target, 0)?.to_awk_str().into_owned();
+                self.write_redirect(&name, rd.append, &text)
+            }
+        }
+    }
+
+    fn get_or_compile_regex(&mut self, pat: &str) -> Result<Arc<grep_regex::RegexMatcher>, String> {
+        if let Some(cached) = self.regex_cache.get(pat) {
+            return cached.clone();
+        }
+        let compiled = RegexMatcherBuilder::new()
+            .build(pat)
+            .map(Arc::new)
+            .map_err(|e| format!("awk: invalid regex /{pat}/: {e}"));
+        if self.regex_cache.len() >= MAX_AWK_REGEX_CACHE {
+            self.regex_cache.clear();
+        }
+        self.regex_cache.insert(pat.to_string(), compiled.clone());
+        compiled
+    }
+
+    fn write_field_slot(fields: &mut Vec<AwkVal>, cursor: &mut usize, part: &str) {
+        let idx = *cursor;
+        *cursor += 1;
+        if idx >= fields.len() {
+            fields.push(AwkVal::from_input(part.to_string()));
+            return;
+        }
+        let old = std::mem::replace(&mut fields[idx], AwkVal::Uninit);
+        let buf = match old {
+            AwkVal::Str(mut s) | AwkVal::NumStr(mut s, _) => {
+                s.clear();
+                s.push_str(part);
+                s
+            }
+            AwkVal::Uninit | AwkVal::Num(_) => part.to_string(),
+        };
+        fields[idx] = AwkVal::from_input(buf);
     }
 
     fn split_fields(&mut self, line: &str) {
-        let mut n = 0usize;
-        self.push_field(&mut n, line);
+        let mut cursor = 0usize;
+        Self::write_field_slot(&mut self.fields, &mut cursor, line);
         if self.fs == " " {
             for part in line.split_whitespace() {
-                self.push_field(&mut n, part);
+                Self::write_field_slot(&mut self.fields, &mut cursor, part);
             }
         } else if self.fs.chars().count() == 1 {
-            let delim = self.fs.chars().next().unwrap();
-            for part in line.split(delim) {
-                self.push_field(&mut n, part);
-            }
-        } else if let Ok(rm) = RegexMatcherBuilder::new().build(&self.fs) {
-            let mut last = 0usize;
-            let _ = rm.find_iter(line.as_bytes(), |m| {
-                if let Some(seg) = line.get(last..m.start()) {
-                    self.push_field(&mut n, seg);
-                    last = m.end();
-                    true
-                } else {
-                    false
+            if !line.is_empty() {
+                let delim = self.fs.chars().next().unwrap();
+                for part in line.split(delim) {
+                    Self::write_field_slot(&mut self.fields, &mut cursor, part);
                 }
-            });
-            self.push_field(&mut n, line.get(last..).unwrap_or(""));
+            }
         } else {
-            for part in line.split(&self.fs.clone()) {
-                self.push_field(&mut n, part);
+            let fs_pat = self.fs.clone();
+            if let Ok(rm) = self.get_or_compile_regex(&fs_pat) {
+                if !line.is_empty() {
+                    let mut last = 0usize;
+                    let _ = rm.find_iter(line.as_bytes(), |m| {
+                        if m.end() <= m.start() || m.start() < last {
+                            return true;
+                        }
+                        if let Some(seg) = line.get(last..m.start()) {
+                            Self::write_field_slot(&mut self.fields, &mut cursor, seg);
+                            last = m.end();
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    Self::write_field_slot(
+                        &mut self.fields,
+                        &mut cursor,
+                        line.get(last..).unwrap_or(""),
+                    );
+                }
+            } else if !line.is_empty() {
+                for part in line.split(&fs_pat) {
+                    Self::write_field_slot(&mut self.fields, &mut cursor, part);
+                }
             }
         }
-        self.fields.truncate(n);
-        self.pinned = 0;
-    }
-
-    fn field(&self, idx: usize) -> &str {
-        self.fields.get(idx).map(String::as_str).unwrap_or("")
-    }
-
-    fn set_field(&mut self, idx: usize, val: String) {
-        if idx == 0 {
-            self.split_fields(&val);
-            return;
-        }
-        if idx >= self.fields.len() {
-            self.fields.resize(idx + 1, String::new());
-        }
-        self.fields[idx] = val;
-        let rebuilt = self.fields[1..].join(&self.ofs);
-        if self.fields.is_empty() {
-            self.fields.push(rebuilt);
-        } else {
-            self.fields[0] = rebuilt;
+        self.field_count = cursor;
+        if self.fields.len() > 4096 && cursor < 128 {
+            self.fields.truncate(128);
+            self.fields.shrink_to(128);
         }
         self.pinned &= !awk_pin("NF");
     }
 
-    fn get_var(&self, name: &str) -> String {
+    fn field_val(&self, idx: usize) -> AwkVal {
+        if idx < self.field_count {
+            self.fields[idx].clone()
+        } else {
+            AwkVal::Uninit
+        }
+    }
+
+    fn field_str(&self, idx: usize) -> Cow<'_, str> {
+        if idx < self.field_count {
+            self.fields[idx].to_awk_str()
+        } else {
+            Cow::Borrowed("")
+        }
+    }
+
+    fn set_field(&mut self, idx: usize, val: AwkVal) -> Result<(), String> {
+        if idx > MAX_AWK_FIELD_IDX {
+            return Err(format!(
+                "awk: field index {idx} exceeds maximum ({MAX_AWK_FIELD_IDX})"
+            ));
+        }
+        if idx == 0 {
+            let s = val.to_awk_str().into_owned();
+            self.split_fields(&s);
+            return Ok(());
+        }
+        if idx >= self.field_count {
+            if self.fields.len() <= idx {
+                self.fields.resize(idx + 1, AwkVal::Str(String::new()));
+            }
+            for slot in &mut self.fields[self.field_count..idx] {
+                *slot = AwkVal::Str(String::new());
+            }
+            self.field_count = idx + 1;
+        }
+        self.fields[idx] = val;
+        let rebuilt = self.fields[1..self.field_count]
+            .iter()
+            .map(|v| v.to_awk_str())
+            .collect::<Vec<_>>()
+            .join(&self.ofs);
+        if self.field_count == 0 {
+            self.fields.push(AwkVal::Str(rebuilt));
+            self.field_count = 1;
+        } else {
+            self.fields[0] = AwkVal::from_input(rebuilt);
+        }
+        self.pinned &= !awk_pin("NF");
+        Ok(())
+    }
+
+    /// POSIX `NF = n`: truncates or pads (with empty fields) the record and
+    /// rebuilds `$0` with `OFS`; `NF` then keeps tracking the field count.
+    fn set_nf(&mut self, val: &AwkVal) -> Result<(), String> {
+        let new_nf = awk_record_no_seed(val);
+        if new_nf > MAX_AWK_FIELD_IDX {
+            return Err(format!(
+                "awk: NF value {new_nf} exceeds maximum ({MAX_AWK_FIELD_IDX})"
+            ));
+        }
+        let new_count = new_nf + 1;
+        if self.fields.len() < new_count {
+            self.fields.resize(new_count, AwkVal::Str(String::new()));
+        }
+        if new_count > self.field_count {
+            for slot in &mut self.fields[self.field_count..new_count] {
+                *slot = AwkVal::Str(String::new());
+            }
+        }
+        self.field_count = new_count;
+        let rebuilt = self.fields[1..new_count]
+            .iter()
+            .map(|v| v.to_awk_str())
+            .collect::<Vec<_>>()
+            .join(&self.ofs);
+        self.fields[0] = AwkVal::from_input(rebuilt);
+        self.pinned &= !awk_pin("NF");
+        self.vars.remove("NF");
+        Ok(())
+    }
+
+    fn get_var(&self, name: &str) -> AwkVal {
         let pin = awk_pin(name);
         if pin != 0 && (self.pinned & pin) == 0 {
-            return match name { "NR" => self.nr.to_string(), "FNR" => self.fnr.to_string(), _ => self.fields.len().saturating_sub(1).to_string() };
+            let n = match name {
+                "NR" => self.nr as f64,
+                "FNR" => self.fnr as f64,
+                _ => self.field_count.saturating_sub(1) as f64,
+            };
+            return AwkVal::Num(n);
         }
-        if let Some(n) = self.num_vars.get(name) { return fmt_awk_num(*n); }
-        self.vars.get(name).cloned().unwrap_or_default()
+        match name {
+            "FS" if !self.vars.contains_key("FS") => AwkVal::Str(self.fs.clone()),
+            "OFS" if !self.vars.contains_key("OFS") => AwkVal::Str(self.ofs.clone()),
+            "SUBSEP" if !self.vars.contains_key("SUBSEP") => AwkVal::Str(self.subsep.clone()),
+            _ => self.vars.get(name).cloned().unwrap_or(AwkVal::Uninit),
+        }
     }
 
-    fn set_var(&mut self, name: String, val: String) {
-        self.num_vars.remove(&name); self.pinned |= awk_pin(&name); self.vars.insert(name, val);
+    fn set_var(&mut self, name: String, val: AwkVal) {
+        self.pinned |= awk_pin(&name);
+        if name == "FS" {
+            self.fs = val.to_awk_str().into_owned();
+        } else if name == "OFS" {
+            self.ofs = val.to_awk_str().into_owned();
+        } else if name == "SUBSEP" {
+            self.subsep = val.to_awk_str().into_owned();
+        } else if name == "NR" {
+            self.nr = awk_record_no_seed(&val);
+        } else if name == "FNR" {
+            self.fnr = awk_record_no_seed(&val);
+        }
+        self.vars.insert(name, val);
     }
 
-    fn num_get_var(&self, name: &str) -> f64 {
-        let pin = awk_pin(name);
-        if pin == 0 || (self.pinned & pin) != 0 { if let Some(n) = self.num_vars.get(name) { return *n; } }
-        self.get_var(name).trim().parse().unwrap_or(0.0)
-    }
-
-    fn num_set_var(&mut self, name: &str, v: f64) {
-        self.pinned |= awk_pin(name);
-        if let Some(slot) = self.num_vars.get_mut(name) { *slot = v; } else { self.num_vars.insert(name.to_string(), v); }
-    }
-
-    fn get_arr(&self, name: &str, key: &str) -> String {
-        if let Some(n) = self.num_arrs.get(name).and_then(|m| m.get(key)) { return fmt_awk_num(*n); }
+    fn get_arr(&self, name: &str, key: &str) -> AwkVal {
         self.arrays
             .get(name)
             .and_then(|m| m.get(key))
             .cloned()
-            .unwrap_or_default()
+            .unwrap_or(AwkVal::Uninit)
     }
 
-    fn set_arr(&mut self, name: &str, key: String, val: String) {
-        if let Some(m) = self.num_arrs.get_mut(name) { m.remove(&key); }
+    fn set_arr(&mut self, name: &str, key: String, val: AwkVal) {
         self.arrays.entry(name.to_string()).or_default().insert(key, val);
     }
 
-    fn num_get_arr(&self, name: &str, key: &str) -> f64 {
-        self.num_arrs.get(name).and_then(|m| m.get(key)).copied().unwrap_or_else(|| self.get_arr(name, key).trim().parse().unwrap_or(0.0))
+    fn match_regex(&mut self, pat: &str, hay: &str) -> Result<bool, String> {
+        let rm = self.get_or_compile_regex(pat)?;
+        Ok(rm.is_match(hay.as_bytes()).unwrap_or(false))
     }
 
-    fn num_set_arr(&mut self, name: &str, key: String, v: f64) {
-        if let Some(slot) = self.num_arrs.get_mut(name).and_then(|m| m.get_mut(&key)) { *slot = v; return; }
-        let _ = self.arrays.entry(name.to_string()).or_default().entry(key.clone()).or_default();
-        self.num_arrs.entry(name.to_string()).or_default().insert(key, v);
-    }
-
-    fn num_assign(&mut self, name: &str, idx: &Option<Vec<AwkTok>>, op: &str, rval: &str) {
-        let b = rval.trim().parse::<f64>().unwrap_or(0.0);
-        if let Some(key_toks) = idx {
-            let key = self.eval_tokens(key_toks);
-            self.num_set_arr(name, key.clone(), awk_binop(op, self.num_get_arr(name, &key), b));
-        } else if name == "FS" || name == "OFS" {
-            let s = fmt_awk_num(awk_binop(op, self.num_get_var(name), b));
-            if name == "FS" { self.fs = s.clone(); } else { self.ofs = s.clone(); }
-            self.set_var(name.to_string(), s);
-        } else { self.num_set_var(name, awk_binop(op, self.num_get_var(name), b)); }
-    }
-
-    fn match_regex(&mut self, pat: &str, hay: &str) -> bool {
-        if !self.regex_cache.contains_key(pat) {
-            let compiled = RegexMatcherBuilder::new().build(pat).ok();
-            self.regex_cache.insert(pat.to_string(), compiled);
+    fn eval_keys(&mut self, keys: &[AwkExpr], depth: usize) -> Result<String, String> {
+        if keys.len() == 1 {
+            return Ok(self.eval_expr(&keys[0], depth + 1)?.to_awk_str().into_owned());
         }
-        self.regex_cache
-            .get(pat)
-            .and_then(|opt| opt.as_ref())
-            .and_then(|rm| rm.is_match(hay.as_bytes()).ok())
-            .unwrap_or(false)
+        let mut parts = Vec::with_capacity(keys.len());
+        for k in keys {
+            parts.push(self.eval_expr(k, depth + 1)?.to_awk_str().into_owned());
+        }
+        Ok(parts.join(&self.subsep))
     }
 
-    fn eval_tokens(&mut self, toks: &[AwkTok]) -> String {
-        if toks.is_empty() {
-            return String::new();
-        }
-        // Binary logical || / &&
-        if let Some(pos) = find_top_sym(toks, "||") {
-            let l = is_truthy(&self.eval_tokens(&toks[..pos]));
-            let r = if l { true } else { is_truthy(&self.eval_tokens(&toks[pos + 1..])) };
-            return if l || r { "1" } else { "0" }.to_string();
-        }
-        if let Some(pos) = find_top_sym(toks, "&&") {
-            let l = is_truthy(&self.eval_tokens(&toks[..pos]));
-            if !l {
-                return "0".to_string();
+    fn eval_lvalue_get(&mut self, lv: &AwkLValue, depth: usize) -> Result<(AwkVal, Option<String>, Option<usize>), String> {
+        match lv {
+            AwkLValue::Var(name) => Ok((self.get_var(name), None, None)),
+            AwkLValue::Field(idx_expr) => {
+                let raw = self.eval_expr(idx_expr, depth + 1)?.as_num();
+                let idx = if raw < 0.0 || !raw.is_finite() { 0 } else { raw as usize };
+                Ok((self.field_val(idx), None, Some(idx)))
             }
-            let r = is_truthy(&self.eval_tokens(&toks[pos + 1..]));
-            return if r { "1" } else { "0" }.to_string();
-        }
-        // Regex match ~ / !~
-        for op in ["~", "!~"] {
-            if let Some(pos) = find_top_sym(toks, op) {
-                let lhs = self.eval_tokens(&toks[..pos]);
-                let pat = match toks.get(pos + 1) {
-                    Some(AwkTok::Regex(r)) => r.clone(),
-                    _ => self.eval_tokens(&toks[pos + 1..]),
-                };
-                let matched = self.match_regex(&pat, &lhs);
-                let ok = if op == "~" { matched } else { !matched };
-                return if ok { "1" } else { "0" }.to_string();
+            AwkLValue::ArrElem { arr, keys } => {
+                let key = self.eval_keys(keys, depth + 1)?;
+                let val = self.get_arr(arr, &key);
+                Ok((val, Some(key), None))
             }
         }
-        // Comparisons
-        for op in ["==", "!=", "<=", ">=", "<", ">"] {
-            if let Some(pos) = find_top_sym(toks, op) {
-                let l = self.eval_tokens(&toks[..pos]);
-                let r = self.eval_tokens(&toks[pos + 1..]);
-                let res = match (l.trim().parse::<f64>(), r.trim().parse::<f64>()) {
-                    (Ok(a), Ok(b)) => match op {
-                        "==" => a == b,
-                        "!=" => a != b,
-                        "<" => a < b,
-                        "<=" => a <= b,
-                        ">" => a > b,
-                        ">=" => a >= b,
-                        _ => false,
-                    },
-                    _ => match op {
-                        "==" => l == r,
-                        "!=" => l != r,
-                        "<" => l < r,
-                        "<=" => l <= r,
-                        ">" => l > r,
-                        ">=" => l >= r,
-                        _ => false,
-                    },
-                };
-                return if res { "1" } else { "0" }.to_string();
+    }
+
+    fn eval_lvalue_set(
+        &mut self,
+        lv: &AwkLValue,
+        key_opt: Option<String>,
+        idx_opt: Option<usize>,
+        val: AwkVal,
+    ) -> Result<(), String> {
+        match lv {
+            AwkLValue::Var(name) if name == "NF" => self.set_nf(&val)?,
+            AwkLValue::Var(name) => self.set_var(name.clone(), val),
+            AwkLValue::Field(_) => self.set_field(idx_opt.unwrap_or(0), val)?,
+            AwkLValue::ArrElem { arr, .. } => self.set_arr(arr, key_opt.unwrap_or_default(), val),
+        }
+        Ok(())
+    }
+
+    fn eval_expr(&mut self, expr: &AwkExpr, depth: usize) -> Result<AwkVal, String> {
+        if self.aborted() {
+            return Err("awk: aborted".into());
+        }
+        if depth > MAX_EVAL_DEPTH {
+            return Err("awk: expression nesting exceeds maximum depth".into());
+        }
+        match expr {
+            AwkExpr::Num(n) => Ok(AwkVal::Num(*n)),
+            AwkExpr::Str(s) => Ok(AwkVal::Str(s.clone())),
+            AwkExpr::Regex(r) => {
+                let line = self.field_str(0).into_owned();
+                let m = self.match_regex(r, &line)?;
+                Ok(AwkVal::Num(if m { 1.0 } else { 0.0 }))
+            }
+            AwkExpr::Var(name) => Ok(self.get_var(name)),
+            AwkExpr::Field(idx_expr) => {
+                let raw = self.eval_expr(idx_expr, depth + 1)?.as_num();
+                let idx = if raw < 0.0 || !raw.is_finite() { 0 } else { raw as usize };
+                Ok(self.field_val(idx))
+            }
+            AwkExpr::Index { arr, keys } => {
+                let key = self.eval_keys(keys, depth + 1)?;
+                Ok(self.get_arr(arr, &key))
+            }
+            AwkExpr::In { keys, arr } => {
+                let key = self.eval_keys(keys, depth + 1)?;
+                let has = self.arrays.get(arr).is_some_and(|m| m.contains_key(&key));
+                Ok(AwkVal::Num(if has { 1.0 } else { 0.0 }))
+            }
+            AwkExpr::Unary { op, expr } => {
+                let v = self.eval_expr(expr, depth + 1)?;
+                Ok(match op {
+                    AwkUnaryOp::Neg => AwkVal::Num(-v.as_num()),
+                    AwkUnaryOp::Pos => AwkVal::Num(v.as_num()),
+                    AwkUnaryOp::Not => AwkVal::Num(if v.is_truthy() { 0.0 } else { 1.0 }),
+                })
+            }
+            AwkExpr::PreInc { target, delta } => {
+                let (cur, key_opt, idx_opt) = self.eval_lvalue_get(target, depth + 1)?;
+                let next = AwkVal::Num(cur.as_num() + *delta);
+                self.eval_lvalue_set(target, key_opt, idx_opt, next.clone())?;
+                Ok(next)
+            }
+            AwkExpr::PostInc { target, delta } => {
+                let (cur, key_opt, idx_opt) = self.eval_lvalue_get(target, depth + 1)?;
+                let old_num = cur.as_num();
+                let next = AwkVal::Num(old_num + *delta);
+                self.eval_lvalue_set(target, key_opt, idx_opt, next)?;
+                Ok(AwkVal::Num(old_num))
+            }
+            AwkExpr::Assign { target, op, rhs } => self.eval_assign(target, *op, rhs, depth),
+            AwkExpr::Ternary { cond, then_e, else_e } => {
+                if self.eval_expr(cond, depth + 1)?.is_truthy() {
+                    self.eval_expr(then_e, depth + 1)
+                } else {
+                    self.eval_expr(else_e, depth + 1)
+                }
+            }
+            AwkExpr::BinOp { op, lhs, rhs } => self.eval_binop(*op, lhs, rhs, depth),
+            AwkExpr::Call { name, args } => self.call_builtin(name, args, depth + 1),
+            AwkExpr::Getline(gl) => {
+                self.eval_getline(gl.target.as_ref(), gl.file.as_ref(), depth + 1)
             }
         }
-        // Addition / Subtraction (skip unary leading +/- and +/- right after another operator)
-        if let Some(pos) = find_top_add_sub_rev(toks) {
-            let a = self.eval_tokens(&toks[..pos]).trim().parse::<f64>().unwrap_or(0.0);
-            let b = self.eval_tokens(&toks[pos + 1..]).trim().parse::<f64>().unwrap_or(0.0);
-            let v = if matches!(&toks[pos], AwkTok::Sym(s) if s == "+") { a + b } else { a - b };
-            return fmt_awk_num(v);
-        }
-        // Mul / Div / Mod
-        if let Some(pos) = find_top_sym_rev(toks, &["*", "/", "%"]) {
-            let a = self.eval_tokens(&toks[..pos]).trim().parse::<f64>().unwrap_or(0.0);
-            let b = self.eval_tokens(&toks[pos + 1..]).trim().parse::<f64>().unwrap_or(0.0);
-            let op = match &toks[pos] {
-                AwkTok::Sym(s) => s.as_str(),
-                _ => "*",
-            };
+    }
+
+    #[inline(never)]
+    fn eval_assign(
+        &mut self,
+        target: &AwkLValue,
+        op: AwkAssignOp,
+        rhs: &AwkExpr,
+        depth: usize,
+    ) -> Result<AwkVal, String> {
+        if op == AwkAssignOp::Assign {
+            let rval = self.eval_expr(rhs, depth + 1)?;
+            let (_, key_opt, idx_opt) = self.eval_lvalue_get(target, depth + 1)?;
+            self.eval_lvalue_set(target, key_opt, idx_opt, rval.clone())?;
+            Ok(rval)
+        } else {
+            let (cur, key_opt, idx_opt) = self.eval_lvalue_get(target, depth + 1)?;
+            let rval = self.eval_expr(rhs, depth + 1)?;
+            let a = cur.as_num();
+            let b = rval.as_num();
             let v = match op {
-                "*" => a * b,
-                "/" => if b != 0.0 { a / b } else { 0.0 },
-                "%" if b != 0.0 => a % b,
-                _ => 0.0,
+                AwkAssignOp::Add => a + b,
+                AwkAssignOp::Sub => a - b,
+                AwkAssignOp::Mul => a * b,
+                AwkAssignOp::Div => {
+                    if b == 0.0 {
+                        return Err("awk: division by zero".into());
+                    }
+                    a / b
+                }
+                AwkAssignOp::Mod => {
+                    if b == 0.0 {
+                        return Err("awk: modulo by zero".into());
+                    }
+                    a % b
+                }
+                AwkAssignOp::Pow => a.powf(b),
+                AwkAssignOp::Assign => unreachable!(),
             };
-            return fmt_awk_num(v);
+            let nv = AwkVal::Num(v);
+            self.eval_lvalue_set(target, key_opt, idx_opt, nv.clone())?;
+            Ok(nv)
         }
-
-        // Unary ! or -
-        if let Some(AwkTok::Sym(s)) = toks.first() {
-            if s == "!" {
-                return if is_truthy(&self.eval_tokens(&toks[1..])) { "0" } else { "1" }.to_string();
-            }
-            if s == "-" && toks.len() > 1 {
-                let n = self.eval_tokens(&toks[1..]).trim().parse::<f64>().unwrap_or(0.0);
-                return fmt_awk_num(-n);
-            }
-        }
-
-        // Parenthesized expression (only if outermost parens match the entire slice)
-        if matches!(toks.first(), Some(AwkTok::Sym(s)) if s == "(")
-            && matching_close(toks, 0, "(", ")") == Some(toks.len() - 1)
-        {
-            return self.eval_tokens(&toks[1..toks.len() - 1]);
-        }
-
-        // Dynamic field $(expr)
-        if matches!(toks.first(), Some(AwkTok::Sym(s)) if s == "$") {
-            if matches!(toks.get(1), Some(AwkTok::Sym(s)) if s == "(")
-                && matching_close(toks, 1, "(", ")") == Some(toks.len() - 1)
-            {
-                let idx_val = self
-                    .eval_tokens(&toks[2..toks.len() - 1])
-                    .trim()
-                    .parse::<usize>()
-                    .unwrap_or(0);
-                return self.field(idx_val).to_string();
-            }
-            if toks.len() == 2 {
-                let idx_val = self.eval_tokens(&toks[1..2]).trim().parse::<usize>().unwrap_or(0);
-                return self.field(idx_val).to_string();
-            }
-        }
-
-        // Built-in functions / array indexing
-        if toks.len() >= 3 {
-            if let (AwkTok::Ident(fn_name), Some(AwkTok::Sym(op)), Some(AwkTok::Sym(cl))) =
-                (&toks[0], toks.get(1), toks.last())
-            {
-                if op == "(" && cl == ")" && matching_close(toks, 1, "(", ")") == Some(toks.len() - 1) {
-                    let arg_groups = split_top_commas(&toks[2..toks.len() - 1]);
-                    return self.call_builtin(fn_name, &arg_groups);
-                }
-                if op == "[" && cl == "]" && matching_close(toks, 1, "[", "]") == Some(toks.len() - 1) {
-                    let key = self.eval_tokens(&toks[2..toks.len() - 1]);
-                    return self.get_arr(fn_name, &key);
-                }
-            }
-        }
-
-        if toks.len() == 1 {
-            return match &toks[0] {
-                AwkTok::Str(s) => s.clone(),
-                AwkTok::Num(n) => fmt_awk_num(*n),
-                AwkTok::Regex(r) => {
-                    let line = self.field(0).to_string();
-                    let m = self.match_regex(r, &line);
-                    if m { "1" } else { "0" }.to_string()
-                }
-                AwkTok::Ident(id) => self.get_var(id),
-                AwkTok::Field(inner) => {
-                    let idx_val = self
-                        .eval_tokens(std::slice::from_ref(inner.as_ref()))
-                        .trim()
-                        .parse::<usize>()
-                        .unwrap_or(0);
-                    self.field(idx_val).to_string()
-                }
-                AwkTok::Sym(_) | AwkTok::Newline => String::new(),
-            };
-        }
-
-        // Adjacent concatenation of primary expressions
-        let mut concat = String::new();
-        let mut idx = 0;
-        while idx < toks.len() {
-            if matches!(toks.get(idx), Some(AwkTok::Sym(s)) if s == "(") {
-                if let Some(end) = matching_close(toks, idx, "(", ")") {
-                    concat.push_str(&self.eval_tokens(&toks[idx + 1..end]));
-                    idx = end + 1;
-                    continue;
-                }
-            }
-            if matches!(toks.get(idx), Some(AwkTok::Sym(s)) if s == "$") {
-                if matches!(toks.get(idx + 1), Some(AwkTok::Sym(s)) if s == "(") {
-                    if let Some(end) = matching_close(toks, idx + 1, "(", ")") {
-                        let f_idx = self
-                            .eval_tokens(&toks[idx + 2..end])
-                            .trim()
-                            .parse::<usize>()
-                            .unwrap_or(0);
-                        concat.push_str(self.field(f_idx));
-                        idx = end + 1;
-                        continue;
-                    }
-                } else if idx + 1 < toks.len() {
-                    let f_idx = self
-                        .eval_tokens(&toks[idx + 1..idx + 2])
-                        .trim()
-                        .parse::<usize>()
-                        .unwrap_or(0);
-                    concat.push_str(self.field(f_idx));
-                    idx += 2;
-                    continue;
-                }
-            }
-            if let Some(AwkTok::Ident(name)) = toks.get(idx) {
-                if matches!(toks.get(idx + 1), Some(AwkTok::Sym(s)) if s == "(") {
-                    if let Some(end) = matching_close(toks, idx + 1, "(", ")") {
-                        let arg_groups = split_top_commas(&toks[idx + 2..end]);
-                        concat.push_str(&self.call_builtin(name, &arg_groups));
-                        idx = end + 1;
-                        continue;
-                    }
-                }
-                if matches!(toks.get(idx + 1), Some(AwkTok::Sym(s)) if s == "[") {
-                    if let Some(end) = matching_close(toks, idx + 1, "[", "]") {
-                        let k = self.eval_tokens(&toks[idx + 2..end]);
-                        concat.push_str(&self.get_arr(name, &k));
-                        idx = end + 1;
-                        continue;
-                    }
-                }
-            }
-            concat.push_str(&self.eval_tokens(&toks[idx..idx + 1]));
-            idx += 1;
-        }
-        concat
     }
 
-    fn call_builtin(&mut self, name: &str, args: &[Vec<AwkTok>]) -> String {
+    #[inline(never)]
+    fn eval_binop(
+        &mut self,
+        op: AwkBinOp,
+        lhs: &AwkExpr,
+        rhs: &AwkExpr,
+        depth: usize,
+    ) -> Result<AwkVal, String> {
+        match op {
+            AwkBinOp::Or => {
+                if self.eval_expr(lhs, depth + 1)?.is_truthy() {
+                    Ok(AwkVal::Num(1.0))
+                } else {
+                    Ok(AwkVal::Num(if self.eval_expr(rhs, depth + 1)?.is_truthy() {
+                        1.0
+                    } else {
+                        0.0
+                    }))
+                }
+            }
+            AwkBinOp::And => {
+                if !self.eval_expr(lhs, depth + 1)?.is_truthy() {
+                    Ok(AwkVal::Num(0.0))
+                } else {
+                    Ok(AwkVal::Num(if self.eval_expr(rhs, depth + 1)?.is_truthy() {
+                        1.0
+                    } else {
+                        0.0
+                    }))
+                }
+            }
+            AwkBinOp::Match | AwkBinOp::NotMatch => {
+                let lv = self.eval_expr(lhs, depth + 1)?.to_awk_str().into_owned();
+                let pat = match rhs {
+                    AwkExpr::Regex(r) => r.clone(),
+                    _ => self.eval_expr(rhs, depth + 1)?.to_awk_str().into_owned(),
+                };
+                let matched = self.match_regex(&pat, &lv)?;
+                let ok = if op == AwkBinOp::Match { matched } else { !matched };
+                Ok(AwkVal::Num(if ok { 1.0 } else { 0.0 }))
+            }
+            AwkBinOp::Concat => {
+                let l = self.eval_expr(lhs, depth + 1)?.to_awk_str().into_owned();
+                let r = self.eval_expr(rhs, depth + 1)?.to_awk_str().into_owned();
+                Ok(AwkVal::Str(format!("{l}{r}")))
+            }
+            AwkBinOp::Lt | AwkBinOp::Le | AwkBinOp::Eq | AwkBinOp::Ne | AwkBinOp::Ge | AwkBinOp::Gt => {
+                let l = self.eval_expr(lhs, depth + 1)?;
+                let r = self.eval_expr(rhs, depth + 1)?;
+                let ord = awk_cmp(&l, &r);
+                let res = match op {
+                    AwkBinOp::Lt => ord == std::cmp::Ordering::Less,
+                    AwkBinOp::Le => ord != std::cmp::Ordering::Greater,
+                    AwkBinOp::Eq => ord == std::cmp::Ordering::Equal,
+                    AwkBinOp::Ne => ord != std::cmp::Ordering::Equal,
+                    AwkBinOp::Ge => ord != std::cmp::Ordering::Less,
+                    AwkBinOp::Gt => ord == std::cmp::Ordering::Greater,
+                    _ => false,
+                };
+                Ok(AwkVal::Num(if res { 1.0 } else { 0.0 }))
+            }
+            AwkBinOp::Add | AwkBinOp::Sub | AwkBinOp::Mul | AwkBinOp::Div | AwkBinOp::Mod | AwkBinOp::Pow => {
+                let a = self.eval_expr(lhs, depth + 1)?.as_num();
+                let b = self.eval_expr(rhs, depth + 1)?.as_num();
+                let v = match op {
+                    AwkBinOp::Add => a + b,
+                    AwkBinOp::Sub => a - b,
+                    AwkBinOp::Mul => a * b,
+                    AwkBinOp::Div => {
+                        if b == 0.0 {
+                            return Err("awk: division by zero".into());
+                        }
+                        a / b
+                    }
+                    AwkBinOp::Mod => {
+                        if b == 0.0 {
+                            return Err("awk: modulo by zero".into());
+                        }
+                        a % b
+                    }
+                    AwkBinOp::Pow => a.powf(b),
+                    _ => unreachable!(),
+                };
+                Ok(AwkVal::Num(v))
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn call_builtin_io(
+        &mut self,
+        name: &str,
+        args: &[AwkExpr],
+        depth: usize,
+    ) -> Result<AwkVal, String> {
+        match name {
+            "close" => {
+                let Some(arg) = args.first() else {
+                    return Err("awk: close requires a file name argument".into());
+                };
+                let stream = self.eval_expr(arg, depth + 1)?.to_awk_str().into_owned();
+                Ok(AwkVal::Num(f64::from(self.close_stream(&stream))))
+            }
+            "fflush" => {
+                let stream = match args.first() {
+                    Some(arg) => Some(self.eval_expr(arg, depth + 1)?.to_awk_str().into_owned()),
+                    None => None,
+                };
+                let status = self.flush_streams(stream.as_deref());
+                Ok(AwkVal::Num(f64::from(status)))
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn call_builtin(&mut self, name: &str, args: &[AwkExpr], depth: usize) -> Result<AwkVal, String> {
+        if matches!(name, "close" | "fflush") {
+            return self.call_builtin_io(name, args, depth);
+        }
+        self.call_builtin_std(name, args, depth)
+    }
+
+    #[inline(never)]
+    fn call_builtin_std(&mut self, name: &str, args: &[AwkExpr], depth: usize) -> Result<AwkVal, String> {
         match name {
             "length" => {
-                let s = args.first().map(|a| self.eval_tokens(a)).unwrap_or_else(|| self.field(0).to_string());
-                s.chars().count().to_string()
+                if let Some(AwkExpr::Var(arr_name)) = args.first() {
+                    if args.len() == 1 && self.arrays.contains_key(arr_name) {
+                        return Ok(AwkVal::Num(self.arrays[arr_name].len() as f64));
+                    }
+                }
+                let s = if let Some(arg) = args.first() {
+                    self.eval_expr(arg, depth + 1)?.to_awk_str().into_owned()
+                } else {
+                    self.field_str(0).into_owned()
+                };
+                Ok(AwkVal::Num(s.chars().count() as f64))
             }
-            "tolower" => args.first().map(|a| self.eval_tokens(a).to_lowercase()).unwrap_or_default(),
-            "toupper" => args.first().map(|a| self.eval_tokens(a).to_uppercase()).unwrap_or_default(),
+            "tolower" => {
+                let s = match args.first() {
+                    Some(a) => self.eval_expr(a, depth + 1)?.to_awk_str().to_lowercase(),
+                    None => self.field_str(0).to_lowercase(),
+                };
+                Ok(AwkVal::Str(s))
+            }
+            "toupper" => {
+                let s = match args.first() {
+                    Some(a) => self.eval_expr(a, depth + 1)?.to_awk_str().to_uppercase(),
+                    None => self.field_str(0).to_uppercase(),
+                };
+                Ok(AwkVal::Str(s))
+            }
             "int" => {
-                let v = args.first().map(|a| self.eval_tokens(a)).unwrap_or_default();
-                (v.trim().parse::<f64>().unwrap_or(0.0) as i64).to_string()
+                let v = match args.first() {
+                    Some(a) => self.eval_expr(a, depth + 1)?.as_num().trunc(),
+                    None => 0.0,
+                };
+                Ok(AwkVal::Num(v))
+            }
+            "sprintf" => {
+                let Some(fmt_e) = args.first() else {
+                    return Err("awk: sprintf requires a format string".into());
+                };
+                let fmt = self.eval_expr(fmt_e, depth + 1)?.to_awk_str().into_owned();
+                let mut vals = Vec::with_capacity(args.len().saturating_sub(1));
+                for a in &args[1..] {
+                    vals.push(self.eval_expr(a, depth + 1)?.to_awk_str().into_owned());
+                }
+                Ok(AwkVal::Str(format_printf_inner(&fmt, &vals, false, false)))
             }
             "substr" => {
-                let s = args.first().map(|a| self.eval_tokens(a)).unwrap_or_default();
-                let raw_start = args
-                    .get(1)
-                    .and_then(|a| self.eval_tokens(a).trim().parse::<f64>().ok())
-                    .unwrap_or(1.0) as isize;
+                if args.len() < 2 {
+                    return Err("awk: substr requires at least 2 arguments".into());
+                }
+                let s = self.eval_expr(&args[0], depth + 1)?.to_awk_str().into_owned();
+                let raw_start = self.eval_expr(&args[1], depth + 1)?.as_num() as isize;
                 let start = raw_start.max(1) as usize - 1;
-                let len = args
-                    .get(2)
-                    .and_then(|a| self.eval_tokens(a).trim().parse::<f64>().ok())
-                    .map(|v| (v as isize).max(0) as usize);
+                let len = if let Some(le) = args.get(2) {
+                    Some((self.eval_expr(le, depth + 1)?.as_num() as isize).max(0) as usize)
+                } else {
+                    None
+                };
                 let chars: Vec<char> = s.chars().collect();
-                if start >= chars.len() {
+                let sub = if start >= chars.len() {
                     String::new()
                 } else if let Some(l) = len {
                     let end = start.saturating_add(l).min(chars.len());
                     chars[start..end].iter().collect()
                 } else {
                     chars[start..].iter().collect()
-                }
+                };
+                Ok(AwkVal::Str(sub))
             }
             "index" => {
-                let hay = args.first().map(|a| self.eval_tokens(a)).unwrap_or_default();
-                let needle = args.get(1).map(|a| self.eval_tokens(a)).unwrap_or_default();
-                hay.find(&needle).map(|b| hay[..b].chars().count() + 1).unwrap_or(0).to_string()
+                if args.len() < 2 {
+                    return Err("awk: index requires 2 arguments".into());
+                }
+                let hay = self.eval_expr(&args[0], depth + 1)?.to_awk_str().into_owned();
+                let needle = self.eval_expr(&args[1], depth + 1)?.to_awk_str().into_owned();
+                let pos = hay
+                    .find(&needle)
+                    .map(|b| hay[..b].chars().count() + 1)
+                    .unwrap_or(0);
+                Ok(AwkVal::Num(pos as f64))
             }
             "match" => {
-                self.num_vars.remove("RSTART"); self.num_vars.remove("RLENGTH");
-                let hay = args.first().map(|a| self.eval_tokens(a)).unwrap_or_default();
-                let pat = match args.get(1).and_then(|a| a.first()) {
-                    Some(AwkTok::Regex(r)) => r.clone(),
-                    _ => args.get(1).map(|a| self.eval_tokens(a)).unwrap_or_default(),
+                if args.len() < 2 {
+                    return Err("awk: match requires 2 arguments".into());
+                }
+                let hay = self.eval_expr(&args[0], depth + 1)?.to_awk_str().into_owned();
+                let pat = match &args[1] {
+                    AwkExpr::Regex(r) => r.clone(),
+                    other => self.eval_expr(other, depth + 1)?.to_awk_str().into_owned(),
                 };
-                if let Ok(rm) = RegexMatcherBuilder::new().build(&pat) {
+                if let Ok(rm) = self.get_or_compile_regex(&pat) {
                     if let Ok(Some(m)) = rm.find(hay.as_bytes()) {
                         if hay.is_char_boundary(m.start()) && hay.is_char_boundary(m.end()) {
                             let rstart = hay[..m.start()].chars().count() + 1;
                             let rlen = hay[m.start()..m.end()].chars().count();
-                            self.vars.insert("RSTART".into(), rstart.to_string());
-                            self.vars.insert("RLENGTH".into(), rlen.to_string());
-                            return rstart.to_string();
+                            self.vars.insert("RSTART".into(), AwkVal::Num(rstart as f64));
+                            self.vars.insert("RLENGTH".into(), AwkVal::Num(rlen as f64));
+                            return Ok(AwkVal::Num(rstart as f64));
                         }
                     }
                 }
-                self.vars.insert("RSTART".into(), "0".into());
-                self.vars.insert("RLENGTH".into(), "-1".into());
-                "0".to_string()
+                self.vars.insert("RSTART".into(), AwkVal::Num(0.0));
+                self.vars.insert("RLENGTH".into(), AwkVal::Num(-1.0));
+                Ok(AwkVal::Num(0.0))
             }
             "split" => {
-                let s = args.first().map(|a| self.eval_tokens(a)).unwrap_or_default();
-                let arr_name = match args.get(1).and_then(|a| a.first()) {
-                    Some(AwkTok::Ident(n)) => n.clone(),
-                    _ => return "0".to_string(),
+                if args.len() < 2 {
+                    return Err("awk: split requires at least 2 arguments".into());
+                }
+                let s = self.eval_expr(&args[0], depth + 1)?.to_awk_str().into_owned();
+                let AwkExpr::Var(arr_name) = &args[1] else {
+                    return Err("awk: split second argument must be an array".into());
                 };
-                let (sep, force_regex) = match args.get(2).map(|v| v.as_slice()) {
-                    Some([AwkTok::Regex(r)]) => (r.clone(), true),
-                    Some(toks) => (self.eval_tokens(toks), false),
+                let (sep, force_regex) = match args.get(2) {
+                    Some(AwkExpr::Regex(r)) => (r.clone(), true),
+                    Some(other) => (self.eval_expr(other, depth + 1)?.to_awk_str().into_owned(), false),
                     None => (self.fs.clone(), false),
                 };
                 let parts: Vec<String> = if s.is_empty() {
@@ -2407,16 +5071,19 @@ impl AwkVm {
                 } else if !force_regex && sep.chars().count() == 1 {
                     let delim = sep.chars().next().unwrap();
                     s.split(delim).map(|x| x.to_string()).collect()
-                } else if let Ok(rm) = RegexMatcherBuilder::new().build(&sep) {
+                } else if let Ok(rm) = self.get_or_compile_regex(&sep) {
                     let mut list = Vec::new();
                     let mut last = 0usize;
                     let _ = rm.find_iter(s.as_bytes(), |m| {
-                        if m.start() >= last && m.end() > m.start() {
-                            if let Some(seg) = s.get(last..m.start()) {
-                                list.push(seg.to_string());
-                                last = m.end();
-                                return true;
-                            }
+                        // Zero-length matches (`/ */` between letters) separate
+                        // nothing: skip them instead of ending the scan early.
+                        if m.end() <= m.start() || m.start() < last {
+                            return true;
+                        }
+                        if let Some(seg) = s.get(last..m.start()) {
+                            list.push(seg.to_string());
+                            last = m.end();
+                            return true;
                         }
                         false
                     });
@@ -2426,22 +5093,23 @@ impl AwkVm {
                     s.split(&sep).map(|x| x.to_string()).collect()
                 };
                 let count = parts.len();
-                self.num_arrs.remove(&arr_name);
-                let map = self.arrays.entry(arr_name).or_default();
+                let map = self.arrays.entry(arr_name.clone()).or_default();
                 map.clear();
                 for (idx, part) in parts.into_iter().enumerate() {
-                    map.insert((idx + 1).to_string(), part);
+                    map.insert((idx + 1).to_string(), AwkVal::from_input(part));
                 }
-                count.to_string()
+                Ok(AwkVal::Num(count as f64))
             }
             "gsub" | "sub" => {
+                if args.len() < 2 {
+                    return Err(format!("awk: {name} requires at least 2 arguments"));
+                }
                 let global = name == "gsub";
-                let pat = match args.first().and_then(|a| a.first()) {
-                    Some(AwkTok::Regex(r)) => r.clone(),
-                    _ => args.first().map(|a| self.eval_tokens(a)).unwrap_or_default(),
+                let pat = match &args[0] {
+                    AwkExpr::Regex(r) => r.clone(),
+                    other => self.eval_expr(other, depth + 1)?.to_awk_str().into_owned(),
                 };
-                let repl = args.get(1).map(|a| self.eval_tokens(a)).unwrap_or_default();
-                let target_tok = args.get(2);
+                let repl = self.eval_expr(&args[1], depth + 1)?.to_awk_str().into_owned();
 
                 enum SubTarget {
                     WholeLine,
@@ -2451,53 +5119,34 @@ impl AwkVm {
                     None,
                 }
 
-                let (orig, target_dest) = match target_tok {
-                    None => (self.field(0).to_string(), SubTarget::WholeLine),
-                    Some(t)
-                        if t.len() >= 4
-                            && matches!(t.first(), Some(AwkTok::Ident(_)))
-                            && matches!(t.get(1), Some(AwkTok::Sym(s)) if s == "[")
-                            && matching_close(t, 1, "[", "]") == Some(t.len() - 1) =>
-                    {
-                        let AwkTok::Ident(arr) = &t[0] else { unreachable!() };
-                        let key = self.eval_tokens(&t[2..t.len() - 1]);
-                        let orig = self.get_arr(arr, &key);
+                let (orig, target_dest) = match args.get(2) {
+                    None => (self.field_str(0).into_owned(), SubTarget::WholeLine),
+                    Some(AwkExpr::Var(v)) => {
+                        (self.get_var(v).to_awk_str().into_owned(), SubTarget::Var(v.clone()))
+                    }
+                    Some(AwkExpr::Index { arr, keys }) => {
+                        let key = self.eval_keys(keys, depth + 1)?;
+                        let orig = self.get_arr(arr, &key).to_awk_str().into_owned();
                         (orig, SubTarget::Arr(arr.clone(), key))
                     }
-                    Some(t) if t.len() == 1 && matches!(&t[0], AwkTok::Ident(_)) => {
-                        let AwkTok::Ident(v) = &t[0] else { unreachable!() };
-                        (self.get_var(v), SubTarget::Var(v.clone()))
+                    Some(AwkExpr::Field(idx_e)) => {
+                        let raw = self.eval_expr(idx_e, depth + 1)?.as_num();
+                        let idx = if raw < 0.0 || !raw.is_finite() { 0 } else { raw as usize };
+                        (self.field_str(idx).into_owned(), SubTarget::Field(idx))
                     }
-                    Some(t) if t.len() == 1 && matches!(&t[0], AwkTok::Field(_)) => {
-                        let AwkTok::Field(inner) = &t[0] else { unreachable!() };
-                        let idx = self
-                            .eval_tokens(std::slice::from_ref(inner.as_ref()))
-                            .trim()
-                            .parse::<usize>()
-                            .unwrap_or(0);
-                        (self.field(idx).to_string(), SubTarget::Field(idx))
+                    Some(other) => {
+                        (self.eval_expr(other, depth + 1)?.to_awk_str().into_owned(), SubTarget::None)
                     }
-                    Some(t)
-                        if matches!(t.first(), Some(AwkTok::Sym(s)) if s == "$")
-                            && matches!(t.get(1), Some(AwkTok::Sym(s)) if s == "(")
-                            && matching_close(t, 1, "(", ")") == Some(t.len() - 1) =>
-                    {
-                        let idx = self
-                            .eval_tokens(&t[2..t.len() - 1])
-                            .trim()
-                            .parse::<usize>()
-                            .unwrap_or(0);
-                        (self.field(idx).to_string(), SubTarget::Field(idx))
-                    }
-                    Some(t) => (self.eval_tokens(t), SubTarget::None),
                 };
 
                 let mut count = 0usize;
                 let mut res = String::new();
-                if let Ok(rm) = RegexMatcherBuilder::new().build(&pat) {
+                if let Ok(rm) = self.get_or_compile_regex(&pat) {
                     let mut last = 0usize;
                     let _ = rm.find_iter(orig.as_bytes(), |m| {
-                        let (Some(prefix), Some(matched)) = (orig.get(last..m.start()), orig.get(m.start()..m.end())) else {
+                        let (Some(prefix), Some(matched)) =
+                            (orig.get(last..m.start()), orig.get(m.start()..m.end()))
+                        else {
                             return false;
                         };
                         res.push_str(prefix);
@@ -2512,85 +5161,44 @@ impl AwkVm {
                 }
                 match target_dest {
                     SubTarget::WholeLine => self.split_fields(&res),
-                    SubTarget::Var(v) => {
-                        self.set_var(v, res);
-                    }
-                    SubTarget::Arr(arr, key) => {
-                        self.set_arr(&arr, key, res);
-                    }
-                    SubTarget::Field(idx) => {
-                        self.set_field(idx, res);
-                    }
+                    SubTarget::Var(v) if v == "NF" => self.set_nf(&AwkVal::from_input(res))?,
+                    SubTarget::Var(v) => self.set_var(v, AwkVal::from_input(res)),
+                    SubTarget::Arr(arr, key) => self.set_arr(&arr, key, AwkVal::from_input(res)),
+                    SubTarget::Field(idx) => self.set_field(idx, AwkVal::from_input(res))?,
                     SubTarget::None => {}
                 }
-                count.to_string()
+                Ok(AwkVal::Num(count as f64))
             }
-            _ => String::new(),
+            _ => Err(format!("awk: unsupported function '{name}'")),
         }
     }
 
-    fn exec_block(&mut self, stmts: &[AwkStmt]) {
+    fn exec_block(&mut self, stmts: &[AwkStmt], depth: usize) -> Result<(), String> {
+        if depth > MAX_EVAL_DEPTH {
+            return Err("awk: statement nesting exceeds maximum depth".into());
+        }
         for stmt in stmts {
-            if self.next_flag || self.exit_code.is_some() || self.break_flag || self.continue_flag {
+            if self.next_flag
+                || self.exit_code.is_some()
+                || self.break_flag
+                || self.continue_flag
+                || self.aborted()
+            {
                 break;
             }
             match stmt {
-                AwkStmt::Print(exprs) => {
-                    if exprs.is_empty() {
-                        let f0 = self.field(0).to_string();
-                        self.out.push_str(&f0);
-                        self.out.push('\n');
-                    } else {
-                        let vals: Vec<String> = exprs.iter().map(|e| self.eval_tokens(e)).collect();
-                        self.out.push_str(&vals.join(&self.ofs));
-                        self.out.push('\n');
-                    }
+                AwkStmt::Noop => {}
+                AwkStmt::Print(exprs, redirect) => {
+                    self.exec_output(exprs, redirect.as_deref(), false)?;
                 }
-                AwkStmt::Printf(exprs) => {
-                    if !exprs.is_empty() {
-                        let fmt = self.eval_tokens(&exprs[0]);
-                        let vals: Vec<String> = exprs[1..].iter().map(|e| self.eval_tokens(e)).collect();
-                        self.out.push_str(&format_printf_inner(&fmt, &vals, false));
-                    }
-                }
-                AwkStmt::Assign { name, idx, op, rhs } => {
-                    let rval = self.eval_tokens(rhs);
-                    if op != "=" {
-                        self.num_assign(name, idx, op, &rval);
-                    } else if let Some(key_toks) = idx {
-                        let key = self.eval_tokens(key_toks);
-                        let new_val = apply_assign_op(&self.get_arr(name, &key), op, &rval);
-                        self.set_arr(name, key, new_val);
-                    } else {
-                        let cur = self.get_var(name);
-                        let new_val = apply_assign_op(&cur, op, &rval);
-                        if name == "FS" {
-                            self.fs = new_val.clone();
-                        } else if name == "OFS" {
-                            self.ofs = new_val.clone();
-                        }
-                        self.set_var(name.clone(), new_val);
-                    }
-                }
-                AwkStmt::AssignField { idx_toks, op, rhs } => {
-                    let f_idx = self.eval_tokens(idx_toks).trim().parse::<usize>().unwrap_or(0);
-                    let rval = self.eval_tokens(rhs);
-                    let new_val = apply_assign_op(self.field(f_idx), op, &rval);
-                    self.set_field(f_idx, new_val);
-                }
-                AwkStmt::Inc { name, idx, delta } => {
-                    if let Some(key_toks) = idx {
-                        let key = self.eval_tokens(key_toks);
-                        self.num_set_arr(name, key.clone(), self.num_get_arr(name, &key) + *delta);
-                    } else {
-                        self.num_set_var(name, self.num_get_var(name) + *delta);
-                    }
+                AwkStmt::Printf(exprs, redirect) => {
+                    self.exec_output(exprs, redirect.as_deref(), true)?;
                 }
                 AwkStmt::If { cond, then_b, else_b } => {
-                    if is_truthy(&self.eval_tokens(cond)) {
-                        self.exec_block(then_b);
+                    if self.eval_expr(cond, 0)?.is_truthy() {
+                        self.exec_block(then_b, depth + 1)?;
                     } else {
-                        self.exec_block(else_b);
+                        self.exec_block(else_b, depth + 1)?;
                     }
                 }
                 AwkStmt::ForIn { var, arr, body } => {
@@ -2601,8 +5209,11 @@ impl AwkVm {
                         .unwrap_or_default();
                     keys.sort();
                     for k in keys {
-                        self.set_var(var.clone(), k);
-                        self.exec_block(body);
+                        if self.aborted() {
+                            break;
+                        }
+                        self.set_var(var.clone(), AwkVal::from_input(k));
+                        self.exec_block(body, depth + 1)?;
                         if self.break_flag {
                             self.break_flag = false;
                             break;
@@ -2610,24 +5221,26 @@ impl AwkVm {
                         if self.continue_flag {
                             self.continue_flag = false;
                         }
-                        if self.next_flag || self.exit_code.is_some() {
+                        if self.next_flag || self.exit_code.is_some() || self.aborted() {
                             break;
                         }
                     }
                 }
                 AwkStmt::ForC { init, cond, step, body } => {
                     if let Some(init_stmt) = init {
-                        self.exec_block(std::slice::from_ref(init_stmt.as_ref()));
+                        self.exec_block(std::slice::from_ref(init_stmt.as_ref()), depth + 1)?;
                     }
                     let mut guard = 0usize;
-                    while guard < 1_000_000 {
-                        if self.next_flag || self.exit_code.is_some() {
+                    while guard < 100_000_000 {
+                        if self.next_flag || self.exit_code.is_some() || self.aborted() {
                             break;
                         }
-                        if !cond.is_empty() && !is_truthy(&self.eval_tokens(cond)) {
-                            break;
+                        if let Some(c) = cond {
+                            if !self.eval_expr(c, 0)?.is_truthy() {
+                                break;
+                            }
                         }
-                        self.exec_block(body);
+                        self.exec_block(body, depth + 1)?;
                         if self.break_flag {
                             self.break_flag = false;
                             break;
@@ -2635,25 +5248,28 @@ impl AwkVm {
                         if self.continue_flag {
                             self.continue_flag = false;
                         }
-                        if self.next_flag || self.exit_code.is_some() {
+                        if self.next_flag || self.exit_code.is_some() || self.aborted() {
                             break;
                         }
                         if let Some(step_stmt) = step {
-                            self.exec_block(std::slice::from_ref(step_stmt.as_ref()));
+                            self.exec_block(std::slice::from_ref(step_stmt.as_ref()), depth + 1)?;
                         }
                         guard += 1;
+                    }
+                    if guard >= 100_000_000 && !self.aborted() {
+                        return Err("awk: loop iteration limit exceeded".into());
                     }
                 }
                 AwkStmt::While { cond, body } => {
                     let mut guard = 0usize;
-                    while guard < 1_000_000 {
-                        if self.next_flag || self.exit_code.is_some() {
+                    while guard < 100_000_000 {
+                        if self.next_flag || self.exit_code.is_some() || self.aborted() {
                             break;
                         }
-                        if !is_truthy(&self.eval_tokens(cond)) {
+                        if !self.eval_expr(cond, 0)?.is_truthy() {
                             break;
                         }
-                        self.exec_block(body);
+                        self.exec_block(body, depth + 1)?;
                         if self.break_flag {
                             self.break_flag = false;
                             break;
@@ -2663,76 +5279,64 @@ impl AwkVm {
                         }
                         guard += 1;
                     }
+                    if guard >= 100_000_000 && !self.aborted() {
+                        return Err("awk: loop iteration limit exceeded".into());
+                    }
                 }
-                AwkStmt::Delete { arr, idx } => {
-                    if let Some(key_toks) = idx {
-                        let key = self.eval_tokens(key_toks);
+                AwkStmt::Delete { arr, keys } => {
+                    if let Some(key_exprs) = keys {
+                        let key = self.eval_keys(key_exprs, 0)?;
                         if let Some(m) = self.arrays.get_mut(arr) {
                             m.remove(&key);
                         }
-                        if let Some(m) = self.num_arrs.get_mut(arr) { m.remove(&key); }
                     } else {
                         self.arrays.remove(arr);
-                        self.num_arrs.remove(arr);
                     }
                 }
                 AwkStmt::Break => self.break_flag = true,
                 AwkStmt::Continue => self.continue_flag = true,
                 AwkStmt::Next => self.next_flag = true,
-                AwkStmt::Exit(code_toks) => {
-                    let c = code_toks
-                        .as_ref()
-                        .map(|t| self.eval_tokens(t).trim().parse::<f64>().unwrap_or(0.0) as i32)
-                        .unwrap_or(0);
+                AwkStmt::Exit(code_expr) => {
+                    let c = match code_expr {
+                        Some(e) => self.eval_expr(e, 0)?.as_num() as i32,
+                        None => 0,
+                    };
                     self.exit_code = Some(c);
                 }
-                AwkStmt::ExprStmt(toks) => {
-                    let _ = self.eval_tokens(toks);
+                AwkStmt::ExprStmt(expr) => {
+                    let _ = self.eval_expr(expr, 0)?;
                 }
             }
         }
+        Ok(())
     }
 }
 
-fn awk_pin(name: &str) -> u8 { match name { "NF" => 1, "NR" => 2, "FNR" => 4, _ => 0 } }
+fn awk_pin(name: &str) -> u8 {
+    match name {
+        "NF" => 1,
+        "NR" => 2,
+        "FNR" => 4,
+        _ => 0,
+    }
+}
 
-fn awk_binop(op: &str, a: f64, b: f64) -> f64 {
-    match op { "+=" => a + b, "-=" => a - b, "*=" => a * b, "/=" => if b != 0.0 { a / b } else { 0.0 }, _ => b }
+fn awk_record_no_seed(val: &AwkVal) -> usize {
+    let n = val.as_num();
+    if n.is_finite() && n > 0.0 {
+        n as usize
+    } else {
+        0
+    }
 }
 
 fn fmt_awk_num(v: f64) -> String {
-    if (v - v.round()).abs() < 1e-12 && v.abs() < 1e15 {
+    let v = norm_zero(v);
+    if v.is_finite() && (v - v.round()).abs() < 1e-12 && v.abs() < 1e15 {
         format!("{}", v.round() as i64)
     } else {
         format!("{v}")
     }
-}
-
-fn is_truthy(val: &str) -> bool {
-    if val.is_empty() {
-        return false;
-    }
-    if let Ok(n) = val.trim().parse::<f64>() {
-        n != 0.0
-    } else {
-        true
-    }
-}
-
-fn apply_assign_op(cur: &str, op: &str, rhs: &str) -> String {
-    if op == "=" {
-        return rhs.to_string();
-    }
-    let a = cur.trim().parse::<f64>().unwrap_or(0.0);
-    let b = rhs.trim().parse::<f64>().unwrap_or(0.0);
-    let v = match op {
-        "+=" => a + b,
-        "-=" => a - b,
-        "*=" => a * b,
-        "/=" => if b != 0.0 { a / b } else { 0.0 },
-        _ => b,
-    };
-    fmt_awk_num(v)
 }
 
 fn matching_close(toks: &[AwkTok], open_idx: usize, open_sym: &str, close_sym: &str) -> Option<usize> {
@@ -2746,24 +5350,6 @@ fn matching_close(toks: &[AwkTok], open_idx: usize, open_sym: &str, close_sym: &
                 if depth == 0 {
                     return Some(idx);
                 }
-            }
-        }
-    }
-    None
-}
-
-fn find_top_sym(toks: &[AwkTok], target: &str) -> Option<usize> {
-    let mut paren = 0i32;
-    let mut brack = 0i32;
-    for (idx, tok) in toks.iter().enumerate() {
-        if let AwkTok::Sym(s) = tok {
-            match s.as_str() {
-                "(" => paren += 1,
-                ")" => paren -= 1,
-                "[" => brack += 1,
-                "]" => brack -= 1,
-                other if paren == 0 && brack == 0 && other == target => return Some(idx),
-                _ => {}
             }
         }
     }
@@ -2792,35 +5378,6 @@ fn expand_awk_sub_repl(repl: &str, matched: &str) -> String {
     out
 }
 
-fn find_top_add_sub_rev(toks: &[AwkTok]) -> Option<usize> {
-    let mut paren = 0i32;
-    let mut brack = 0i32;
-    for (idx, tok) in toks.iter().enumerate().rev() {
-        if let AwkTok::Sym(s) = tok {
-            match s.as_str() {
-                ")" => paren += 1,
-                "(" => paren -= 1,
-                "]" => brack += 1,
-                "[" => brack -= 1,
-                "+" | "-" if paren == 0 && brack == 0 => {
-                    if idx == 0 {
-                        continue;
-                    }
-                    let unary = matches!(
-                        toks.get(idx - 1),
-                        Some(AwkTok::Sym(prev)) if !matches!(prev.as_str(), ")" | "]")
-                    );
-                    if !unary {
-                        return Some(idx);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    None
-}
-
 fn strip_awk_newlines(toks: &[AwkTok]) -> Vec<AwkTok> {
     toks.iter()
         .filter(|t| !matches!(t, AwkTok::Newline))
@@ -2828,27 +5385,9 @@ fn strip_awk_newlines(toks: &[AwkTok]) -> Vec<AwkTok> {
         .collect()
 }
 
-fn find_top_sym_rev(toks: &[AwkTok], targets: &[&str]) -> Option<usize> {
-    let mut paren = 0i32;
-    let mut brack = 0i32;
-    for (idx, tok) in toks.iter().enumerate().rev() {
-        if let AwkTok::Sym(s) = tok {
-            match s.as_str() {
-                ")" => paren += 1,
-                "(" => paren -= 1,
-                "]" => brack += 1,
-                "[" => brack -= 1,
-                other if paren == 0 && brack == 0 && targets.contains(&other) => return Some(idx),
-                _ => {}
-            }
-        }
-    }
-    None
-}
-
-fn split_top_commas(toks: &[AwkTok]) -> Vec<Vec<AwkTok>> {
+fn split_top_commas(toks: &[AwkTok]) -> Result<Vec<Vec<AwkTok>>, String> {
     if toks.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut out = Vec::new();
     let mut cur = Vec::new();
@@ -2858,9 +5397,19 @@ fn split_top_commas(toks: &[AwkTok]) -> Vec<Vec<AwkTok>> {
         if let AwkTok::Sym(s) = tok {
             match s.as_str() {
                 "(" => paren += 1,
-                ")" => paren -= 1,
+                ")" => {
+                    paren -= 1;
+                    if paren < 0 {
+                        return Err("awk: unmatched ')'".into());
+                    }
+                }
                 "[" => brack += 1,
-                "]" => brack -= 1,
+                "]" => {
+                    brack -= 1;
+                    if brack < 0 {
+                        return Err("awk: unmatched ']'".into());
+                    }
+                }
                 "," if paren == 0 && brack == 0 => {
                     out.push(std::mem::take(&mut cur));
                     continue;
@@ -2870,11 +5419,14 @@ fn split_top_commas(toks: &[AwkTok]) -> Vec<Vec<AwkTok>> {
         }
         cur.push(tok.clone());
     }
+    if paren != 0 || brack != 0 {
+        return Err("awk: unmatched delimiter".into());
+    }
     out.push(cur);
-    out
+    Ok(out)
 }
 
-fn split_top_semicolons(toks: &[AwkTok]) -> Vec<Vec<AwkTok>> {
+fn split_top_semicolons(toks: &[AwkTok]) -> Result<Vec<Vec<AwkTok>>, String> {
     let mut out = Vec::new();
     let mut cur = Vec::new();
     let mut paren = 0i32;
@@ -2898,8 +5450,11 @@ fn split_top_semicolons(toks: &[AwkTok]) -> Vec<Vec<AwkTok>> {
         }
         cur.push(tok.clone());
     }
+    if paren != 0 || brack != 0 || brace != 0 {
+        return Err("awk: unmatched delimiter".into());
+    }
     out.push(cur);
-    out
+    Ok(out)
 }
 
 fn tokenize_awk(src: &str) -> Result<Vec<AwkTok>, String> {
@@ -2928,29 +5483,25 @@ fn tokenize_awk(src: &str) -> Result<Vec<AwkTok>, String> {
         }
         if ch == '"' {
             i += 1;
-            let mut s = String::new();
+            let start = i;
+            let mut esc = false;
+            let mut closed = false;
             while i < bytes.len() {
                 let c = src[i..].chars().next().unwrap();
                 i += c.len_utf8();
-                if c == '"' {
+                if esc {
+                    esc = false;
+                } else if c == '\\' {
+                    esc = true;
+                } else if c == '"' {
+                    closed = true;
                     break;
-                } else if c == '\\' && i < bytes.len() {
-                    let n = src[i..].chars().next().unwrap();
-                    i += n.len_utf8();
-                    match n {
-                        'n' => s.push('\n'),
-                        't' => s.push('\t'),
-                        'r' => s.push('\r'),
-                        '\\' => {
-                            // Preserve \\ so subsequent chars aren't treated as escaped, and avoid double-unescaping
-                            s.push('\\');
-                        }
-                        other => s.push(other),
-                    }
-                } else {
-                    s.push(c);
                 }
             }
+            if !closed {
+                return Err("awk: unterminated string literal".into());
+            }
+            let s = unescape_awk_string(&src[start..i - 1]);
             toks.push(AwkTok::Str(s));
             expect_regex = false;
             continue;
@@ -2958,21 +5509,34 @@ fn tokenize_awk(src: &str) -> Result<Vec<AwkTok>, String> {
         if ch == '/' && expect_regex {
             i += 1;
             let mut r = String::new();
+            let mut closed = false;
+            // awk dialect: inside `[...]` a backslash escapes the next character, so `[\.]`
+            // is a one-member class and the `\]` in `[d\]]` does not close it.
+            let mut class_state = RegexClassState::new(RegexClassMode::AwkEscapeBackslash);
             while i < bytes.len() {
                 let c = src[i..].chars().next().unwrap();
                 i += c.len_utf8();
-                if c == '/' {
+                if c == '/' && !class_state.in_class() {
+                    closed = true;
                     break;
                 } else if c == '\\' && i < bytes.len() {
                     let n = src[i..].chars().next().unwrap();
                     i += n.len_utf8();
-                    if n != '/' {
+                    if n != '/' || class_state.in_class() {
                         r.push('\\');
                     }
                     r.push(n);
+                    // The pair is one escaped unit: it is never the class-opening `]`
+                    // position and can never open or close a class by itself.
+                    class_state.step_escape();
                 } else {
+                    let next_c = src[i..].chars().next();
+                    class_state.step(c, next_c);
                     r.push(c);
                 }
+            }
+            if !closed {
+                return Err("awk: unterminated regex literal".into());
             }
             toks.push(AwkTok::Regex(r));
             expect_regex = false;
@@ -2980,31 +5544,40 @@ fn tokenize_awk(src: &str) -> Result<Vec<AwkTok>, String> {
         }
         if ch == '$' {
             i += 1;
-            if i < bytes.len() && bytes[i].is_ascii_digit() {
-                let start = i;
+            toks.push(AwkTok::Sym("$".to_string()));
+            expect_regex = true;
+            continue;
+        }
+        if ch.is_ascii_digit() || (ch == '.' && bytes.get(i + 1).is_some_and(|b| b.is_ascii_digit())) {
+            let start = i;
+            let mut seen_dot = ch == '.';
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i].is_ascii_digit() {
+                    i += 1;
+                } else if bytes[i] == b'.' && !seen_dot {
+                    seen_dot = true;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+                i += 1;
+                if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+                    i += 1;
+                }
+                if i >= bytes.len() || !bytes[i].is_ascii_digit() {
+                    return Err(format!("awk: invalid number literal '{}'", &src[start..i]));
+                }
                 while i < bytes.len() && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
-                let n: f64 = src[start..i].parse().unwrap_or(0.0);
-                toks.push(AwkTok::Field(Box::new(AwkTok::Num(n))));
-            } else if i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
-                let start = i;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                }
-                toks.push(AwkTok::Field(Box::new(AwkTok::Ident(src[start..i].to_string()))));
-            } else {
-                toks.push(AwkTok::Sym("$".to_string()));
             }
-            expect_regex = false;
-            continue;
-        }
-        if ch.is_ascii_digit() {
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
-                i += 1;
-            }
-            let n: f64 = src[start..i].parse().unwrap_or(0.0);
+            let num_str = &src[start..i];
+            let n: f64 = num_str
+                .parse()
+                .map_err(|_| format!("awk: invalid number literal '{num_str}'"))?;
             toks.push(AwkTok::Num(n));
             expect_regex = false;
             continue;
@@ -3015,25 +5588,549 @@ fn tokenize_awk(src: &str) -> Result<Vec<AwkTok>, String> {
                 i += 1;
             }
             let id = src[start..i].to_string();
-            expect_regex = matches!(id.as_str(), "print" | "printf" | "return" | "in");
+            expect_regex = matches!(
+                id.as_str(),
+                "print" | "printf" | "return" | "in" | "else" | "do"
+            );
             toks.push(AwkTok::Ident(id));
             continue;
         }
 
         let two = src.get(i..i + 2).unwrap_or("");
-        if matches!(two, "==" | "!=" | "<=" | ">=" | "&&" | "||" | "++" | "--" | "+=" | "-=" | "*=" | "/=" | "!~") {
+        if matches!(
+            two,
+            "==" | "!="
+                | "<="
+                | ">="
+                | "&&"
+                | "||"
+                | "++"
+                | "--"
+                | "+="
+                | "-="
+                | "*="
+                | "/="
+                | "%="
+                | "^="
+                | "!~"
+                | ">>"
+        ) {
             toks.push(AwkTok::Sym(two.to_string()));
             i += 2;
             expect_regex = !matches!(two, "++" | "--");
             continue;
         }
 
-        let sym = ch.to_string();
-        i += ch.len_utf8();
-        expect_regex = !matches!(sym.as_str(), ")" | "]");
-        toks.push(AwkTok::Sym(sym));
+        if ch == '|' {
+            // A lone `|` can only be a command pipe; `||` was consumed just above.
+            return Err(
+                "awk: unsupported in built-in awk: command pipes ('print | cmd', 'cmd | getline'); use the shell's own pipes or a file redirect"
+                    .into(),
+            );
+        }
+
+        if matches!(
+            ch,
+            '+' | '-' | '*' | '/' | '%' | '^' | '~' | '<' | '>' | '!' | '=' | '?' | ':' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'
+        ) {
+            let sym = ch.to_string();
+            i += ch.len_utf8();
+            expect_regex = !matches!(sym.as_str(), ")" | "]");
+            toks.push(AwkTok::Sym(sym));
+        } else {
+            return Err(format!("awk: unexpected character '{ch}'"));
+        }
     }
     Ok(toks)
+}
+
+fn expr_to_lvalue(mut expr: AwkExpr) -> Result<AwkLValue, String> {
+    match &mut expr {
+        AwkExpr::Var(n) => Ok(AwkLValue::Var(std::mem::take(n))),
+        AwkExpr::Field(e) => Ok(AwkLValue::Field(Box::new(std::mem::replace(
+            e.as_mut(),
+            AwkExpr::Num(0.0),
+        )))),
+        AwkExpr::Index { arr, keys } => Ok(AwkLValue::ArrElem {
+            arr: std::mem::take(arr),
+            keys: std::mem::take(keys),
+        }),
+        _ => Err("awk: invalid lvalue for assignment or increment".into()),
+    }
+}
+
+struct AwkExprParser<'a> {
+    toks: &'a [AwkTok],
+    pos: usize,
+}
+
+impl<'a> AwkExprParser<'a> {
+    fn peek(&self) -> Option<&AwkTok> {
+        self.toks.get(self.pos)
+    }
+
+    fn next(&mut self) -> Option<&AwkTok> {
+        let t = self.toks.get(self.pos);
+        if t.is_some() {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn eat_sym(&mut self, s: &str) -> bool {
+        if matches!(self.peek(), Some(AwkTok::Sym(sym)) if sym == s) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_sym(&mut self, s: &str, msg: &str) -> Result<(), String> {
+        if self.eat_sym(s) {
+            Ok(())
+        } else {
+            Err(msg.to_string())
+        }
+    }
+
+    fn can_start_concat(&self) -> bool {
+        match self.peek() {
+            Some(AwkTok::Ident(id)) => !matches!(id.as_str(), "in" | "else"),
+            Some(AwkTok::Str(_) | AwkTok::Num(_) | AwkTok::Regex(_)) => true,
+            Some(AwkTok::Sym(s)) => matches!(s.as_str(), "$" | "(" | "!" | "++" | "--"),
+            _ => false,
+        }
+    }
+
+    fn check_height(height: usize) -> Result<usize, String> {
+        if height > MAX_EVAL_DEPTH {
+            Err("awk: expression nesting exceeds maximum depth".into())
+        } else {
+            Ok(height)
+        }
+    }
+
+    #[inline(never)]
+    fn parse_assign(
+        &mut self,
+        lhs: AwkExpr,
+        lhs_h: usize,
+        op: AwkAssignOp,
+        depth: usize,
+    ) -> Result<(AwkExpr, usize), String> {
+        let target = expr_to_lvalue(lhs)?;
+        let (rhs, rhs_h) = self.parse_expr(1, depth + 1)?;
+        let h = Self::check_height(1 + lhs_h.max(rhs_h))?;
+        Ok((
+            AwkExpr::Assign {
+                target,
+                op,
+                rhs: Box::new(rhs),
+            },
+            h,
+        ))
+    }
+
+    #[inline(never)]
+    fn parse_ternary(
+        &mut self,
+        lhs: AwkExpr,
+        lhs_h: usize,
+        depth: usize,
+    ) -> Result<(AwkExpr, usize), String> {
+        let (then_e, then_h) = self.parse_expr(0, depth + 1)?;
+        self.expect_sym(":", "awk: expected ':' in ternary expression")?;
+        let (else_e, else_h) = self.parse_expr(3, depth + 1)?;
+        let h = Self::check_height(1 + lhs_h.max(then_h).max(else_h))?;
+        Ok((
+            AwkExpr::Ternary {
+                cond: Box::new(lhs),
+                then_e: Box::new(then_e),
+                else_e: Box::new(else_e),
+            },
+            h,
+        ))
+    }
+
+    #[inline(never)]
+    fn parse_special_infix(
+        &mut self,
+        lhs: AwkExpr,
+        lhs_h: usize,
+        depth: usize,
+    ) -> Result<(AwkExpr, usize), String> {
+        let tok = self
+            .peek()
+            .ok_or_else(|| "awk: unexpected end of expression".to_string())?;
+        match tok {
+            AwkTok::Sym(s) => match s.as_str() {
+                "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" => {
+                    let op = match s.as_str() {
+                        "=" => AwkAssignOp::Assign,
+                        "+=" => AwkAssignOp::Add,
+                        "-=" => AwkAssignOp::Sub,
+                        "*=" => AwkAssignOp::Mul,
+                        "/=" => AwkAssignOp::Div,
+                        "%=" => AwkAssignOp::Mod,
+                        _ => AwkAssignOp::Pow,
+                    };
+                    self.pos += 1;
+                    self.parse_assign(lhs, lhs_h, op, depth)
+                }
+                "?" => {
+                    self.pos += 1;
+                    self.parse_ternary(lhs, lhs_h, depth)
+                }
+                other => Err(format!("awk: unexpected token '{other}'")),
+            },
+            AwkTok::Ident(id) if id == "in" => {
+                self.pos += 1;
+                let Some(AwkTok::Ident(arr)) = self.next().cloned() else {
+                    return Err("awk: expected array name after 'in'".into());
+                };
+                let h = Self::check_height(1 + lhs_h)?;
+                Ok((AwkExpr::In { keys: vec![lhs], arr }, h))
+            }
+            _ => Err("awk: unexpected token in expression".into()),
+        }
+    }
+
+    fn parse_expr(&mut self, min_bp: u8, depth: usize) -> Result<(AwkExpr, usize), String> {
+        if depth > MAX_EVAL_DEPTH {
+            return Err("awk: expression nesting exceeds maximum depth".into());
+        }
+        let (mut lhs, mut lhs_h) = self.parse_prefix(depth)?;
+
+        while let Some(tok) = self.peek() {
+            let binop: Option<(u8, u8, AwkBinOp, bool)> = match tok {
+                AwkTok::Sym(s) => match s.as_str() {
+                    "||" => Some((5, 6, AwkBinOp::Or, true)),
+                    "&&" => Some((7, 8, AwkBinOp::And, true)),
+                    "~" => Some((11, 12, AwkBinOp::Match, true)),
+                    "!~" => Some((11, 12, AwkBinOp::NotMatch, true)),
+                    "<" => Some((13, 14, AwkBinOp::Lt, true)),
+                    "<=" => Some((13, 14, AwkBinOp::Le, true)),
+                    "==" => Some((13, 14, AwkBinOp::Eq, true)),
+                    "!=" => Some((13, 14, AwkBinOp::Ne, true)),
+                    ">=" => Some((13, 14, AwkBinOp::Ge, true)),
+                    ">" => Some((13, 14, AwkBinOp::Gt, true)),
+                    "+" => Some((17, 18, AwkBinOp::Add, true)),
+                    "-" => Some((17, 18, AwkBinOp::Sub, true)),
+                    "*" => Some((19, 20, AwkBinOp::Mul, true)),
+                    "/" => Some((19, 20, AwkBinOp::Div, true)),
+                    "%" => Some((19, 20, AwkBinOp::Mod, true)),
+                    "^" => Some((23, 22, AwkBinOp::Pow, true)),
+                    _ => None,
+                },
+                _ => None,
+            }
+            .or_else(|| {
+                self.can_start_concat()
+                    .then_some((15, 16, AwkBinOp::Concat, false))
+            });
+            if let Some((l_bp, r_bp, op, consume_tok)) = binop {
+                if l_bp < min_bp {
+                    break;
+                }
+                if consume_tok {
+                    self.pos += 1;
+                }
+                let (rhs, rhs_h) = self.parse_expr(r_bp, depth + 1)?;
+                lhs_h = Self::check_height(1 + lhs_h.max(rhs_h))?;
+                lhs = AwkExpr::BinOp {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                };
+                continue;
+            }
+
+            let special_bp: Option<u8> = match tok {
+                AwkTok::Sym(s) => match s.as_str() {
+                    "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" => Some(2),
+                    "?" => Some(4),
+                    _ => None,
+                },
+                AwkTok::Ident(id) if id == "in" => Some(9),
+                _ => None,
+            };
+            if let Some(l_bp) = special_bp {
+                if l_bp < min_bp {
+                    break;
+                }
+                let taken = std::mem::replace(&mut lhs, AwkExpr::Num(0.0));
+                (lhs, lhs_h) = self.parse_special_infix(taken, lhs_h, depth)?;
+                continue;
+            }
+            break;
+        }
+
+        Ok((lhs, lhs_h))
+    }
+
+    #[inline(never)]
+    fn parse_unary(&mut self, op: AwkUnaryOp, depth: usize) -> Result<(AwkExpr, usize), String> {
+        let (expr, h) = self.parse_expr(21, depth + 1)?;
+        Ok((
+            AwkExpr::Unary {
+                op,
+                expr: Box::new(expr),
+            },
+            Self::check_height(1 + h)?,
+        ))
+    }
+
+    #[inline(never)]
+    fn parse_pre_inc(&mut self, delta: f64, depth: usize) -> Result<(AwkExpr, usize), String> {
+        let (operand, h) = self.parse_atom(false, depth + 1)?;
+        let target = expr_to_lvalue(operand)?;
+        Ok((AwkExpr::PreInc { target, delta }, Self::check_height(1 + h)?))
+    }
+
+    fn parse_prefix(&mut self, depth: usize) -> Result<(AwkExpr, usize), String> {
+        if depth > MAX_EVAL_DEPTH {
+            return Err("awk: expression nesting exceeds maximum depth".into());
+        }
+        let (expr, expr_h) = match self.peek() {
+            Some(AwkTok::Sym(s)) if matches!(s.as_str(), "-" | "+" | "!") => {
+                let op = match s.as_str() {
+                    "-" => AwkUnaryOp::Neg,
+                    "+" => AwkUnaryOp::Pos,
+                    _ => AwkUnaryOp::Not,
+                };
+                self.pos += 1;
+                return self.parse_unary(op, depth);
+            }
+            Some(AwkTok::Sym(s)) if matches!(s.as_str(), "++" | "--") => {
+                let delta = if s == "++" { 1.0 } else { -1.0 };
+                self.pos += 1;
+                return self.parse_pre_inc(delta, depth);
+            }
+            Some(AwkTok::Sym(s)) if s == "(" => {
+                self.pos += 1;
+                self.parse_paren_expr(depth)?
+            }
+            Some(AwkTok::Ident(_)) => {
+                let Some(AwkTok::Ident(name)) = self.next().cloned() else {
+                    unreachable!()
+                };
+                self.parse_ident_atom(name, depth)?
+            }
+            _ => return self.parse_atom(true, depth),
+        };
+        if matches!(self.peek(), Some(AwkTok::Sym(s)) if s == "++" || s == "--") {
+            self.parse_postfix_inc(expr, expr_h)
+        } else {
+            Ok((expr, expr_h))
+        }
+    }
+
+    #[inline(never)]
+    fn parse_paren_expr(&mut self, depth: usize) -> Result<(AwkExpr, usize), String> {
+        if self.eat_sym(")") {
+            return Err("awk: empty '()' in expression".into());
+        }
+        let (first, first_h) = self.parse_expr(0, depth + 1)?;
+        if self.eat_sym(")") {
+            return Ok((first, first_h));
+        }
+        self.parse_paren_tuple_in(first, first_h, depth)
+    }
+
+    #[inline(never)]
+    fn parse_paren_tuple_in(
+        &mut self,
+        first: AwkExpr,
+        first_h: usize,
+        depth: usize,
+    ) -> Result<(AwkExpr, usize), String> {
+        let mut items = vec![first];
+        let mut max_h = first_h;
+        while self.eat_sym(",") {
+            let (item, h) = self.parse_expr(0, depth + 1)?;
+            max_h = max_h.max(h);
+            items.push(item);
+        }
+        self.expect_sym(")", "awk: unmatched '('")?;
+        if matches!(self.peek(), Some(AwkTok::Ident(id)) if id == "in") {
+            self.pos += 1;
+            let Some(AwkTok::Ident(arr)) = self.next().cloned() else {
+                return Err("awk: expected array name after 'in'".into());
+            };
+            Ok((AwkExpr::In { keys: items, arr }, Self::check_height(1 + max_h)?))
+        } else {
+            Err("awk: unexpected ',' inside parentheses".into())
+        }
+    }
+
+    #[inline(never)]
+    fn parse_call_args(&mut self, name: String, depth: usize) -> Result<(AwkExpr, usize), String> {
+        let mut args = Vec::new();
+        let mut max_h = 0usize;
+        if !self.eat_sym(")") {
+            loop {
+                let (arg, h) = self.parse_expr(0, depth + 1)?;
+                max_h = max_h.max(h);
+                args.push(arg);
+                if self.eat_sym(",") {
+                    continue;
+                }
+                self.expect_sym(")", &format!("awk: unmatched '(' in {name}(...)"))?;
+                break;
+            }
+        }
+        let h = if args.is_empty() {
+            1
+        } else {
+            Self::check_height(1 + max_h)?
+        };
+        Ok((AwkExpr::Call { name, args }, h))
+    }
+
+    #[inline(never)]
+    fn parse_subscript_keys(
+        &mut self,
+        name: String,
+        depth: usize,
+    ) -> Result<(AwkExpr, usize), String> {
+        let mut keys = Vec::new();
+        let mut max_h = 0usize;
+        if self.eat_sym("]") {
+            return Err(format!("awk: empty subscript in {name}[]"));
+        }
+        loop {
+            let (k, h) = self.parse_expr(0, depth + 1)?;
+            max_h = max_h.max(h);
+            keys.push(k);
+            if self.eat_sym(",") {
+                continue;
+            }
+            self.expect_sym("]", &format!("awk: unmatched '[' in {name}[...]"))?;
+            break;
+        }
+        Ok((AwkExpr::Index { arr: name, keys }, Self::check_height(1 + max_h)?))
+    }
+
+    /// `getline`, `getline lvalue`, `getline < file`, `getline lvalue < file` (the keyword
+    /// itself is already consumed). The file operand binds tighter than concatenation and
+    /// comparison, so `(getline line < dir "/" name) > 0` reads from `dir` exactly as in
+    /// gawk and one-true-awk; parenthesize a concatenated file name.
+    #[inline(never)]
+    fn parse_getline(&mut self, depth: usize) -> Result<(AwkExpr, usize), String> {
+        let mut height = 0usize;
+        let has_target = match self.peek() {
+            Some(AwkTok::Ident(id)) => !matches!(id.as_str(), "in" | "else" | "getline"),
+            Some(AwkTok::Sym(s)) => s == "$",
+            _ => false,
+        };
+        let target = if has_target {
+            let (operand, h) = self.parse_atom(false, depth + 2)?;
+            height = height.max(h);
+            Some(expr_to_lvalue(operand)?)
+        } else {
+            None
+        };
+        let file = if self.eat_sym("<") {
+            let (file_expr, h) = self.parse_expr(17, depth + 2)?;
+            height = height.max(h);
+            Some(file_expr)
+        } else {
+            None
+        };
+        Ok((
+            AwkExpr::Getline(Box::new(AwkGetlineExpr { target, file })),
+            Self::check_height(1 + height)?,
+        ))
+    }
+
+    #[inline(never)]
+    fn parse_ident_atom(&mut self, name: String, depth: usize) -> Result<(AwkExpr, usize), String> {
+        if matches!(name.as_str(), "in" | "else") {
+            return Err(format!("awk: unexpected keyword '{name}'"));
+        }
+        if name == "getline" {
+            return self.parse_getline(depth);
+        }
+        if self.eat_sym("(") {
+            self.parse_call_args(name, depth)
+        } else if self.eat_sym("[") {
+            self.parse_subscript_keys(name, depth)
+        } else {
+            Ok((AwkExpr::Var(name), 1))
+        }
+    }
+
+    #[inline(never)]
+    fn parse_other_atom(&mut self, depth: usize) -> Result<(AwkExpr, usize), String> {
+        let tok = self
+            .next()
+            .cloned()
+            .ok_or_else(|| "awk: unexpected end of expression".to_string())?;
+        match tok {
+            AwkTok::Num(n) => Ok((AwkExpr::Num(n), 1)),
+            AwkTok::Str(s) => Ok((AwkExpr::Str(s), 1)),
+            AwkTok::Regex(r) => Ok((AwkExpr::Regex(r), 1)),
+            AwkTok::Sym(s) if s == "$" => {
+                let (inner, h) = self.parse_atom(false, depth + 1)?;
+                Ok((AwkExpr::Field(Box::new(inner)), Self::check_height(1 + h)?))
+            }
+            AwkTok::Ident(name) => self.parse_ident_atom(name, depth),
+            AwkTok::Sym(s) => Err(format!("awk: unexpected token '{s}'")),
+            AwkTok::Newline => Err("awk: unexpected newline in expression".into()),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_postfix_inc(
+        &mut self,
+        mut expr: AwkExpr,
+        mut expr_h: usize,
+    ) -> Result<(AwkExpr, usize), String> {
+        while let Some(AwkTok::Sym(s)) = self.peek() {
+            if s == "++" || s == "--" {
+                let delta = if s == "++" { 1.0 } else { -1.0 };
+                self.pos += 1;
+                let target = expr_to_lvalue(expr)?;
+                expr_h = Self::check_height(1 + expr_h)?;
+                expr = AwkExpr::PostInc { target, delta };
+            } else {
+                break;
+            }
+        }
+        Ok((expr, expr_h))
+    }
+
+    fn parse_atom(&mut self, allow_postfix_inc: bool, depth: usize) -> Result<(AwkExpr, usize), String> {
+        if depth > MAX_EVAL_DEPTH {
+            return Err("awk: expression nesting exceeds maximum depth".into());
+        }
+        let (expr, expr_h) = if self.eat_sym("(") {
+            self.parse_paren_expr(depth)?
+        } else {
+            self.parse_other_atom(depth)?
+        };
+
+        if allow_postfix_inc
+            && matches!(self.peek(), Some(AwkTok::Sym(s)) if s == "++" || s == "--")
+        {
+            self.parse_postfix_inc(expr, expr_h)
+        } else {
+            Ok((expr, expr_h))
+        }
+    }
+}
+
+fn parse_awk_expr(toks: &[AwkTok]) -> Result<AwkExpr, String> {
+    if toks.is_empty() {
+        return Err("awk: empty expression".into());
+    }
+    let mut parser = AwkExprParser { toks, pos: 0 };
+    let (expr, _height) = parser.parse_expr(0, 0)?;
+    if parser.pos < parser.toks.len() {
+        return Err("awk: unexpected trailing tokens in expression".into());
+    }
+    Ok(expr)
 }
 
 fn parse_awk_program(src: &str) -> Result<Vec<AwkRule>, String> {
@@ -3050,11 +6147,17 @@ fn parse_awk_program(src: &str) -> Result<Vec<AwkRule>, String> {
         if i >= toks.len() {
             break;
         }
+        if matches!(toks.get(i), Some(AwkTok::Sym(s)) if s == "}") {
+            return Err("awk: unmatched '}'".into());
+        }
 
         let pat = if matches!(toks.get(i), Some(AwkTok::Ident(id)) if id == "BEGIN") {
             i += 1;
             while matches!(toks.get(i), Some(AwkTok::Newline)) {
                 i += 1;
+            }
+            if !matches!(toks.get(i), Some(AwkTok::Sym(s)) if s == "{") {
+                return Err("awk: BEGIN requires an action block '{...}'".into());
             }
             AwkPat::Begin
         } else if matches!(toks.get(i), Some(AwkTok::Ident(id)) if id == "END") {
@@ -3062,43 +6165,84 @@ fn parse_awk_program(src: &str) -> Result<Vec<AwkRule>, String> {
             while matches!(toks.get(i), Some(AwkTok::Newline)) {
                 i += 1;
             }
+            if !matches!(toks.get(i), Some(AwkTok::Sym(s)) if s == "{") {
+                return Err("awk: END requires an action block '{...}'".into());
+            }
             AwkPat::End
         } else if matches!(toks.get(i), Some(AwkTok::Sym(s)) if s == "{") {
             AwkPat::Always
         } else {
             let mut pat_toks = Vec::new();
-            while i < toks.len() && !matches!(&toks[i], AwkTok::Sym(s) if s == "{") {
-                if matches!(&toks[i], AwkTok::Sym(s) if s == ";")
-                    || matches!(&toks[i], AwkTok::Newline)
-                {
+            let mut paren = 0i32;
+            let mut brack = 0i32;
+            while i < toks.len() {
+                if paren == 0 && brack == 0 && matches!(&toks[i], AwkTok::Sym(s) if s == "{") {
                     break;
                 }
-                pat_toks.push(toks[i].clone());
+                if paren == 0
+                    && brack == 0
+                    && (matches!(&toks[i], AwkTok::Sym(s) if s == ";")
+                        || matches!(&toks[i], AwkTok::Newline))
+                {
+                    let cont = pat_toks
+                        .last()
+                        .is_some_and(|t| matches!(t, AwkTok::Sym(s) if s == ","));
+                    if cont {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                if let AwkTok::Sym(s) = &toks[i] {
+                    match s.as_str() {
+                        "(" => paren += 1,
+                        ")" => paren -= 1,
+                        "[" => brack += 1,
+                        "]" => brack -= 1,
+                        _ => {}
+                    }
+                }
+                if !matches!(&toks[i], AwkTok::Newline) {
+                    pat_toks.push(toks[i].clone());
+                }
                 i += 1;
             }
-            if pat_toks.len() == 1 {
+            if paren != 0 || brack != 0 {
+                return Err("awk: unmatched delimiter in pattern".into());
+            }
+            let parts = split_top_commas(&pat_toks)?;
+            if parts.len() == 2 {
+                if parts[0].is_empty() || parts[1].is_empty() {
+                    return Err("awk: invalid range pattern".into());
+                }
+                let start_e = parse_awk_expr(&parts[0])?;
+                let end_e = parse_awk_expr(&parts[1])?;
+                AwkPat::Range(start_e, end_e)
+            } else if parts.len() > 2 {
+                return Err("awk: invalid range pattern with multiple commas".into());
+            } else if pat_toks.len() == 1 {
                 if let AwkTok::Regex(r) = &pat_toks[0] {
                     let rm = RegexMatcherBuilder::new()
                         .build(r)
                         .map_err(|e| format!("awk: invalid regex /{r}/: {e}"))?;
                     AwkPat::Regex(rm)
                 } else {
-                    AwkPat::Expr(pat_toks)
+                    AwkPat::Expr(parse_awk_expr(&pat_toks)?)
                 }
             } else {
-                AwkPat::Expr(pat_toks)
+                AwkPat::Expr(parse_awk_expr(&pat_toks)?)
             }
         };
 
         if matches!(toks.get(i), Some(AwkTok::Sym(s)) if s == "{") {
             let end = matching_close(&toks, i, "{", "}").ok_or("awk: unmatched '{'")?;
-            let body = parse_awk_stmts(&toks[i + 1..end])?;
+            let body = parse_awk_stmts(&toks[i + 1..end], 0)?;
             rules.push(AwkRule { pat, body });
             i = end + 1;
         } else {
             rules.push(AwkRule {
                 pat,
-                body: vec![AwkStmt::Print(Vec::new())],
+                body: vec![AwkStmt::Print(Vec::new(), None)],
             });
             if matches!(toks.get(i), Some(AwkTok::Sym(s)) if s == ";")
                 || matches!(toks.get(i), Some(AwkTok::Newline))
@@ -3110,7 +6254,10 @@ fn parse_awk_program(src: &str) -> Result<Vec<AwkRule>, String> {
     Ok(rules)
 }
 
-fn parse_awk_stmts(toks: &[AwkTok]) -> Result<Vec<AwkStmt>, String> {
+fn parse_awk_stmts(toks: &[AwkTok], depth: usize) -> Result<Vec<AwkStmt>, String> {
+    if depth > MAX_EVAL_DEPTH {
+        return Err("awk: statement nesting exceeds maximum depth".into());
+    }
     let mut stmts = Vec::new();
     let mut i = 0;
     while i < toks.len() {
@@ -3122,21 +6269,24 @@ fn parse_awk_stmts(toks: &[AwkTok]) -> Result<Vec<AwkStmt>, String> {
         if i >= toks.len() {
             break;
         }
-        let (stmt, next_i) = parse_one_awk_stmt(toks, i)?;
+        let (stmt, next_i) = parse_one_awk_stmt(toks, i, depth)?;
         stmts.push(stmt);
         i = next_i;
     }
     Ok(stmts)
 }
 
-fn parse_one_awk_stmt(toks: &[AwkTok], i: usize) -> Result<(AwkStmt, usize), String> {
+fn parse_one_awk_stmt(toks: &[AwkTok], i: usize, depth: usize) -> Result<(AwkStmt, usize), String> {
+    if depth > MAX_EVAL_DEPTH {
+        return Err("awk: statement nesting exceeds maximum depth".into());
+    }
     if matches!(&toks[i], AwkTok::Ident(id) if id == "if") {
         if !matches!(toks.get(i + 1), Some(AwkTok::Sym(s)) if s == "(") {
             return Err("awk: expected '(' after if".into());
         }
         let c_end = matching_close(toks, i + 1, "(", ")").ok_or("awk: unmatched '(' in if")?;
-        let cond = strip_awk_newlines(&toks[i + 2..c_end]);
-        let (then_b, mut after) = parse_single_or_block(toks, c_end + 1)?;
+        let cond = parse_awk_expr(&strip_awk_newlines(&toks[i + 2..c_end]))?;
+        let (then_b, mut after) = parse_single_or_block(toks, c_end + 1, depth + 1)?;
         let mut lookahead = after;
         while matches!(toks.get(lookahead), Some(AwkTok::Sym(s)) if s == ";")
             || matches!(toks.get(lookahead), Some(AwkTok::Newline))
@@ -3145,7 +6295,7 @@ fn parse_one_awk_stmt(toks: &[AwkTok], i: usize) -> Result<(AwkStmt, usize), Str
         }
         let mut else_b = Vec::new();
         if matches!(toks.get(lookahead), Some(AwkTok::Ident(id)) if id == "else") {
-            let (eb, e_after) = parse_single_or_block(toks, lookahead + 1)?;
+            let (eb, e_after) = parse_single_or_block(toks, lookahead + 1, depth + 1)?;
             else_b = eb;
             after = e_after;
         }
@@ -3157,8 +6307,8 @@ fn parse_one_awk_stmt(toks: &[AwkTok], i: usize) -> Result<(AwkStmt, usize), Str
             return Err("awk: expected '(' after while".into());
         }
         let c_end = matching_close(toks, i + 1, "(", ")").ok_or("awk: unmatched '(' in while")?;
-        let cond = strip_awk_newlines(&toks[i + 2..c_end]);
-        let (body, after) = parse_single_or_block(toks, c_end + 1)?;
+        let cond = parse_awk_expr(&strip_awk_newlines(&toks[i + 2..c_end]))?;
+        let (body, after) = parse_single_or_block(toks, c_end + 1, depth + 1)?;
         return Ok((AwkStmt::While { cond, body }, after));
     }
 
@@ -3168,7 +6318,7 @@ fn parse_one_awk_stmt(toks: &[AwkTok], i: usize) -> Result<(AwkStmt, usize), Str
         }
         let c_end = matching_close(toks, i + 1, "(", ")").ok_or("awk: unmatched '(' in for")?;
         let header = strip_awk_newlines(&toks[i + 2..c_end]);
-        let (body, after) = parse_single_or_block(toks, c_end + 1)?;
+        let (body, after) = parse_single_or_block(toks, c_end + 1, depth + 1)?;
         if header.len() == 3 {
             if let (AwkTok::Ident(v), AwkTok::Ident(kw), AwkTok::Ident(arr)) =
                 (&header[0], &header[1], &header[2])
@@ -3185,7 +6335,7 @@ fn parse_one_awk_stmt(toks: &[AwkTok], i: usize) -> Result<(AwkStmt, usize), Str
                 }
             }
         }
-        let parts = split_top_semicolons(&header);
+        let parts = split_top_semicolons(&header)?;
         if parts.len() != 3 {
             return Err("awk: malformed for(...) header".into());
         }
@@ -3194,7 +6344,11 @@ fn parse_one_awk_stmt(toks: &[AwkTok], i: usize) -> Result<(AwkStmt, usize), Str
         } else {
             Some(Box::new(parse_awk_simple(&parts[0])?))
         };
-        let cond = parts[1].clone();
+        let cond = if parts[1].is_empty() {
+            None
+        } else {
+            Some(parse_awk_expr(&parts[1])?)
+        };
         let step = if parts[2].is_empty() {
             None
         } else {
@@ -3203,21 +6357,44 @@ fn parse_one_awk_stmt(toks: &[AwkTok], i: usize) -> Result<(AwkStmt, usize), Str
         return Ok((AwkStmt::ForC { init, cond, step, body }, after));
     }
 
+    if matches!(&toks[i], AwkTok::Sym(s) if s == "{") {
+        let end = matching_close(toks, i, "{", "}").ok_or("awk: unmatched '{'")?;
+        let nested = parse_awk_stmts(&toks[i + 1..end], depth + 1)?;
+        return Ok((
+            AwkStmt::If {
+                cond: AwkExpr::Num(1.0),
+                then_b: nested,
+                else_b: Vec::new(),
+            },
+            end + 1,
+        ));
+    }
+
     let mut end = i;
     let mut paren = 0i32;
     let mut brack = 0i32;
     while end < toks.len() {
         match &toks[end] {
             AwkTok::Sym(s) if s == "(" => paren += 1,
-            AwkTok::Sym(s) if s == ")" => paren -= 1,
+            AwkTok::Sym(s) if s == ")" => {
+                paren -= 1;
+                if paren < 0 {
+                    return Err("awk: unmatched ')'".into());
+                }
+            }
             AwkTok::Sym(s) if s == "[" => brack += 1,
-            AwkTok::Sym(s) if s == "]" => brack -= 1,
-            AwkTok::Sym(s) if (s == ";" || s == "}") && paren <= 0 && brack <= 0 => break,
-            AwkTok::Newline if paren <= 0 && brack <= 0 => {
+            AwkTok::Sym(s) if s == "]" => {
+                brack -= 1;
+                if brack < 0 {
+                    return Err("awk: unmatched ']'".into());
+                }
+            }
+            AwkTok::Sym(s) if (s == ";" || s == "}") && paren == 0 && brack == 0 => break,
+            AwkTok::Newline if paren == 0 && brack == 0 => {
                 let cont = end > i
                     && matches!(
                         toks.get(end - 1),
-                        Some(AwkTok::Sym(s)) if matches!(s.as_str(), "," | "&&" | "||")
+                        Some(AwkTok::Sym(s)) if matches!(s.as_str(), "," | "&&" | "||" | "?" | ":")
                     );
                 if !cont {
                     break;
@@ -3227,12 +6404,15 @@ fn parse_one_awk_stmt(toks: &[AwkTok], i: usize) -> Result<(AwkStmt, usize), Str
         }
         end += 1;
     }
+    if paren != 0 || brack != 0 {
+        return Err("awk: unmatched delimiter in statement".into());
+    }
     if end == i {
-        return Ok((AwkStmt::ExprStmt(Vec::new()), (end + 1).min(toks.len())));
+        return Err("awk: unexpected token in statement".into());
     }
     let clean_stmt_toks = strip_awk_newlines(&toks[i..end]);
     let stmt = if clean_stmt_toks.is_empty() {
-        AwkStmt::ExprStmt(Vec::new())
+        AwkStmt::Noop
     } else {
         parse_awk_simple(&clean_stmt_toks)?
     };
@@ -3246,160 +6426,168 @@ fn parse_one_awk_stmt(toks: &[AwkTok], i: usize) -> Result<(AwkStmt, usize), Str
     Ok((stmt, next_i))
 }
 
-fn parse_single_or_block(toks: &[AwkTok], mut idx: usize) -> Result<(Vec<AwkStmt>, usize), String> {
+fn parse_single_or_block(
+    toks: &[AwkTok],
+    mut idx: usize,
+    depth: usize,
+) -> Result<(Vec<AwkStmt>, usize), String> {
+    if depth > MAX_EVAL_DEPTH {
+        return Err("awk: statement nesting exceeds maximum depth".into());
+    }
     while matches!(toks.get(idx), Some(AwkTok::Newline)) {
         idx += 1;
     }
     if matches!(toks.get(idx), Some(AwkTok::Sym(s)) if s == "{") {
         let end = matching_close(toks, idx, "{", "}").ok_or("awk: unmatched '{'")?;
-        Ok((parse_awk_stmts(&toks[idx + 1..end])?, end + 1))
+        Ok((parse_awk_stmts(&toks[idx + 1..end], depth + 1)?, end + 1))
     } else if idx < toks.len() {
-        let (stmt, next_i) = parse_one_awk_stmt(toks, idx)?;
+        let (stmt, next_i) = parse_one_awk_stmt(toks, idx, depth + 1)?;
         Ok((vec![stmt], next_i))
     } else {
-        Ok((Vec::new(), idx))
+        Err("awk: expected statement or block".into())
     }
 }
 
 fn parse_awk_simple(toks: &[AwkTok]) -> Result<AwkStmt, String> {
+    if toks.is_empty() {
+        return Ok(AwkStmt::Noop);
+    }
     match &toks[0] {
-        AwkTok::Ident(id) if id == "break" => Ok(AwkStmt::Break),
-        AwkTok::Ident(id) if id == "continue" => Ok(AwkStmt::Continue),
-        AwkTok::Ident(id) if id == "next" => Ok(AwkStmt::Next),
+        AwkTok::Ident(id) if id == "break" => {
+            if toks.len() > 1 {
+                return Err("awk: unexpected tokens after break".into());
+            }
+            Ok(AwkStmt::Break)
+        }
+        AwkTok::Ident(id) if id == "continue" => {
+            if toks.len() > 1 {
+                return Err("awk: unexpected tokens after continue".into());
+            }
+            Ok(AwkStmt::Continue)
+        }
+        AwkTok::Ident(id) if id == "next" => {
+            if toks.len() > 1 {
+                return Err("awk: unexpected tokens after next".into());
+            }
+            Ok(AwkStmt::Next)
+        }
         AwkTok::Ident(id) if id == "delete" => {
             let Some(AwkTok::Ident(arr)) = toks.get(1) else {
                 return Err("awk: delete requires an array or element".into());
             };
-            let idx_opt = if matches!(toks.get(2), Some(AwkTok::Sym(s)) if s == "[") {
+            let keys_opt = if matches!(toks.get(2), Some(AwkTok::Sym(s)) if s == "[") {
                 let end = matching_close(toks, 2, "[", "]").ok_or("awk: unmatched '[' in delete")?;
-                Some(toks[3..end].to_vec())
+                if end + 1 != toks.len() {
+                    return Err("awk: unexpected tokens after delete target".into());
+                }
+                let key_groups = split_top_commas(&toks[3..end])?;
+                if key_groups.is_empty() || key_groups.iter().any(|g| g.is_empty()) {
+                    return Err("awk: empty subscript in delete".into());
+                }
+                let mut key_exprs = Vec::with_capacity(key_groups.len());
+                for g in key_groups {
+                    key_exprs.push(parse_awk_expr(&g)?);
+                }
+                Some(key_exprs)
             } else {
+                if toks.len() > 2 {
+                    return Err("awk: unexpected tokens after delete array".into());
+                }
                 None
             };
             Ok(AwkStmt::Delete {
                 arr: arr.clone(),
-                idx: idx_opt,
+                keys: keys_opt,
             })
-        }
-        AwkTok::Sym(op) if (op == "++" || op == "--") && toks.len() >= 2 => {
-            if let AwkTok::Ident(name) = &toks[1] {
-                let idx_opt = if matches!(toks.get(2), Some(AwkTok::Sym(s)) if s == "[") {
-                    matching_close(toks, 2, "[", "]").map(|end| toks[3..end].to_vec())
-                } else {
-                    None
-                };
-                return Ok(AwkStmt::Inc {
-                    name: name.clone(),
-                    idx: idx_opt,
-                    delta: if op == "++" { 1.0 } else { -1.0 },
-                });
-            }
-            if let AwkTok::Field(inner) = &toks[1] {
-                return Ok(AwkStmt::AssignField {
-                    idx_toks: vec![(**inner).clone()],
-                    op: if op == "++" { "+=".into() } else { "-=".into() },
-                    rhs: vec![AwkTok::Num(1.0)],
-                });
-            }
-            Ok(AwkStmt::ExprStmt(toks.to_vec()))
         }
         AwkTok::Ident(id) if id == "exit" => {
             let expr = if toks.len() > 1 {
-                Some(toks[1..].to_vec())
+                Some(parse_awk_expr(&toks[1..])?)
             } else {
                 None
             };
             Ok(AwkStmt::Exit(expr))
         }
-        AwkTok::Ident(id) if id == "print" => {
-            let arg_toks = &toks[1..];
-            let exprs = if arg_toks.is_empty() {
-                Vec::new()
-            } else {
-                split_top_commas(arg_toks)
-            };
-            Ok(AwkStmt::Print(exprs))
-        }
-        AwkTok::Ident(id) if id == "printf" => {
-            let arg_toks = &toks[1..];
-            let trimmed = if matches!(arg_toks.first(), Some(AwkTok::Sym(s)) if s == "(")
-                && matching_close(arg_toks, 0, "(", ")") == Some(arg_toks.len() - 1)
-            {
-                &arg_toks[1..arg_toks.len() - 1]
-            } else {
-                arg_toks
-            };
-            Ok(AwkStmt::Printf(split_top_commas(trimmed)))
-        }
-        AwkTok::Field(inner) => {
-            if let Some(AwkTok::Sym(op)) = toks.get(1) {
-                if op == "++" || op == "--" {
-                    return Ok(AwkStmt::AssignField {
-                        idx_toks: vec![(**inner).clone()],
-                        op: if op == "++" { "+=".into() } else { "-=".into() },
-                        rhs: vec![AwkTok::Num(1.0)],
-                    });
-                }
-                if matches!(op.as_str(), "=" | "+=" | "-=" | "*=" | "/=") {
-                    return Ok(AwkStmt::AssignField {
-                        idx_toks: vec![(**inner).clone()],
-                        op: op.clone(),
-                        rhs: toks[2..].to_vec(),
-                    });
-                }
-            }
-            Ok(AwkStmt::ExprStmt(toks.to_vec()))
-        }
-        AwkTok::Sym(s) if s == "$" && matches!(toks.get(1), Some(AwkTok::Sym(p)) if p == "(") => {
-            let end = matching_close(toks, 1, "(", ")").ok_or("awk: unmatched '(' in $()")?;
-            let idx_toks = toks[2..end].to_vec();
-            if let Some(AwkTok::Sym(op)) = toks.get(end + 1) {
-                if op == "++" || op == "--" {
-                    return Ok(AwkStmt::AssignField {
-                        idx_toks,
-                        op: if op == "++" { "+=".into() } else { "-=".into() },
-                        rhs: vec![AwkTok::Num(1.0)],
-                    });
-                }
-                if matches!(op.as_str(), "=" | "+=" | "-=" | "*=" | "/=") {
-                    return Ok(AwkStmt::AssignField {
-                        idx_toks,
-                        op: op.clone(),
-                        rhs: toks[end + 2..].to_vec(),
-                    });
-                }
-            }
-            Ok(AwkStmt::ExprStmt(toks.to_vec()))
-        }
-        AwkTok::Ident(name) => {
-            let (idx_opt, after_lhs) = if matches!(toks.get(1), Some(AwkTok::Sym(s)) if s == "[") {
-                let end = matching_close(toks, 1, "[", "]").ok_or("awk: unmatched '['")?;
-                (Some(toks[2..end].to_vec()), end + 1)
-            } else {
-                (None, 1)
-            };
-            if let Some(AwkTok::Sym(op)) = toks.get(after_lhs) {
-                if op == "++" || op == "--" {
-                    return Ok(AwkStmt::Inc {
-                        name: name.clone(),
-                        idx: idx_opt,
-                        delta: if op == "++" { 1.0 } else { -1.0 },
-                    });
-                }
-                if matches!(op.as_str(), "=" | "+=" | "-=" | "*=" | "/=") {
-                    return Ok(AwkStmt::Assign {
-                        name: name.clone(),
-                        idx: idx_opt,
-                        op: op.clone(),
-                        rhs: toks[after_lhs + 1..].to_vec(),
-                    });
-                }
-            }
-            Ok(AwkStmt::ExprStmt(toks.to_vec()))
-        }
-        _ => Ok(AwkStmt::ExprStmt(toks.to_vec())),
+        AwkTok::Ident(id) if id == "print" => parse_awk_output_stmt(&toks[1..], false),
+        AwkTok::Ident(id) if id == "printf" => parse_awk_output_stmt(&toks[1..], true),
+        _ => Ok(AwkStmt::ExprStmt(parse_awk_expr(toks)?)),
     }
 }
+
+/// A `print` / `printf` argument list split from its output redirection.
+type AwkOutputParts<'a> = (&'a [AwkTok], Option<(bool, &'a [AwkTok])>);
+
+/// Splits the tokens after `print` / `printf` at the first top-level `>` or `>>`. A `>`
+/// nested inside `(...)` or `[...]` is left alone, so `print (a > b)` stays a comparison
+/// while `print a > "file"` redirects. The `bool` is true for `>>` (append).
+fn split_awk_output_redirect(toks: &[AwkTok]) -> Result<AwkOutputParts<'_>, String> {
+    let mut paren = 0i32;
+    let mut brack = 0i32;
+    for (i, tok) in toks.iter().enumerate() {
+        let AwkTok::Sym(s) = tok else { continue };
+        match s.as_str() {
+            "(" => paren += 1,
+            ")" => paren -= 1,
+            "[" => brack += 1,
+            "]" => brack -= 1,
+            ">" | ">>" if paren == 0 && brack == 0 => {
+                let target = &toks[i + 1..];
+                if target.is_empty() {
+                    return Err(format!("awk: expected a file expression after '{s}'"));
+                }
+                return Ok((&toks[..i], Some((s == ">>", target))));
+            }
+            _ => {}
+        }
+    }
+    Ok((toks, None))
+}
+
+fn parse_awk_output_stmt(toks: &[AwkTok], is_printf: bool) -> Result<AwkStmt, String> {
+    let (arg_toks, redirect_toks) = split_awk_output_redirect(toks)?;
+    let redirect = match redirect_toks {
+        Some((append, target_toks)) => {
+            if split_awk_output_redirect(target_toks)?.1.is_some() {
+                return Err(
+                    "awk: more than one output redirection in a statement (parenthesize a '>' comparison)"
+                        .into(),
+                );
+            }
+            Some(Box::new(AwkRedirect {
+                append,
+                target: parse_awk_expr(target_toks)?,
+            }))
+        }
+        None => None,
+    };
+    let inner = if matches!(arg_toks.first(), Some(AwkTok::Sym(s)) if s == "(")
+        && matching_close(arg_toks, 0, "(", ")") == Some(arg_toks.len() - 1)
+    {
+        &arg_toks[1..arg_toks.len() - 1]
+    } else {
+        arg_toks
+    };
+    let mut exprs = Vec::new();
+    if !inner.is_empty() {
+        for g in split_top_commas(inner)? {
+            exprs.push(parse_awk_expr(&g)?);
+        }
+    }
+    if !is_printf {
+        return Ok(AwkStmt::Print(exprs, redirect));
+    }
+    if exprs.is_empty() {
+        return Err("awk: printf requires a format string".into());
+    }
+    Ok(AwkStmt::Printf(exprs, redirect))
+}
+
+pub(crate) const AWK_SPECS: &[FlagSpec] = &[
+    FlagSpec::str("field_sep", Some('F'), Some("field-separator")),
+    FlagSpec::str("var", Some('v'), Some("assign")),
+    FlagSpec::str("progfile", Some('f'), Some("file")),
+    FlagSpec::flag("help", Some('h'), Some("help")),
+];
 
 pub(crate) fn run_awk_sync(
     args: &[String],
@@ -3409,118 +6597,72 @@ pub(crate) fn run_awk_sync(
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
-    let mut vm = AwkVm {
-        fs: " ".to_string(),
-        ofs: " ".to_string(),
-        ..Default::default()
-    };
-    let mut program: Option<String> = None;
-    let mut files = Vec::new();
-    let mut after_dashdash = false;
-    let mut i = 0;
-
-    while i < args.len() {
-        let a = &args[i];
-        if !after_dashdash && a == "--" {
-            after_dashdash = true;
-            i += 1;
-            continue;
-        }
-        if !after_dashdash {
-            match a.as_str() {
-                "-F" => {
-                    i += 1;
-                    let Some(v) = args.get(i) else {
-                        let _ = stderr.write_line("awk: -F requires a separator");
-                        return 2;
-                    };
-                    vm.fs = v.clone();
-                    vm.vars.insert("FS".to_string(), v.clone());
-                }
-                "-v" => {
-                    i += 1;
-                    if let Some(v) = args.get(i) {
-                        if let Some((k, val)) = v.split_once('=') {
-                            if k == "FS" {
-                                vm.fs = val.to_string();
-                            } else if k == "OFS" {
-                                vm.ofs = val.to_string();
-                            }
-                            vm.set_var(k.to_string(), val.to_string());
-                        }
-                    }
-                }
-                s if s.starts_with("-F") && s.len() > 2 => {
-                    vm.fs = s[2..].to_string();
-                    vm.vars.insert("FS".to_string(), vm.fs.clone());
-                }
-                s if s.starts_with("-v") && s.len() > 2 => {
-                    if let Some((k, val)) = s[2..].split_once('=') {
-                        if k == "FS" {
-                            vm.fs = val.to_string();
-                        } else if k == "OFS" {
-                            vm.ofs = val.to_string();
-                        }
-                        vm.set_var(k.to_string(), val.to_string());
-                    }
-                }
-                s if s.starts_with('-') && s.len() > 1 => {
-                    let _ = stderr.write_line(&format!("awk: unsupported flag '{s}'"));
-                    return 2;
-                }
-                _ => {
-                    if program.is_none() {
-                        program = Some(a.clone());
-                    } else {
-                        files.push(a.clone());
-                    }
-                }
-            }
-        } else if program.is_none() {
-            program = Some(a.clone());
-        } else {
-            files.push(a.clone());
-        }
-        i += 1;
-    }
-
-    let Some(prog_src) = program else {
-        let _ = stderr.write_line("awk: missing program");
-        return 2;
-    };
-    let rules = match parse_awk_program(&prog_src) {
-        Ok(r) => r,
+    let parsed = match PosixArgParser::parse(
+        "awk",
+        AWK_SPECS,
+        args,
+        ParseOptions {
+            stop_at_first_positional: true,
+            ..Default::default()
+        },
+    ) {
+        Ok(p) => p,
         Err(e) => {
             let _ = stderr.write_line(&e);
             return 2;
         }
     };
-
-    for r in &rules {
-        if vm.exit_code.is_some() {
-            break;
-        }
-        if matches!(r.pat, AwkPat::Begin) {
-            vm.exec_block(&r.body);
-        }
+    if parsed.has("help") {
+        let usage = PosixArgParser::format_usage(
+            "awk",
+            "[OPTIONS] 'PROGRAM' [FILE...]\n       awk [OPTIONS] -f PROGFILE [FILE...]",
+            "Pattern scanning and text processing language.",
+            AWK_SPECS,
+        );
+        pipe_bytes(stdout, stderr, usage.as_bytes(), b"");
+        return 0;
     }
 
-    let has_non_begin = rules.iter().any(|r| !matches!(r.pat, AwkPat::Begin));
-    if vm.exit_code.is_none() && has_non_begin {
-        let targets = if files.is_empty() { vec!["-".to_string()] } else { files };
-        for f in targets {
-            if vm.exit_code.is_some() {
-                break;
-            }
-            let data_arc: Arc<Vec<u8>> = if f == "-" {
-                let mut raw = Vec::new();
-                if let Err(e) = stdin.clone().pipe_to(&mut raw) {
-                    let _ = stderr.write_line(&format!("awk: {f}: {e}"));
-                    return 2;
-                }
-                Arc::new(raw)
+    let mut vm = AwkVm {
+        fs: " ".to_string(),
+        ofs: " ".to_string(),
+        stats: Some(ctx.stats.clone()),
+        io: AwkIo {
+            ctx: Some(ctx.clone()),
+            cwd: cwd.to_path_buf(),
+            stdin: Some(stdin),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    if let Some(sep) = parsed.last_str("field_sep") {
+        let unesc = unescape_awk_string(sep);
+        vm.fs = unesc.clone();
+        vm.vars.insert("FS".to_string(), AwkVal::Str(unesc));
+    }
+    for v in parsed.strs("var") {
+        let Some((k, raw_val)) = v.split_once('=') else {
+            let _ = stderr.write_line(&format!("awk: invalid -v assignment '{v}' (expected var=value)"));
+            return 2;
+        };
+        if k.is_empty() {
+            let _ = stderr.write_line(&format!("awk: invalid -v assignment '{v}' (empty variable name)"));
+            return 2;
+        }
+        let unesc = unescape_awk_string(raw_val);
+        vm.set_var(k.to_string(), AwkVal::from_input(unesc));
+    }
+
+    let progfiles: Vec<String> = parsed.strs("progfile").into_iter().map(str::to_string).collect();
+    let pos = parsed.into_positionals();
+    let (prog_src, files): (String, Vec<String>) = if !progfiles.is_empty() {
+        let mut combined = String::new();
+        for pf in progfiles {
+            let bytes = if crate::shell::fence::is_null_device(&pf) {
+                Arc::new(Vec::new())
             } else {
-                let full = match ctx.resolve_path(cwd, &f, PathAccess::Read) {
+                let full = match ctx.resolve_path(cwd, &pf, PathAccess::Read) {
                     Ok(p) => p,
                     Err(msg) => {
                         let _ = stderr.write_line(&msg);
@@ -3530,241 +6672,153 @@ pub(crate) fn run_awk_sync(
                 match workspace_cache::global().read_file_verified(&full) {
                     Ok(b) => b,
                     Err(e) => {
-                        let _ = stderr.write_line(&format!("awk: {f}: {e}"));
+                        let _ = stderr.write_line(&format!("awk: {pf}: {e}"));
                         return 2;
                     }
                 }
             };
-            let text = String::from_utf8_lossy(&data_arc);
-            vm.fnr = 0;
-            for raw_line in text.lines() {
-                if vm.exit_code.is_some() {
+            let dec_pf =
+                crate::encoding::decode_bytes_smart(&bytes, ctx.fallback_preference(), true);
+            ctx.record_lossy_replacements(dec_pf.invalid_sequences);
+            let clean = dec_pf.text.strip_prefix('\u{feff}').unwrap_or(&dec_pf.text);
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(clean);
+        }
+        (combined, pos)
+    } else {
+        let Some(first) = pos.first() else {
+            let _ = stderr.write_line("awk: missing program");
+            return 2;
+        };
+        (first.clone(), pos[1..].to_vec())
+    };
+
+    let rules = match parse_awk_program(&prog_src) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = stderr.write_line(&e);
+            return 2;
+        }
+    };
+
+    vm.io.main_files = if files.is_empty() {
+        VecDeque::from(["-".to_string()])
+    } else {
+        files.into()
+    };
+
+    let outcome = awk_run_rules(&mut vm, &rules);
+    // Redirect writers are flushed and closed on every way out, error exits included.
+    let close_err = vm.close_all_streams();
+    if !vm.err_out.is_empty() {
+        let _ = stderr.write_all(vm.err_out.as_bytes());
+    }
+    let pending_exit = match outcome {
+        Ok(pending_exit) => pending_exit,
+        Err(fatal) => {
+            let _ = stderr.write_line(&fatal.msg);
+            return fatal.code;
+        }
+    };
+
+    pipe_bytes(stdout, stderr, vm.out.as_bytes(), b"");
+    if vm.aborted() {
+        return 124;
+    }
+    let explicit_exit = vm.exit_code.or(pending_exit);
+    // An input failure that a `getline` swallowed (it only returned -1) and a failed final
+    // write still fail the run, unless the program chose its own exit status.
+    let deferred = match (vm.io.main_err.take(), close_err) {
+        (Some(fatal), _) => Some((fatal.msg, fatal.code)),
+        (None, Some(msg)) => Some((msg, 2)),
+        (None, None) => None,
+    };
+    match deferred {
+        Some((msg, code)) => {
+            let _ = stderr.write_line(&msg);
+            explicit_exit.unwrap_or(code)
+        }
+        None => explicit_exit.unwrap_or(0),
+    }
+}
+
+/// Evaluates one main-rule pattern against the current record.
+fn awk_rule_matches(vm: &mut AwkVm, pat: &AwkPat, range_active: &mut bool) -> Result<bool, String> {
+    Ok(match pat {
+        AwkPat::Always => true,
+        AwkPat::Begin | AwkPat::End => false,
+        // Matched against the live `$0`: an earlier rule or a `getline` may have replaced it.
+        AwkPat::Regex(rm) => rm.is_match(vm.field_str(0).as_bytes()).unwrap_or(false),
+        AwkPat::Expr(expr) => vm.eval_expr(expr, 0)?.is_truthy(),
+        AwkPat::Range(start_e, end_e) => {
+            if *range_active {
+                if vm.eval_expr(end_e, 0)?.is_truthy() {
+                    *range_active = false;
+                }
+                true
+            } else if vm.eval_expr(start_e, 0)?.is_truthy() {
+                *range_active = !vm.eval_expr(end_e, 0)?.is_truthy();
+                true
+            } else {
+                false
+            }
+        }
+    })
+}
+
+/// Runs `BEGIN` rules, the main-input rule loop, then `END` rules. Returns the exit status
+/// requested by an `exit` before `END` (if any); `vm.exit_code` holds one requested in `END`.
+fn awk_run_rules(vm: &mut AwkVm, rules: &[AwkRule]) -> Result<Option<i32>, AwkFatal> {
+    let runtime = |msg: String| AwkFatal { msg, code: 2 };
+
+    for r in rules {
+        if vm.exit_code.is_some() || vm.aborted() {
+            break;
+        }
+        if matches!(r.pat, AwkPat::Begin) {
+            vm.exec_block(&r.body, 0).map_err(runtime)?;
+        }
+    }
+
+    let mut range_active = vec![false; rules.len()];
+    let has_non_begin = rules.iter().any(|r| !matches!(r.pat, AwkPat::Begin));
+    if has_non_begin {
+        // The loop and `getline` pull from the same cursor, so a record consumed by
+        // `getline` inside a rule is never handed to the rules a second time.
+        while vm.exit_code.is_none() && !vm.aborted() && vm.next_main_record()? {
+            vm.next_flag = false;
+            for (rule_idx, r) in rules.iter().enumerate() {
+                if vm.next_flag || vm.exit_code.is_some() || vm.aborted() {
                     break;
                 }
-                let line = raw_line.trim_end_matches('\r');
-                vm.nr += 1;
-                vm.fnr += 1;
-                vm.next_flag = false;
-                vm.split_fields(line);
-
-                for r in &rules {
-                    if vm.next_flag || vm.exit_code.is_some() {
-                        break;
-                    }
-                    let matched = match &r.pat {
-                        AwkPat::Always => true,
-                        AwkPat::Begin | AwkPat::End => false,
-                        AwkPat::Regex(rm) => rm.is_match(line.as_bytes()).unwrap_or(false),
-                        AwkPat::Expr(toks) => is_truthy(&vm.eval_tokens(toks)),
-                    };
-                    if matched {
-                        vm.exec_block(&r.body);
-                    }
+                if awk_rule_matches(vm, &r.pat, &mut range_active[rule_idx]).map_err(runtime)? {
+                    vm.exec_block(&r.body, 0).map_err(runtime)?;
                 }
             }
         }
     }
 
     let pending_exit = vm.exit_code.take();
-    for r in &rules {
-        if vm.exit_code.is_some() {
-            break;
-        }
-        if matches!(r.pat, AwkPat::End) {
-            vm.exec_block(&r.body);
-        }
-    }
-
-    pipe_bytes(stdout, stderr, vm.out.as_bytes(), b"");
-    vm.exit_code.or(pending_exit).unwrap_or(0)
-}
-
-// In-process `date`, `hostname`, `whoami` and `printenv`, each ~1 ms cheaper than spawning the
-// real tool. Each returns `None` for anything it does not reproduce exactly, so the caller runs
-// the real binary instead.
-
-/// Whether the C library's own `strftime` (C locale here, since Rust never calls `setlocale`)
-/// prints what `/bin/date` would under the caller's locale: C, POSIX or US English.
-#[cfg(target_os = "macos")]
-fn time_locale_matches_c() -> bool {
-    let effective = ["LC_ALL", "LC_TIME", "LANG"]
-        .iter()
-        .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()));
-    match effective {
-        None => true,
-        Some(v) => v == "C" || v == "POSIX" || v.starts_with("C.") || v.starts_with("en_US"),
-    }
-}
-
-/// `date`, `date -u` and `date [-u] +FORMAT`.
-#[cfg(target_os = "macos")]
-pub(crate) fn run_date_sync(args: &[String]) -> Option<(i32, String, String)> {
-    if !time_locale_matches_c() {
-        return None;
-    }
-    let mut utc = false;
-    let mut format: Option<&str> = None;
-    for a in args {
-        match a.as_str() {
-            "-u" | "--utc" | "--universal" if format.is_none() => utc = true,
-            f if format.is_none() && f.starts_with('+') => format = Some(&f[1..]),
-            _ => return None,
-        }
-    }
-    let fmt = format.unwrap_or("%a %b %e %H:%M:%S %Z %Y");
-    // `/bin/date -u` switches TZ to UTC; on a `gmtime` struct `strftime` still takes `%z` from
-    // the local zone and `%s`/`%+` through `mktime`, so those need the real `date`.
-    if utc && ["%z", "%s", "%+"].iter().any(|seq| fmt.contains(seq)) {
-        return None;
-    }
-    if fmt.is_empty() {
-        return Some((0, "\n".to_string(), String::new()));
-    }
-    let c_fmt = std::ffi::CString::new(fmt).ok()?;
-    // SAFETY: `time`, `gmtime_r`, `localtime_r` and `strftime` only write the buffers passed in.
-    unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        let converted = if utc {
-            libc::gmtime_r(&now, &mut tm)
-        } else {
-            libc::localtime_r(&now, &mut tm)
-        };
-        if converted.is_null() {
-            return None;
-        }
-        let mut buf = vec![0u8; 256 + fmt.len() * 16];
-        let n = libc::strftime(buf.as_mut_ptr().cast(), buf.len(), c_fmt.as_ptr(), &tm);
-        if n == 0 {
-            // Either an empty expansion or one that did not fit: let `/bin/date` decide.
-            return None;
-        }
-        buf.truncate(n);
-        let mut out = String::from_utf8(buf).ok()?;
-        out.push('\n');
-        Some((0, out, String::new()))
-    }
-}
-
-/// `hostname`, `hostname -s` and `hostname -f`.
-#[cfg(target_os = "macos")]
-pub(crate) fn run_hostname_sync(args: &[String]) -> Option<(i32, String, String)> {
-    let short = match args {
-        [] => false,
-        [flag] if flag == "-s" => true,
-        [flag] if flag == "-f" => false,
-        _ => return None,
-    };
-    let mut buf = [0u8; 256];
-    // SAFETY: `gethostname` writes at most `buf.len()` bytes into `buf`.
-    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
-        return None;
-    }
-    let end = buf.iter().position(|&b| b == 0)?;
-    let mut name = String::from_utf8(buf[..end].to_vec()).ok()?;
-    if short {
-        if let Some(dot) = name.find('.') {
-            name.truncate(dot);
-        }
-    }
-    name.push('\n');
-    Some((0, name, String::new()))
-}
-
-/// `whoami`: the effective user's login name.
-#[cfg(target_os = "macos")]
-pub(crate) fn run_whoami_sync(args: &[String]) -> Option<(i32, String, String)> {
-    if !args.is_empty() {
-        return None;
-    }
-    // SAFETY: `getpwuid_r` fills `pwd` from `buf`; `result` is null unless the entry was found.
-    unsafe {
-        let mut pwd: libc::passwd = std::mem::zeroed();
-        let mut buf = vec![0 as libc::c_char; 4096];
-        let mut result: *mut libc::passwd = std::ptr::null_mut();
-        let rc = libc::getpwuid_r(libc::geteuid(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result);
-        if rc != 0 || result.is_null() || pwd.pw_name.is_null() {
-            return None;
-        }
-        let name = std::ffi::CStr::from_ptr(pwd.pw_name).to_str().ok()?;
-        Some((0, format!("{name}\n"), String::new()))
-    }
-}
-
-/// `printenv` and `printenv NAME...` over the environment an external `printenv` would get.
-#[cfg(target_os = "macos")]
-pub(crate) fn run_printenv_sync(
-    args: &[String],
-    env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
-) -> Option<(i32, String, String)> {
-    if args.iter().any(|a| a.starts_with('-')) {
-        return None;
-    }
-    let env = if env.is_empty() {
-        runner::cached_process_env_ref()
-    } else {
-        env
-    };
-    let mut out = String::new();
-    if args.is_empty() {
-        for (k, v) in env {
-            out.push_str(k.to_str()?);
-            out.push('=');
-            out.push_str(v.to_str()?);
-            out.push('\n');
-        }
-        return Some((0, out, String::new()));
-    }
-    let mut code = 0;
-    for name in args {
-        match env.get(OsStr::new(name)) {
-            Some(v) => {
-                out.push_str(v.to_str()?);
-                out.push('\n');
+    // A `next` on the last record ends that record's rules only: END rules always run.
+    vm.next_flag = false;
+    if !vm.aborted() {
+        for r in rules {
+            if vm.exit_code.is_some() || vm.aborted() {
+                break;
             }
-            None => code = 1,
+            if matches!(r.pat, AwkPat::End) {
+                vm.exec_block(&r.body, 0).map_err(runtime)?;
+            }
         }
     }
-    Some((code, out, String::new()))
+    Ok(pending_exit)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn in_process_system_tools_match_the_real_binaries() {
-        fn real(cmd: &str, args: &[&str]) -> String {
-            let out = std::process::Command::new(cmd).args(args).output().unwrap();
-            String::from_utf8(out.stdout).unwrap()
-        }
-        let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
-        if time_locale_matches_c() {
-            for args in [&["+%Y %Z %z"][..], &["-u", "+%Y %Z %j"], &["+%j|%e|%a %b"]] {
-                let (code, out, _) = run_date_sync(&s(args)).unwrap();
-                assert_eq!(code, 0);
-                assert_eq!(out, real("/bin/date", args), "date {args:?}");
-            }
-            assert!(run_date_sync(&s(&[])).unwrap().1.ends_with('\n'));
-            // Local epoch seconds are right; UTC offsets and epochs go to /bin/date.
-            let epoch: u64 = run_date_sync(&s(&["+%s"])).unwrap().1.trim().parse().unwrap();
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-            assert!(now.abs_diff(epoch) <= 2);
-            assert!(run_date_sync(&s(&["-u", "+%z"])).is_none());
-            assert!(run_date_sync(&s(&["-u", "+%s"])).is_none());
-        }
-        assert!(run_date_sync(&s(&["-d", "yesterday"])).is_none());
-        assert!(run_date_sync(&s(&["-r", "0"])).is_none());
-        for args in [&[][..], &["-s"]] {
-            assert_eq!(run_hostname_sync(&s(args)).unwrap().1, real("/bin/hostname", args));
-        }
-        assert!(run_hostname_sync(&s(&["-x"])).is_none());
-        assert_eq!(run_whoami_sync(&[]).unwrap().1, real("/usr/bin/whoami", &[]));
-        let (code, out, _) = run_printenv_sync(&s(&["HOME", "FASTSH_SURELY_UNSET_VAR"]), &HashMap::new()).unwrap();
-        assert_eq!(code, 1);
-        assert_eq!(out, real("/usr/bin/printenv", &["HOME"]));
-    }
 
     #[test]
     fn printf_formatting_reuse_and_no_arg_unescaping() {
@@ -3777,9 +6831,36 @@ mod tests {
         let reused = format_printf("%s,", &["a".into(), "b".into(), "c".into()]);
         assert_eq!(reused, "a,b,c,");
 
-        // In awk printf (unescape_fmt = false), %s values must never be escape-decoded.
-        let awk_out = format_printf_inner("%s\n", &[r"a\nb".into()], false);
+        // In awk printf (unescape_fmt = false, repeat_fmt = false), %s values must never be escape-decoded.
+        let awk_out = format_printf_inner("%s\n", &[r"a\nb".into()], false, false);
         assert_eq!(awk_out, "a\\nb\n");
+
+        // awk printf must NOT repeat format string across extra args (Issue #19)
+        let awk_no_repeat =
+            format_printf_inner("%s,", &["a".into(), "b".into(), "c".into()], false, false);
+        assert_eq!(awk_no_repeat, "a,");
+    }
+
+    #[test]
+    fn printf_and_awk_byte_escapes_forming_utf8_emit_the_character() {
+        // POSIX `\ddd` and bash `\xHH` write bytes, so a run of escapes that spells a UTF-8
+        // sequence must print that character, not one Latin-1 char per byte.
+        let out = format_printf(r"\303\251|\xc3\xa9|\xC3\xA9|\303\xa9|\xe2\x9c\x93|\xf0\x9f\x98\x80\n", &[]);
+        assert_eq!(out, "é|é|é|é|✓|😀\n");
+
+        let b_arg = format_printf("%b|%b", &[r"\0303\0251".into(), r"\xe2\x82\xac".into()]);
+        assert_eq!(b_arg, "é|€");
+
+        // Bytes that do not form a valid sequence keep the one-char-per-byte fallback without
+        // swallowing a valid sequence that follows, and octal values mask to one byte (& 0xFF).
+        let edge = format_printf(r"\xc3A|\xe9|\x41|\xc3\xc3\xa9|\xc0\x80|\xed\xa0\x80|\777\n", &[]);
+        assert_eq!(edge, "\u{c3}A|\u{e9}|A|\u{c3}é|\u{c0}\u{80}|\u{ed}\u{a0}\u{80}|\u{ff}\n");
+
+        // Sibling `awk` string literal escapes share the same UTF-8 byte-run decoder.
+        assert_eq!(
+            unescape_awk_string(r"\303\251|\xe2\x9c\x93|\xf0\x9f\x98\x80|\xc3A|\xz"),
+            "é|✓|😀|\u{c3}A|xz"
+        );
     }
 
     #[test]
@@ -3815,5 +6896,1719 @@ mod tests {
             .unwrap();
         assert_eq!(pinned_res.exit_code, 0, "stderr: {}", pinned_res.stderr);
         assert_eq!(pinned_res.stdout, "5\n");
+    }
+
+    #[tokio::test]
+    async fn printf_awk_and_nl_width_and_precision_are_capped() {
+        let p_w = format_printf("%999999999s", &["x".into()]);
+        assert_eq!(p_w.len(), MAX_FMT_WIDTH);
+        assert!(p_w.ends_with('x'));
+
+        let p_p = format_printf("%.999999999f", &["1.5".into()]);
+        assert!(p_p.len() <= MAX_FMT_WIDTH + 16);
+        assert!(p_p.starts_with("1.500"));
+
+        let awk_p = crate::shell::run_command(
+            "awk 'BEGIN { printf \"%999999999s\", \"ok\" }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(awk_p.exit_code, 0, "stderr: {}", awk_p.stderr);
+        assert_eq!(awk_p.stdout.len(), MAX_FMT_WIDTH);
+        assert!(awk_p.stdout.ends_with("ok"));
+
+        let nl_w = crate::shell::run_command("printf 'hello\\n' | nl -w 999999999", None, None)
+            .await
+            .unwrap();
+        assert_eq!(nl_w.exit_code, 0, "stderr: {}", nl_w.stderr);
+        assert!(nl_w.stdout.len() <= MAX_FMT_WIDTH + 32);
+        assert!(nl_w.stdout.contains("1\thello"));
+    }
+
+    #[test]
+    fn dirname_handles_root_and_drive_root_cleanly() {
+        let ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        let cwd = Path::new(".");
+        for (input, expected) in [
+            ("/", "/\n"),
+            ("///", "/\n"),
+            ("C:/", "C:/\n"),
+            (r"C:\", "C:/\n"),
+            ("C:", "C:/\n"),
+            ("foo", ".\n"),
+            ("a/b", "a\n"),
+        ] {
+            let (code, out, err) =
+                run_path_util_sync(PathUtilKind::Dirname, &[input.into()], cwd, &ctx);
+            assert_eq!(code, 0, "input={input} err={err}");
+            assert_eq!(out, expected, "input={input}");
+        }
+    }
+
+    #[tokio::test]
+    async fn awk_pratt_parser_unified_val_and_fail_closed_regressions() {
+        // 1. !seen[$0]++ deduplication (both as pattern and inside block)
+        let dedup = crate::shell::run_command(
+            "printf 'a\\nb\\na\\nc\\nb\\n' | awk '!seen[$0]++'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dedup.exit_code, 0, "stderr: {}", dedup.stderr);
+        assert_eq!(dedup.stdout.replace("\r\n", "\n"), "a\nb\nc\n");
+
+        // 2. `$1 in a` membership without auto-vivification
+        let mem = crate::shell::run_command(
+            "printf 'k1\\nk2\\nk3\\n' | awk 'BEGIN { a[\"k1\"]=1; a[\"k3\"]=1 } $1 in a { print $1 } END { print length(a) }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mem.exit_code, 0, "stderr: {}", mem.stderr);
+        assert_eq!(mem.stdout.replace("\r\n", "\n"), "k1\nk3\n2\n");
+
+        // 3. Concatenation vs arithmetic precedence: `"v=" $1 + 1`
+        let prec = crate::shell::run_command(
+            "printf '5\\n' | awk '{ print \"v=\" $1 + 1 }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(prec.exit_code, 0, "stderr: {}", prec.stderr);
+        assert_eq!(prec.stdout.trim(), "v=6");
+
+        // 4. `print($1,$2)` parenthesized multi-arg print + `-v OFS='\t'` escape handling
+        let print_paren = crate::shell::run_command(
+            "printf 'alpha beta\\n' | awk -v OFS='\\t' '{ print($1,$2) }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(print_paren.exit_code, 0, "stderr: {}", print_paren.stderr);
+        assert_eq!(print_paren.stdout, "alpha\tbeta\n");
+
+        // 5. `/START/,/END/` range pattern (including multiple ranges)
+        let range = crate::shell::run_command(
+            "printf 'skip\\nSTART\\nin1\\nin2\\nEND\\nmid\\nSTART\\nEND\\nafter\\n' | awk '/START/,/END/'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(range.exit_code, 0, "stderr: {}", range.stderr);
+        assert_eq!(
+            range.stdout.replace("\r\n", "\n"),
+            "START\nin1\nin2\nEND\nSTART\nEND\n"
+        );
+
+        // 6. `length(arr)` after split / insert / delete
+        let arr_len = crate::shell::run_command(
+            "awk 'BEGIN { n = split(\"x:y:z\", a, \":\"); delete a[2]; print n, length(a) }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(arr_len.exit_code, 0, "stderr: {}", arr_len.stderr);
+        assert_eq!(arr_len.stdout.trim(), "3 2");
+
+        // 7. Numeric vs string comparison semantics (`$1 > 5` on "20" vs "5")
+        let cmp_res = crate::shell::run_command(
+            "printf '20\\n4\\n' | awk '$1 > 5 { print $1 }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cmp_res.exit_code, 0, "stderr: {}", cmp_res.stderr);
+        assert_eq!(cmp_res.stdout.trim(), "20");
+
+        // 8. Fail-closed syntax errors and depth overflow MUST return exit 2 (never silent "" + exit 0)
+        let deep_awk = format!("awk 'BEGIN {{ print {}1{} }}'", "(".repeat(200), ")".repeat(200));
+        for bad_cmd in [
+            "awk '1 +'",
+            "awk '{ 1 + }'",
+            "awk 'BEGIN { print (1 }'",
+            "awk 'BEGIN { \"unterminated }'",
+            "awk 'BEGIN { /unterminated }'",
+            "awk 'BEGIN { nope_fn(1) }'",
+            "awk -v bad_no_eq '{print}'",
+            deep_awk.as_str(),
+        ] {
+            let r = crate::shell::run_command(bad_cmd, None, None).await.unwrap();
+            assert_eq!(r.exit_code, 2, "expected exit 2 for `{bad_cmd}`, got out=`{}` err=`{}`", r.stdout, r.stderr);
+        }
+    }
+
+    #[tokio::test]
+    async fn posix_flags_and_64bit_printf_edge_cases() {
+        let base = std::env::temp_dir().join(format!("fastsh_t2_flags_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("a.txt"), "one\n").unwrap();
+        let cwd_str = base.to_string_lossy().into_owned();
+
+        // cut -sf1 and cut -b1-5
+        let cut_sf = crate::shell::run_command("printf 'a:b\\nnodelim\\nc:d\\n' | cut -d: -sf1", None, None)
+            .await
+            .unwrap();
+        assert_eq!(cut_sf.exit_code, 0, "stderr: {}", cut_sf.stderr);
+        assert_eq!(cut_sf.stdout.replace("\r\n", "\n"), "a\nc\n");
+
+        let cut_b = crate::shell::run_command("printf 'abcdefg\\n' | cut -b1-5", None, None)
+            .await
+            .unwrap();
+        assert_eq!(cut_b.exit_code, 0, "stderr: {}", cut_b.stderr);
+        assert_eq!(cut_b.stdout.trim(), "abcde");
+
+        // tee -ai cluster
+        let tee_ai = crate::shell::run_command(
+            "printf 'two\\n' | tee -ai a.txt",
+            Some(&cwd_str),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tee_ai.exit_code, 0, "stderr: {}", tee_ai.stderr);
+        assert_eq!(fs::read_to_string(base.join("a.txt")).unwrap(), "one\ntwo\n");
+
+        // xargs -0r and --max-procs=
+        let xargs_0r_empty = crate::shell::run_command("printf '' | xargs -0r echo nope", None, None)
+            .await
+            .unwrap();
+        assert_eq!(xargs_0r_empty.exit_code, 0);
+        assert!(xargs_0r_empty.stdout.is_empty());
+
+        let xargs_0r_data = crate::shell::run_command(
+            "printf 'x\\0y\\0' | xargs -0r --max-procs=2 -n1 echo",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(xargs_0r_data.exit_code, 0, "stderr: {}", xargs_0r_data.stderr);
+        assert_eq!(xargs_0r_data.stdout.replace("\r\n", "\n"), "x\ny\n");
+
+        // du --summarize --human-readable
+        let du_sum = crate::shell::run_command("du --summarize --human-readable .", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(du_sum.exit_code, 0, "stderr: {}", du_sum.stderr);
+        assert!(du_sum.stdout.contains(".\n"));
+
+        // printf preserves negative numeric args & 64-bit ints & %#x
+        let p_neg = crate::shell::run_command("printf '%d' -5", None, None).await.unwrap();
+        assert_eq!(p_neg.exit_code, 0);
+        assert_eq!(p_neg.stdout, "-5");
+
+        let p_64 = crate::shell::run_command("printf '%d %#x' 9007199254740993 255", None, None)
+            .await
+            .unwrap();
+        assert_eq!(p_64.exit_code, 0);
+        assert_eq!(p_64.stdout, "9007199254740993 0xff");
+
+        // Invalid bounded integer flags fail closed
+        for bad in [
+            "printf 'x\\n' | xargs --max-procs=-1 echo",
+            "printf 'x\\n' | xargs --max-procs=abc echo",
+            "printf 'x\\n' | xargs -n 0 echo",
+            "printf 'x\\n' | nl -w 0",
+            "printf 'x\\n' | nl -w -3",
+            "printf 'x\\n' | fold -w 0",
+            "printf 'x\\n' | fold -w abc",
+            "du -d -1 .",
+        ] {
+            let r = crate::shell::run_command(bad, Some(&cwd_str), None).await.unwrap();
+            assert_ne!(r.exit_code, 0, "expected failure for `{bad}`");
+        }
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn wave3_track2_awk_printf_progfile_and_coreutils_polish() {
+        let base = std::env::temp_dir().join(format!("fastsh_w3_t2_text_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let outside = base.join("outside");
+        fs::create_dir_all(repo.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+
+        // 1. [Issue #19] awk POSIX printf (no repeat) + sprintf (no repeat)
+        let awk_printf = crate::shell::run_command(
+            r#"awk 'BEGIN{printf "%s,", "a","b","c"}'"#,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(awk_printf.exit_code, 0, "stderr: {}", awk_printf.stderr);
+        assert_eq!(awk_printf.stdout, "a,");
+
+        let awk_sprintf = crate::shell::run_command(
+            r#"awk 'BEGIN{print sprintf("%s,", "a","b","c")}'"#,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(awk_sprintf.exit_code, 0, "stderr: {}", awk_sprintf.stderr);
+        assert_eq!(awk_sprintf.stdout, "a,\n");
+
+        // 2. [Issue #19] awk -f <progfile> + --root fence
+        fs::write(repo.join("prog.awk"), "BEGIN { sum = 0 }\n{ sum += $1 }\nEND { printf \"%d\\n\", sum }\n").unwrap();
+        fs::write(repo.join("nums.txt"), "10\n20\n12\n").unwrap();
+        fs::write(outside.join("bad.awk"), "BEGIN { print \"escaped\" }\n").unwrap();
+
+        let awk_f = crate::shell::run_command_with_root(
+            "awk -f prog.awk nums.txt",
+            Some(&repo_str),
+            None,
+            Some(&repo),
+        )
+        .await
+        .unwrap();
+        assert_eq!(awk_f.exit_code, 0, "stderr: {}", awk_f.stderr);
+        assert_eq!(awk_f.stdout, "42\n");
+
+        let awk_f_blocked = crate::shell::run_command_with_root(
+            "awk -f ../outside/bad.awk nums.txt",
+            Some(&repo_str),
+            None,
+            Some(&repo),
+        )
+        .await
+        .unwrap();
+        assert_ne!(awk_f_blocked.exit_code, 0);
+        assert!(awk_f_blocked.stderr.contains("--root"));
+
+        // 3. printf 64-bit, -0xff, %#x, %b, \xHH, \uHHHH, \c
+        let pf_res = crate::shell::run_command(
+            r#"printf '%d %d %#x %b \x41\u0042 %s\n' 9007199254740993 -0xff 255 'a\tb\012c\x43\u0044' '\x41'"#,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pf_res.exit_code, 0, "stderr: {}", pf_res.stderr);
+        assert_eq!(pf_res.stdout, "9007199254740993 -255 0xff a\tb\ncCD AB \\x41\n");
+
+        let pf_stop = format_printf("%b-%s", &[r"hi\cignored".into(), "never".into()]);
+        assert_eq!(pf_stop, "hi");
+
+        // 4. tr: 3-digit octals, full POSIX [:class:], binary/CP932 byte preservation
+        let tr_oct = crate::shell::run_command("printf 'a b\\n' | tr ' ' '\\012'", None, None)
+            .await
+            .unwrap();
+        assert_eq!(tr_oct.exit_code, 0, "stderr: {}", tr_oct.stderr);
+        assert_eq!(tr_oct.stdout.replace("\r\n", "\n"), "a\nb\n");
+
+        let tr_classes = crate::shell::run_command(
+            "printf 'Ab1! \\t\\n' | tr -d '[:punct:][:blank:]' | tr '[:lower:]' '[:upper:]'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tr_classes.exit_code, 0, "stderr: {}", tr_classes.stderr);
+        assert_eq!(tr_classes.stdout.replace("\r\n", "\n"), "AB1\n");
+
+        let tr_xdigit = crate::shell::run_command(
+            "printf '09afAFZ!' | tr -cd '[:xdigit:]'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tr_xdigit.exit_code, 0);
+        assert_eq!(tr_xdigit.stdout, "09afAF");
+
+        // Binary / CP932 byte-safety in `tr` (non-UTF-8 bytes [0x8a, 0xbf] preserved verbatim)
+        let ctx_plain = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        let (tr_r, tr_w) = deno_task_shell::pipe();
+        let (out_r, mut out_w) = deno_task_shell::pipe();
+        let (err_r, mut err_w) = deno_task_shell::pipe();
+        let mut writer = tr_w;
+        writer.write_all(&[0x8a, 0xbf, b'a', b'b', 0xff]).unwrap();
+        drop(writer);
+        let tr_code = run_tr_sync(&["a".into(), "A".into()], tr_r, &mut out_w, &mut err_w);
+        drop(out_w);
+        drop(err_w);
+        let mut tr_out = Vec::new();
+        out_r.pipe_to(&mut tr_out).unwrap();
+        let mut tr_err = Vec::new();
+        err_r.pipe_to(&mut tr_err).unwrap();
+        assert_eq!(tr_code, 0);
+        assert_eq!(tr_out, vec![0x8a, 0xbf, b'A', b'b', 0xff]);
+        assert!(tr_err.is_empty());
+
+        // 5. cut: true -b byte slicing (non-UTF-8 safe) & error on -f 0 / inverted range -f 5-2
+        let bin_file = repo.join("raw.bin");
+        fs::write(&bin_file, [0x8a, 0xbf, b'X', b'Y', b'\n']).unwrap();
+        let (cut_out_r, mut cut_out_w) = deno_task_shell::pipe();
+        let (_cut_err_r, mut cut_err_w) = deno_task_shell::pipe();
+        let (_empty_in_r, empty_in_w) = deno_task_shell::pipe();
+        drop(empty_in_w);
+        let cut_code = run_cut_sync(
+            &["-b1-3".into(), "raw.bin".into()],
+            &repo,
+            &ctx_plain,
+            _empty_in_r,
+            &mut cut_out_w,
+            &mut cut_err_w,
+        );
+        drop(cut_out_w);
+        drop(cut_err_w);
+        let mut cut_bytes = Vec::new();
+        cut_out_r.pipe_to(&mut cut_bytes).unwrap();
+        assert_eq!(cut_code, 0);
+        assert_eq!(cut_bytes, vec![0x8a, 0xbf, b'X', b'\n']);
+
+        for bad_cut in [
+            "printf 'a:b\\n' | cut -d: -f 0",
+            "printf 'a:b\\n' | cut -d: -f 0-2",
+            "printf 'a:b\\n' | cut -d: -f 5-2",
+            "printf 'abcdef\\n' | cut -b 5-2",
+            "printf 'abcdef\\n' | cut -b 0",
+        ] {
+            let r = crate::shell::run_command(bad_cut, None, None).await.unwrap();
+            assert_ne!(r.exit_code, 0, "expected cut error for `{bad_cut}`");
+        }
+
+        // 6. stat: -c/--format and 1-line no-newline --lines
+        fs::write(repo.join("one_no_nl.txt"), "hello").unwrap();
+        fs::write(repo.join("empty.txt"), "").unwrap();
+        fs::write(repo.join("two_no_nl.txt"), "a\nb").unwrap();
+
+        let (sc1, sout1, serr1) = run_stat_sync(&["-l".into(), "one_no_nl.txt".into()], &repo, &ctx_plain);
+        assert_eq!(sc1, 0, "err: {serr1}");
+        assert!(sout1.contains("5\t1 lines\n"), "sout1: {sout1}");
+
+        let (sc0, sout0, serr0) = run_stat_sync(&["--lines".into(), "empty.txt".into()], &repo, &ctx_plain);
+        assert_eq!(sc0, 0, "err: {serr0}");
+        assert!(sout0.contains("0\t0 lines\n"), "sout0: {sout0}");
+
+        let (sc2, sout2, serr2) = run_stat_sync(&["-l".into(), "two_no_nl.txt".into()], &repo, &ctx_plain);
+        assert_eq!(sc2, 0, "err: {serr2}");
+        assert!(sout2.contains("3\t2 lines\n"), "sout2: {sout2}");
+
+        let (scf, soutf, serrf) = run_stat_sync(
+            &["-c".into(), "%n:%s:%F".into(), "one_no_nl.txt".into()],
+            &repo,
+            &ctx_plain,
+        );
+        assert_eq!(scf, 0, "err: {serrf}");
+        assert_eq!(soutf, "one_no_nl.txt:5:regular file\n");
+
+        // 7. touch on existing Windows directory succeeds without Access Denied & enforces --root
+        let (tc_dir, _tout, terr) = run_touch_sync(&["sub".into()], &repo, &ctx_plain);
+        assert_eq!(tc_dir, 0, "touch dir err: {terr}");
+
+        let touch_blocked = crate::shell::run_command_with_root(
+            "touch ../outside/newfile.txt",
+            Some(&repo_str),
+            None,
+            Some(&repo),
+        )
+        .await
+        .unwrap();
+        assert_ne!(touch_blocked.exit_code, 0);
+        assert!(touch_blocked.stderr.contains("--root"));
+
+        // 8. du: Windows drive-letter case normalization + -h remains human-readable while --help works
+        let lower_cwd_s = {
+            let s = repo.to_string_lossy().into_owned();
+            let mut chars = s.chars();
+            if let Some(first) = chars.next() {
+                format!("{}{}", first.to_ascii_lowercase(), chars.as_str())
+            } else {
+                s
+            }
+        };
+        let (dc, dout, derr) = run_du_sync(&["-h".into(), ".".into()], Path::new(&lower_cwd_s), &ctx_plain);
+        assert_eq!(dc, 0, "du err: {derr}");
+        assert!(dout.contains("\t.\n"), "dout: {dout}");
+        assert!(dout.contains("\tsub\n"), "dout: {dout}");
+
+        let (dc_abs, dout_abs, derr_abs) = run_du_sync(&["-s".into(), lower_cwd_s.clone()], &repo, &ctx_plain);
+        assert_eq!(dc_abs, 0, "du abs err: {derr_abs}");
+        if let Some(first_ch) = repo_str.chars().next().filter(|c| c.is_ascii_alphabetic()) {
+            let upper_prefix = format!("{}:", first_ch.to_ascii_uppercase());
+            assert!(dout_abs.contains(&upper_prefix), "dout_abs: {dout_abs}");
+        }
+
+        // 9. xargs -P returns 124 cleanly when aborted by timeout (even when child failed)
+        let aborted_ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        aborted_ctx.stats.abort_flag.store(true, Ordering::Relaxed);
+        let (xin_r, mut xin_w) = deno_task_shell::pipe();
+        xin_w.write_all(b"a\nb\nc\nd\n").unwrap();
+        drop(xin_w);
+        let (_xout_r, mut xout_w) = deno_task_shell::pipe();
+        let (_xerr_r, mut xerr_w) = deno_task_shell::pipe();
+        let x_code = run_xargs_sync(
+            &["-P".into(), "2".into(), "-n1".into(), "echo".into()],
+            &repo,
+            &HashMap::new(),
+            &aborted_ctx,
+            xin_r,
+            &mut xout_w,
+            &mut xerr_w,
+        );
+        assert_eq!(x_code, 124);
+
+        let x_timeout = crate::shell::run_command(
+            "printf '1\\n2\\n3\\n4\\n' | xargs -P 2 -n1 awk 'BEGIN{for(i=0;i<90000000;i++){}}'",
+            Some(&repo_str),
+            Some(150),
+        )
+        .await
+        .unwrap();
+        assert_eq!(x_timeout.exit_code, 124, "stderr: {}", x_timeout.stderr);
+
+        // 10. --help / -h exits 0 cleanly across all builtins_text commands
+        for cmd in [
+            "awk --help",
+            "awk -h",
+            "printf --help",
+            "printf -h",
+            "tr --help",
+            "tr -h",
+            "cut --help",
+            "cut -h",
+            "tee --help",
+            "tee -h",
+            "xargs --help",
+            "xargs -h",
+            "nl --help",
+            "nl -h",
+            "stat --help",
+            "stat -h",
+            "du --help",
+            "basename --help",
+            "basename -h",
+            "dirname --help",
+            "dirname -h",
+            "realpath --help",
+            "realpath -h",
+            "touch --help",
+            "touch -h",
+            "which --help",
+            "which -h",
+            "env --help",
+            "env -h",
+            "fold --help",
+            "fold -h",
+            "compact --help",
+            "compact -h",
+        ] {
+            let r = crate::shell::run_command(cmd, Some(&repo_str), None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "cmd={cmd} stderr={}", r.stderr);
+            assert!(r.stdout.starts_with("usage: "), "cmd={cmd} out={}", r.stdout);
+            assert!(r.stderr.is_empty(), "cmd={cmd} stderr={}", r.stderr);
+        }
+
+        workspace_cache::global().unwatch_root(&repo);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn printf_leading_dash_formats_double_dash_help_and_star_width() {
+        for (cmd, expected) in [
+            ("printf '-%s' ok", "-ok"),
+            ("printf '-hello'", "-hello"),
+            ("printf -- '-%s' ok", "-ok"),
+            ("printf -- '-h'", "-h"),
+            ("printf '-h %s' x", "-h x"),
+            ("printf --", ""),
+            ("printf '%*s' 4 a", "   a"),
+            ("printf '%*s' -4 a", "a   "),
+            ("printf '%.*s' 3 hello", "hel"),
+            ("printf '%*.*f' 8 2 3.14159", "    3.14"),
+        ] {
+            let r = crate::shell::run_command(cmd, None, None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "cmd={cmd} stderr={}", r.stderr);
+            assert_eq!(r.stdout, expected, "cmd={cmd}");
+            assert!(r.stderr.is_empty(), "cmd={cmd} stderr={}", r.stderr);
+        }
+
+        for help_cmd in ["printf --help", "printf -h"] {
+            let r = crate::shell::run_command(help_cmd, None, None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "cmd={help_cmd} stderr={}", r.stderr);
+            assert!(r.stdout.starts_with("usage: "), "cmd={help_cmd} out={}", r.stdout);
+            assert!(r.stderr.is_empty(), "cmd={help_cmd} stderr={}", r.stderr);
+        }
+
+        let clamped_w = format_printf("%*s", &["999999999".into(), "x".into()]);
+        assert_eq!(clamped_w.len(), MAX_FMT_WIDTH);
+        assert!(clamped_w.ends_with('x'));
+
+        let clamped_p = format_printf("%.*f", &["999999999".into(), "1.5".into()]);
+        assert!(clamped_p.len() <= MAX_FMT_WIDTH + 16);
+        assert!(clamped_p.starts_with("1.500"));
+    }
+
+    #[tokio::test]
+    async fn date_hostname_whoami_printenv_time_zero_spawn_and_edge_cases() {
+        // 1. date: GNU default layout, -u, -I / -Iseconds, single-pass %%Y escape, --help, errors
+        let r = crate::shell::run_command("date -u", None, None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert!(r.used_builtin && !r.used_external);
+        let d_fields: Vec<&str> = r.stdout.split_whitespace().collect();
+        assert_eq!(d_fields.len(), 6, "GNU `%a %b %e %H:%M:%S %Z %Y`: {}", r.stdout);
+        assert_eq!(d_fields[4], "UTC", "{}", r.stdout);
+        assert_eq!(d_fields[3].len(), 8, "{}", r.stdout);
+
+        let r_local = crate::shell::run_command("date", None, None).await.unwrap();
+        assert_eq!(r_local.exit_code, 0, "{}", r_local.stderr);
+        assert_eq!(r_local.stdout.split_whitespace().count(), 6, "{}", r_local.stdout);
+        assert!(r_local.stdout.split_whitespace().nth(4).unwrap().starts_with("UTC"));
+
+        let r_iso = crate::shell::run_command("date -I", None, None).await.unwrap();
+        assert_eq!(r_iso.exit_code, 0);
+        let iso_s = r_iso.stdout.trim();
+        assert_eq!(iso_s.len(), 10, "{iso_s}");
+        assert_eq!(&iso_s[4..5], "-");
+
+        let r_isec = crate::shell::run_command("date -u -Iseconds", None, None).await.unwrap();
+        assert_eq!(r_isec.exit_code, 0);
+        let isec_s = r_isec.stdout.trim();
+        assert!(isec_s.ends_with('Z') && &isec_s[10..11] == "T", "{isec_s}");
+        assert_eq!(isec_s.len(), 20, "{isec_s}");
+
+        let r_isec_local = crate::shell::run_command("date -Iseconds", None, None).await.unwrap();
+        assert_eq!(r_isec_local.exit_code, 0);
+        let isl = r_isec_local.stdout.trim();
+        assert_eq!(isl.len(), 25, "local ISO carries +HH:MM offset: {isl}");
+        assert!(matches!(&isl[19..20], "+" | "-") && &isl[22..23] == ":", "{isl}");
+
+        let r_unknown = crate::shell::run_command("date +%Q", None, None).await.unwrap();
+        assert_eq!(r_unknown.exit_code, 1);
+        assert!(r_unknown.stdout.is_empty());
+        assert!(
+            r_unknown.stderr.contains("unsupported format specifier '%Q'"),
+            "{}",
+            r_unknown.stderr
+        );
+
+        let r_esc = crate::shell::run_command("date -u +%%Y-%Y-%Z", None, None).await.unwrap();
+        assert_eq!(r_esc.exit_code, 0, "{}", r_esc.stderr);
+        assert!(
+            r_esc.stdout.starts_with("%Y-20") && r_esc.stdout.trim_end().ends_with("-UTC"),
+            "single-pass %%Y failed: {}",
+            r_esc.stdout
+        );
+
+        let r_bad_date = crate::shell::run_command("date --bogus", None, None).await.unwrap();
+        assert_ne!(r_bad_date.exit_code, 0);
+
+        // 2. hostname & whoami: zero-spawn, honest flag rejection, env override
+        let r_host = crate::shell::run_command("hostname", None, None).await.unwrap();
+        assert_eq!(r_host.exit_code, 0, "{}", r_host.stderr);
+        assert!(r_host.used_builtin && !r_host.used_external);
+        assert!(!r_host.stdout.trim().is_empty());
+
+        let r_host_ip = crate::shell::run_command("hostname -I", None, None).await.unwrap();
+        assert_ne!(r_host_ip.exit_code, 0, "hostname -I must not lie with hostname");
+
+        let r_host_env = crate::shell::run_command("COMPUTERNAME=custombox hostname -s", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_host_env.exit_code, 0);
+        assert_eq!(r_host_env.stdout.trim(), "custombox");
+
+        let r_who = crate::shell::run_command("whoami", None, None).await.unwrap();
+        assert_eq!(r_who.exit_code, 0, "{}", r_who.stderr);
+        assert!(r_who.used_builtin && !r_who.used_external);
+        assert!(!r_who.stdout.trim().is_empty());
+
+        let r_who_env = crate::shell::run_command("USERDOMAIN=DEV USERNAME=alice whoami", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_who_env.exit_code, 0);
+        assert_eq!(r_who_env.stdout.trim(), r"DEV\alice");
+
+        // 3. printenv: direct env, missing var exit 1, multi-var, env -i isolation, -0
+        let r_pe = crate::shell::run_command("printenv PATH", None, None).await.unwrap();
+        assert_eq!(r_pe.exit_code, 0, "{}", r_pe.stderr);
+        assert!(r_pe.used_builtin && !r_pe.used_external);
+        assert!(!r_pe.stdout.trim().is_empty());
+
+        let r_pe_miss = crate::shell::run_command("printenv FASTSH_MISSING_VAR_XYZ", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_pe_miss.exit_code, 1);
+
+        let r_pe_clean = crate::shell::run_command("env -i printenv", None, None).await.unwrap();
+        assert_eq!(r_pe_clean.exit_code, 0, "{}", r_pe_clean.stderr);
+        assert!(
+            r_pe_clean.stdout.is_empty(),
+            "env -i printenv must not leak host env: {}",
+            r_pe_clean.stdout
+        );
+
+        let r_pe_clean_path = crate::shell::run_command("env -i printenv PATH", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_pe_clean_path.exit_code, 1);
+
+        let r_pe_null = crate::shell::run_command("env -i A=1 B=2 printenv -0 A B", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_pe_null.exit_code, 0, "{}", r_pe_null.stderr);
+        assert_eq!(r_pe_null.stdout, "1\x002\x00");
+
+        // 4. time: zero-spawn builtin, -p, stdin forwarding, missing cmd, external attribution
+        let r_time = crate::shell::run_command("time echo hi", None, None).await.unwrap();
+        assert_eq!(r_time.exit_code, 0, "{}", r_time.stderr);
+        assert!(r_time.used_builtin && !r_time.used_external);
+        assert_eq!(r_time.stdout, "hi\n");
+        assert!(r_time.stderr.contains("real\t"), "{}", r_time.stderr);
+
+        let r_time_p = crate::shell::run_command("time -p echo hi", None, None).await.unwrap();
+        assert_eq!(r_time_p.exit_code, 0, "{}", r_time_p.stderr);
+        assert!(r_time_p.stderr.contains("real "), "{}", r_time_p.stderr);
+
+        let r_time_pipe = crate::shell::run_command("echo timed_stdin | time cat", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_time_pipe.exit_code, 0, "{}", r_time_pipe.stderr);
+        assert_eq!(r_time_pipe.stdout, "timed_stdin\n");
+        assert!(r_time_pipe.stderr.contains("real\t"), "{}", r_time_pipe.stderr);
+
+        let r_time_missing = crate::shell::run_command("time", None, None).await.unwrap();
+        assert_eq!(r_time_missing.exit_code, 2);
+
+        let r_time_ext = crate::shell::run_command(
+            if cfg!(windows) {
+                "time cmd /c echo ext_ok"
+            } else {
+                "time /bin/echo ext_ok"
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_time_ext.exit_code, 0, "{}", r_time_ext.stderr);
+        assert!(r_time_ext.used_external, "external cmd under time must set used_external");
+        assert_eq!(r_time_ext.stdout.trim(), "ext_ok");
+
+        // 5. --help works on all five new built-ins
+        for help_cmd in [
+            "date --help",
+            "hostname --help",
+            "whoami --help",
+            "printenv --help",
+            "time --help",
+        ] {
+            let r = crate::shell::run_command(help_cmd, None, None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "cmd={help_cmd} stderr={}", r.stderr);
+            assert!(r.stdout.starts_with("usage: "), "cmd={help_cmd} out={}", r.stdout);
+        }
+
+        // 6. Verify jq postfix slicing/indexing from PR #22 already works on main's Pratt parser
+        let r_jq1 = crate::shell::run_command(r#"echo '{"a":1,"b":2,"c":3}' | jq -c to_entries[0]"#, None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_jq1.exit_code, 0, "{}", r_jq1.stderr);
+        assert!(r_jq1.stdout.contains(r#""key":"a""#), "{}", r_jq1.stdout);
+        let r_jq2 = crate::shell::run_command(r#"echo '{"a":1,"b":2,"c":3}' | jq -c keys_unsorted[0:2][]"#, None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_jq2.exit_code, 0, "{}", r_jq2.stderr);
+        assert!(r_jq2.stdout.contains("\"a\"") && r_jq2.stdout.contains("\"b\""), "{}", r_jq2.stdout);
+    }
+
+    #[tokio::test]
+    async fn awk_deep_chains_reject_cleanly_and_drop_iteratively() {
+        // 1. Moderate valid chain succeeds
+        let ok_sum = vec!["1"; 33].join("+");
+        let r_ok = crate::shell::run_command(
+            &format!("awk 'BEGIN {{ print {ok_sum} }}'"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_ok.exit_code, 0, "stderr={}", r_ok.stderr);
+        assert_eq!(r_ok.stdout.trim(), "33");
+
+        // 2. Reported 25,000 `+` chain + implicit concat + cross-precedence chains fail cleanly
+        let plus_25k = format!("BEGIN {{ print {} }}", vec!["1"; 25_001].join("+"));
+        let err_plus = parse_awk_program(&plus_25k).unwrap_err();
+        assert!(err_plus.contains("maximum depth"), "err={err_plus}");
+
+        let concat_25k = format!("BEGIN {{ print {} }}", vec!["\"a\""; 25_001].join(" "));
+        let err_concat = parse_awk_program(&concat_25k).unwrap_err();
+        assert!(err_concat.contains("maximum depth"), "err={err_concat}");
+
+        let cross_prec = format!(
+            "BEGIN {{ print {}+{} }}",
+            vec!["1"; 41].join("*"),
+            vec!["1"; 40].join("+")
+        );
+        assert!(parse_awk_program(&cross_prec).is_err());
+
+        // End-to-end via `awk -f` temp file (matches issue #50 repro)
+        let awk_file = std::env::temp_dir().join(format!(
+            "fastsh_awk_depth_repro_{}.awk",
+            std::process::id()
+        ));
+        std::fs::write(&awk_file, &plus_25k).unwrap();
+        let r_awk = crate::shell::run_command(
+            &format!("awk -f \"{}\"", awk_file.display()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let _ = std::fs::remove_file(&awk_file);
+        assert_eq!(r_awk.exit_code, 2, "stderr={}", r_awk.stderr);
+        assert!(r_awk.stderr.contains("maximum depth"), "stderr={}", r_awk.stderr);
+
+        // 3. Tight-stack guard (512 KiB in debug -> guarantees wide ARM64 2 MiB headroom)
+        std::thread::Builder::new()
+            .name("awk_tight_stack".into())
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let parens = format!("BEGIN {{ print {}1{} }}", "(".repeat(200), ")".repeat(200));
+                assert!(parse_awk_program(&parens).is_err());
+                let negs = format!("BEGIN {{ print {}1 }}", "-".repeat(200));
+                assert!(parse_awk_program(&negs).is_err());
+                let calls = format!("BEGIN {{ print {}1{} }}", "int(".repeat(200), ")".repeat(200));
+                assert!(parse_awk_program(&calls).is_err());
+
+                // `getline`, `close()` and output redirection recurse through the same
+                // guarded parser: 200-deep nesting is rejected, not overflowed.
+                let getlines = format!("BEGIN {{ r = {}\"f\" }}", "getline < ".repeat(200));
+                let err = parse_awk_program(&getlines).unwrap_err();
+                assert!(err.contains("maximum depth"), "err={err}");
+                let closes =
+                    format!("BEGIN {{ r = {}\"f\"{} }}", "close(".repeat(200), ")".repeat(200));
+                assert!(parse_awk_program(&closes).is_err());
+                let target =
+                    format!("BEGIN {{ print 1 > {}\"f\"{} }}", "(".repeat(200), ")".repeat(200));
+                assert!(parse_awk_program(&target).is_err());
+                let printf_target = format!(
+                    "BEGIN {{ printf \"%s\", 1 >> {}\"f\"{} }}",
+                    "(".repeat(200),
+                    ")".repeat(200)
+                );
+                assert!(parse_awk_program(&printf_target).is_err());
+
+                // Nesting inside the limit parses AND evaluates on the same tight stack.
+                const NEST: usize = 24;
+                let mut vm = AwkVm::default();
+                let getline_ok =
+                    format!("BEGIN {{ r = {}\"missing\" }}", "getline < ".repeat(NEST));
+                let rules = parse_awk_program(&getline_ok).unwrap();
+                assert!(awk_run_rules(&mut vm, &rules).is_ok());
+                // No I/O context: every level fails to open its file and yields -1.
+                assert_eq!(vm.get_var("r").as_num(), -1.0);
+
+                let close_ok =
+                    format!("BEGIN {{ r = {}\"x\"{} }}", "close(".repeat(NEST), ")".repeat(NEST));
+                let rules = parse_awk_program(&close_ok).unwrap();
+                assert!(awk_run_rules(&mut vm, &rules).is_ok());
+                assert_eq!(vm.get_var("r").as_num(), -1.0);
+
+                let dir = std::env::temp_dir()
+                    .join(format!("fastsh_awk_tight_stack_{}", std::process::id()));
+                let _ = fs::remove_dir_all(&dir);
+                fs::create_dir_all(&dir).unwrap();
+                let mut io_vm = AwkVm {
+                    io: AwkIo {
+                        ctx: Some(test_exec_ctx()),
+                        cwd: dir.clone(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let redirect_ok = format!(
+                    "BEGIN {{ print \"deep\" > {open}\"out.txt\"{close}; printf \"%s\\n\", \"er\" >> {open}\"out.txt\"{close}; r = close({open}\"out.txt\"{close}) }}",
+                    open = "(".repeat(NEST),
+                    close = ")".repeat(NEST)
+                );
+                let rules = parse_awk_program(&redirect_ok).unwrap();
+                let ran = awk_run_rules(&mut io_vm, &rules);
+                assert!(io_vm.close_all_streams().is_none());
+                let written = fs::read_to_string(dir.join("out.txt"));
+                let _ = fs::remove_dir_all(&dir);
+                assert!(ran.is_ok(), "{ran:?}");
+                assert_eq!(io_vm.get_var("r").as_num(), 0.0);
+                assert_eq!(written.unwrap(), "deep\ner\n");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+
+        // 4. Synthetic 50,000-deep AwkExpr and AwkStmt drop iteratively without stack overflow
+        let mut deep_expr = AwkExpr::Num(1.0);
+        for _ in 0..50_000 {
+            deep_expr = AwkExpr::BinOp {
+                op: AwkBinOp::Add,
+                lhs: Box::new(deep_expr),
+                rhs: Box::new(AwkExpr::Num(1.0)),
+            };
+        }
+        drop(deep_expr);
+
+        let mut deep_stmt = AwkStmt::Noop;
+        for _ in 0..50_000 {
+            deep_stmt = AwkStmt::If {
+                cond: AwkExpr::Num(0.0),
+                then_b: vec![deep_stmt],
+                else_b: Vec::new(),
+            };
+        }
+        drop(deep_stmt);
+    }
+
+    #[tokio::test]
+    async fn awk_field_index_cap_exits_2_and_skips_end() {
+        let r = crate::shell::run_command(
+            "printf 'hello\\n' | awk '{ $2000000 = 1 } END { print \"end\" }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 2, "stdout={} stderr={}", r.stdout, r.stderr);
+        assert!(
+            r.stderr.contains("exceeds maximum") && r.stderr.contains("2000000"),
+            "{}",
+            r.stderr
+        );
+        assert!(!r.stdout.contains("end"), "{}", r.stdout);
+    }
+
+    #[tokio::test]
+    async fn awk_nf_assignment_rebuilds_record_and_split_skips_empty_matches() {
+        let r = crate::shell::run_command(
+            "printf 'a b c\\n' | awk '{ NF = 2; print $0 \"|\" $3 \"|\" NF }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert_eq!(r.stdout.trim(), "a b||2");
+
+        let r_grow = crate::shell::run_command(
+            "printf 'a b\\n' | awk 'BEGIN { OFS = \"-\" } { NF = 4; print; print NF }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_grow.exit_code, 0, "{}", r_grow.stderr);
+        assert_eq!(r_grow.stdout, "a-b--\n4\n");
+
+        let r_split = crate::shell::run_command(
+            "awk 'BEGIN { n = split(\"a  b\", arr, / */); print n, arr[1], arr[2] }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_split.exit_code, 0, "{}", r_split.stderr);
+        assert_eq!(r_split.stdout.trim(), "2 a b");
+    }
+
+    #[tokio::test]
+    async fn text_builtins_treat_dev_null_as_empty_operand() {
+        let dir = std::env::temp_dir().join(format!("fastsh_bt_devnull_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f.txt"), "x y\n").unwrap();
+        let cwd_s = dir.to_string_lossy().into_owned();
+        for cmd in [
+            "awk '{print $1}' /dev/null",
+            "awk -f /dev/null f.txt",
+            "cut -f1 /dev/null",
+            "cut -d' ' -f1 NUL",
+        ] {
+            let r = crate::shell::run_command(cmd, Some(&cwd_s), None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert!(r.stdout.is_empty(), "{cmd}: {}", r.stdout);
+            assert!(r.stderr.is_empty(), "{cmd}: {}", r.stderr);
+        }
+        let r_awk = crate::shell::run_command("awk '{print $2}' f.txt /dev/null", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r_awk.exit_code, 0, "{}", r_awk.stderr);
+        assert_eq!(r_awk.stdout, "y\n");
+
+        let r_stat = crate::shell::run_command("stat -c '%n %s %F' /dev/null", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r_stat.exit_code, 0, "{}", r_stat.stderr);
+        assert_eq!(r_stat.stdout.trim(), "/dev/null 0 character special file");
+        let r_stat_nul = crate::shell::run_command_with_root("stat NUL", Some(&cwd_s), None, Some(&dir))
+            .await
+            .unwrap();
+        assert_eq!(r_stat_nul.exit_code, 0, "{}", r_stat_nul.stderr);
+        assert!(r_stat_nul.stdout.contains("0 bytes"), "{}", r_stat_nul.stdout);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn date_pattern_formats_fixed_utc_instant_and_rejects_unknown_specifiers() {
+        // 2026-12-14 13:55:50 UTC was a Monday.
+        let secs = days_from_civil(2026, 12, 14) * 86_400 + 13 * 3600 + 55 * 60 + 50;
+        assert_eq!(
+            format_date_pattern(DATE_DEFAULT_FMT, secs, true).unwrap(),
+            "Mon Dec 14 13:55:50 UTC 2026"
+        );
+        assert_eq!(
+            format_date_pattern("%A %B %e|%j|%y|%I%p|%u%w|%z|%:z|%D|%R", secs, true).unwrap(),
+            "Monday December 14|348|26|01PM|11|+0000|+00:00|12/14/26|13:55"
+        );
+        let early = days_from_civil(2026, 3, 5) * 86_400;
+        assert_eq!(format_date_pattern("%e|%a", early, true).unwrap(), " 5|Thu");
+        assert_eq!(format_date_pattern("100%%", secs, true).unwrap(), "100%");
+        let err = format_date_pattern("%Y-%Q", secs, true).unwrap_err();
+        assert!(err.contains("unsupported format specifier '%Q'"), "{err}");
+        assert!(format_date_pattern("%:x", secs, true).is_err());
+    }
+
+    #[test]
+    fn local_time_helper_is_consistent_with_its_offset() {
+        let secs = 1_800_000_000i64;
+        let (y, m, d, h, mi, s, off, zone) = local_ymdhms_from_secs(secs);
+        let local_secs = days_from_civil(y as i64, m as i64, d as i64) * 86_400
+            + h as i64 * 3600
+            + mi as i64 * 60
+            + s as i64;
+        assert_eq!(local_secs - secs, off as i64);
+        assert!(off.abs() <= 18 * 3600);
+        assert!(zone.starts_with("UTC") && !zone.contains(' '), "{zone}");
+        assert_eq!(utc_offset_label(0), "UTC");
+        assert_eq!(utc_offset_label(19_800), "UTC+05:30");
+        assert_eq!(utc_offset_label(-28_800), "UTC-08:00");
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
+    }
+
+    fn test_exec_ctx() -> ExecCtx {
+        ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        }
+    }
+
+    /// Fresh, empty scratch directory for one test; removed again when dropped, so a failed
+    /// assertion never leaves it behind.
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("fastsh_bt_{tag}_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            // The temp directory can be spelled with a short (8.3) name; tests compare
+            // against, and fence on, the canonical spelling.
+            Self(crate::shell::canonicalize_clean(&dir).unwrap_or(dir))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn cwd(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn nested_wrappers_pass_raw_bytes_keep_order_and_bound_depth() {
+        let dir = ScratchDir::new("nested_raw");
+        let cwd = dir.cwd();
+        // Neither valid UTF-8 nor text: any decode/re-encode round trip would change it.
+        let payload: Vec<u8> = vec![0xff, 0xfe, 0x00, b'a', 0x80, b'\n', 0xc3, 0x28, 0x00];
+        fs::write(dir.path().join("bin.dat"), &payload).unwrap();
+        for (cmd, out_name) in [
+            ("env cat bin.dat > env.out", "env.out"),
+            ("time cat bin.dat > time.out", "time.out"),
+            ("echo bin.dat | xargs cat > xargs.out", "xargs.out"),
+            (
+                "echo bin.dat | xargs -P 2 -n 1 cat > xargs_p.out",
+                "xargs_p.out",
+            ),
+            ("env FOO=1 time env cat bin.dat > chain.out", "chain.out"),
+        ] {
+            let r = crate::shell::run_command(cmd, Some(&cwd), None)
+                .await
+                .unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert_eq!(
+                fs::read(dir.path().join(out_name)).unwrap(),
+                payload,
+                "{cmd}"
+            );
+        }
+
+        // `time` still appends its report to the timed command's stderr.
+        let r_time = crate::shell::run_command("time echo timed", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_time.exit_code, 0, "{}", r_time.stderr);
+        assert_eq!(r_time.stdout, "timed\n");
+        assert!(r_time.stderr.contains("real\t"), "{}", r_time.stderr);
+
+        // Parallel workers buffer whole invocations and replay them in input order.
+        let r_par = crate::shell::run_command(
+            "printf '1\\n2\\n3\\n4\\n5\\n6\\n7\\n8\\n' | xargs -P 4 -n 1 echo",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_par.exit_code, 0, "{}", r_par.stderr);
+        assert_eq!(r_par.stdout, "1\n2\n3\n4\n5\n6\n7\n8\n");
+
+        // A sane wrapper chain runs; an argv of nothing but `env` words is cut off cleanly
+        // instead of recursing until the thread stack overflows.
+        let shallow = format!("{}echo shallow", "env ".repeat(8));
+        let r_shallow = crate::shell::run_command(&shallow, Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_shallow.exit_code, 0, "{}", r_shallow.stderr);
+        assert_eq!(r_shallow.stdout.trim(), "shallow");
+
+        let deep = format!("{}echo deep", "env time ".repeat(MAX_NESTED_DISPATCH_DEPTH));
+        let r_deep = crate::shell::run_command(&deep, Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            r_deep.exit_code, NESTED_DISPATCH_DEPTH_EXIT,
+            "{}",
+            r_deep.stderr
+        );
+        assert!(
+            r_deep
+                .stderr
+                .contains("nested command depth exceeds maximum"),
+            "{}",
+            r_deep.stderr
+        );
+        assert!(!r_deep.stdout.contains("deep"), "{}", r_deep.stdout);
+    }
+
+    #[test]
+    fn nested_dispatch_guard_counts_and_unwinds_per_thread() {
+        assert_eq!(nested_dispatch_depth(), 0);
+        let mut guards = Vec::new();
+        for _ in 0..MAX_NESTED_DISPATCH_DEPTH {
+            guards.push(NestedDispatchGuard::enter().expect("within the nesting bound"));
+        }
+        assert_eq!(nested_dispatch_depth(), MAX_NESTED_DISPATCH_DEPTH);
+        assert!(NestedDispatchGuard::enter().is_none());
+        // A worker thread starts from the depth it inherits, not from zero.
+        let inherited = std::thread::spawn(|| {
+            inherit_nested_dispatch_depth(MAX_NESTED_DISPATCH_DEPTH);
+            NestedDispatchGuard::enter().is_none()
+        })
+        .join()
+        .unwrap();
+        assert!(inherited);
+        drop(guards);
+        assert_eq!(nested_dispatch_depth(), 0);
+        assert!(NestedDispatchGuard::enter().is_some());
+        assert_eq!(nested_dispatch_depth(), 0);
+    }
+
+    #[test]
+    fn nested_truncation_reaches_the_stats_hint_exactly_once() {
+        let ctx = test_exec_ctx();
+        note_nested_truncation(&ctx, "cat", 0, 0);
+        assert!(ctx.stats.meta.lock().hint.is_none());
+
+        ctx.stats.meta.lock().hint = Some("3 hidden/ignored skipped".to_string());
+        note_nested_truncation(&ctx, "cat", 5, 7);
+        note_nested_truncation(&ctx, "cat", 9, 9);
+        let hint = ctx.stats.meta.lock().hint.clone().unwrap();
+        assert_eq!(
+            hint,
+            "3 hidden/ignored skipped · 'cat' output exceeded the 16 MiB capture cap (5 stdout / 7 stderr bytes dropped)"
+        );
+    }
+
+    #[tokio::test]
+    async fn du_single_pass_totals_keep_depth_and_summary_labels() {
+        let dir = ScratchDir::new("du_tree");
+        let base = dir.path();
+        fs::create_dir_all(base.join("a/deep")).unwrap();
+        fs::create_dir_all(base.join("b")).unwrap();
+        fs::write(base.join("a/deep/file"), [0; 1024]).unwrap();
+        fs::write(base.join("a/file"), [0; 1]).unwrap();
+        fs::write(base.join("file"), [0; 1024]).unwrap();
+        let cwd = dir.cwd();
+        for (cmd, expected) in [
+            ("du .", "3\t.\n2\ta\n1\ta/deep\n0\tb\n"),
+            ("du -d 1 .", "3\t.\n2\ta\n0\tb\n"),
+            ("du -d 0 ./a", "2\ta\n"),
+            ("du -s ./a b", "2\t./a\n0\tb\n"),
+            ("du -sh .", "2.0KB\t.\n"),
+        ] {
+            let r = crate::shell::run_command_with_root(cmd, Some(&cwd), None, Some(base))
+                .await
+                .unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert_eq!(r.stdout, expected, "{cmd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn du_reports_unreadable_subtree_keeps_partial_total_and_exits_1() {
+        /// Restores the ACL and removes the tree even when an assertion below panics.
+        struct DeniedDir {
+            base: PathBuf,
+            denied: PathBuf,
+            acl_applied: bool,
+        }
+        impl DeniedDir {
+            fn icacls(&self, args: &[&str]) -> bool {
+                std::process::Command::new("icacls.exe")
+                    .arg(&self.denied)
+                    .args(args)
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            }
+        }
+        impl Drop for DeniedDir {
+            fn drop(&mut self) {
+                if self.acl_applied {
+                    let _ = self.icacls(&["/remove:d", "*S-1-1-0"]);
+                }
+                let _ = fs::remove_dir_all(&self.base);
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!("fastsh_bt_du_denied_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let base = crate::shell::canonicalize_clean(&base).unwrap_or(base);
+        let mut guard = DeniedDir {
+            denied: base.join("denied"),
+            base,
+            acl_applied: false,
+        };
+        fs::create_dir_all(&guard.denied).unwrap();
+        fs::write(guard.base.join("readable"), [0; 1024]).unwrap();
+        fs::write(guard.denied.join("hidden"), [0; 1024]).unwrap();
+        // Deny "list folder" to Everyone; skip quietly where the volume has no ACLs.
+        if !guard.icacls(&["/deny", "*S-1-1-0:(RD)"]) {
+            return;
+        }
+        guard.acl_applied = true;
+
+        let cwd = guard.base.to_string_lossy().into_owned();
+        let summary = crate::shell::run_command("du -s .", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(summary.exit_code, 1, "{}", summary.stderr);
+        assert_eq!(summary.stdout, "1\t.\n");
+        assert!(summary.stderr.contains("denied"), "{}", summary.stderr);
+
+        // Per-directory rows survive too: the unreadable directory is listed with what
+        // could be counted (nothing) and the readable sibling keeps its size.
+        let rows = crate::shell::run_command("du .", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(rows.exit_code, 1, "{}", rows.stderr);
+        assert_eq!(rows.stdout, "1\t.\n0\tdenied\n");
+        assert!(rows.stderr.starts_with("du: "), "{}", rows.stderr);
+    }
+
+    #[tokio::test]
+    async fn awk_next_on_last_record_still_runs_end() {
+        let r = crate::shell::run_command(
+            "printf 'a\\nb\\na\\n' | awk '$1 ~ /^a$/ { n++; next } END { print n }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert_eq!(r.stdout, "2\n");
+    }
+
+    #[tokio::test]
+    async fn awk_regex_class_backslash_escapes_parse() {
+        let dir = ScratchDir::new("awk_class");
+        fs::write(dir.path().join("f.txt"), "a.b\naxb\na]b\nadb\n").unwrap();
+        let cwd = dir.cwd();
+        for (cmd, expected) in [
+            ("awk '/[\\.]/' f.txt", "a.b\n"),
+            ("awk '/[d\\]]/' f.txt", "a]b\nadb\n"),
+            ("awk '$0 ~ /a[\\/x]b/' f.txt", "axb\n"),
+            // A class that starts with `]` still treats it as a member.
+            ("awk '/a[]]b/' f.txt", "a]b\n"),
+        ] {
+            let r = crate::shell::run_command(cmd, Some(&cwd), None)
+                .await
+                .unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert_eq!(r.stdout, expected, "{cmd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn awk_getline_forms_share_one_cursor_and_report_1_0_minus1() {
+        let dir = ScratchDir::new("awk_getline");
+        fs::write(dir.path().join("f1"), "l1 x\r\nl2\n").unwrap();
+        let cwd = dir.cwd();
+        for (cmd, expected) in [
+            // Bare `getline` consumes the next main record: $0, NF, NR and FNR all move.
+            (
+                "printf 'a\\nb x\\nc\\nd\\n' | awk '{ getline; print NR \":\" FNR \":\" NF \":\" $0 }'",
+                "2:2:2:b x\n4:4:1:d\n",
+            ),
+            // At end of input it returns 0 and leaves the record alone.
+            (
+                "printf 'a\\nb\\nc\\n' | awk '{ r = getline; print r \":\" $0 }'",
+                "1:b\n0:c\n",
+            ),
+            // `getline var` moves NR/FNR but not $0/NF.
+            (
+                "printf 'a b\\nc\\nd\\n' | awk 'NR == 1 { r = getline x; print r, x, NR, NF, $0 }'",
+                "1 c 2 2 a b\n",
+            ),
+            // `getline < file` sets $0/NF only (the CR of a CRLF record is dropped).
+            (
+                "awk 'BEGIN { r = getline < \"f1\"; print r, $0, NF, NR }'",
+                "1 l1 x 2 0\n",
+            ),
+            // `getline var < file`: 1 per record, 0 at end, -1 for an unreadable file.
+            (
+                "awk 'BEGIN { while ((getline l < \"f1\") > 0) n++; print n, (getline l < \"f1\"), (getline l < \"nope\") }'",
+                "2 0 -1\n",
+            ),
+            // The file operand binds tighter than `>`; a variable holds the name.
+            (
+                "awk -v f=f1 'BEGIN { while ((getline l < f) > 0) last = l; print last }'",
+                "l2\n",
+            ),
+            // close() drops the reader, so the next getline starts over; closing twice is -1.
+            (
+                "awk 'BEGIN { getline a < \"f1\"; r1 = close(\"f1\"); getline b < \"f1\"; r2 = close(\"f1\"); print a \"|\" b, r1, r2, close(\"f1\") }'",
+                "l1 x|l1 x 0 0 -1\n",
+            ),
+            // BEGIN-only programs read the main input lazily, only through getline.
+            (
+                "printf 'p\\nq\\n' | awk 'BEGIN { while ((getline line) > 0) n++; print n, NR }'",
+                "2 2\n",
+            ),
+            // Records taken by getline are not replayed to the rules.
+            (
+                "printf '1\\n2\\n3\\n4\\n5\\n' | awk 'NR == 2 { getline; getline skipped } { print }'",
+                "1\n3\n5\n",
+            ),
+            // Regex patterns see the record getline loaded, not the one the rule started on.
+            (
+                "printf 'keep\\ndrop\\n' | awk '{ getline } /drop/ { print \"saw \" $0 }'",
+                "saw drop\n",
+            ),
+        ] {
+            let r = crate::shell::run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert_eq!(r.stdout, expected, "{cmd}");
+        }
+
+        // Main-input getline spans operands and restarts FNR per file.
+        let r_multi = crate::shell::run_command(
+            "awk 'FNR == 1 && NR == 1 { getline; getline; print FILENAME_UNSET NR \":\" FNR \":\" $0 }' f1 f1",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_multi.exit_code, 0, "{}", r_multi.stderr);
+        assert_eq!(r_multi.stdout, "3:1:l1 x\n");
+    }
+
+    #[tokio::test]
+    async fn awk_getline_from_file_respects_the_root_read_fence() {
+        let dir = ScratchDir::new("awk_getline_root");
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(dir.path().join("outside.txt"), "secret\n").unwrap();
+        fs::write(root.join("inside.txt"), "ok\n").unwrap();
+        let cwd = root.to_string_lossy().into_owned();
+        let r = crate::shell::run_command_with_root(
+            "awk 'BEGIN { a = (getline x < \"../outside.txt\"); b = (getline y < \"inside.txt\"); print a, \"[\" x \"]\", b, y }'",
+            Some(&cwd),
+            None,
+            Some(&root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert_eq!(r.stdout, "-1 [] 1 ok\n");
+        assert!(r.stderr.contains("blocked by --root"), "{}", r.stderr);
+        assert!(!r.stdout.contains("secret") && !r.stderr.contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn awk_print_and_printf_redirects_write_files_and_keep_comparisons() {
+        let dir = ScratchDir::new("awk_redirect");
+        let base = dir.path();
+        let cwd = dir.cwd();
+        fs::write(base.join("trunc.txt"), "OLD\n").unwrap();
+        fs::write(base.join("append.txt"), "x\n").unwrap();
+        let read = |name: &str| fs::read_to_string(base.join(name)).unwrap();
+
+        // `>` truncates once (when the file is opened); later writes to the same name append.
+        let r = crate::shell::run_command(
+            "awk 'BEGIN { print \"a\" > \"trunc.txt\"; print \"b\", \"c\" > \"trunc.txt\"; printf \"%s-%s\\n\", \"d\", \"e\" > \"trunc.txt\" }'",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert!(r.stdout.is_empty(), "{}", r.stdout);
+        assert_eq!(read("trunc.txt"), "a\nb c\nd-e\n");
+
+        // `>>` appends to what is already on disk, for print and printf alike.
+        let r = crate::shell::run_command(
+            "awk 'BEGIN { print \"y\" >> \"append.txt\"; printf(\"%d\\n\", 7) >> \"append.txt\" }'",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert_eq!(read("append.txt"), "x\ny\n7\n");
+
+        // After close(), `>` opens (and truncates) again; a closed file can be read back.
+        let r = crate::shell::run_command(
+            "awk 'BEGIN { print \"1\" > \"re.txt\"; close(\"re.txt\"); print \"2\" > \"re.txt\"; close(\"re.txt\"); getline v < \"re.txt\"; print v }'",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert_eq!(r.stdout, "2\n");
+        assert_eq!(read("re.txt"), "2\n");
+
+        // Per-record redirect with a computed name, bare `print > file`, and fflush().
+        let r = crate::shell::run_command(
+            "printf 'k1 v1\\nk2 v2\\nk1 v3\\n' | awk '{ print > ($1 \".out\") } END { print fflush(), fflush(\"k1.out\"), fflush(\"never\") }'",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert_eq!(r.stdout, "0 0 -1\n");
+        assert_eq!(read("k1.out"), "k1 v1\nk1 v3\n");
+        assert_eq!(read("k2.out"), "k2 v2\n");
+
+        // A parenthesized `>` is still a comparison and creates no file.
+        let r = crate::shell::run_command(
+            "awk 'BEGIN { print (2 > 1), (1 > 2); x = 5; print (x > 3 ? \"big\" : \"small\") }'",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert_eq!(r.stdout, "1 0\nbig\n");
+        assert!(!base.join("1").exists() && !base.join("3").exists());
+
+        // The null device discards; /dev/stdout and /dev/stderr are the command's own streams.
+        let r = crate::shell::run_command(
+            "awk 'BEGIN { print \"n\" > \"/dev/null\"; print \"first\"; print \"o\" > \"/dev/stdout\"; print \"e\" > \"/dev/stderr\"; printf \"%s\\n\", \"last\" }'",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert_eq!(r.stdout, "first\no\nlast\n");
+        assert_eq!(r.stderr, "e\n");
+    }
+
+    #[tokio::test]
+    async fn awk_redirect_refuses_unsafe_targets_and_flushes_on_error_exit() {
+        let dir = ScratchDir::new("awk_redirect_fence");
+        let root = dir.path().join("root");
+        fs::create_dir_all(root.join("subdir")).unwrap();
+        let cwd = root.to_string_lossy().into_owned();
+
+        for (target, needle) in [
+            ("../escape.txt", "blocked by --root"),
+            ("data.txt:stream", "alternate data stream"),
+            ("CON", "reserved device name"),
+            ("COM1", "reserved device name"),
+            ("COM\u{b9}.txt", "reserved device name"),
+            ("subdir", "Is a directory"),
+            ("newdir/", "Is a directory"),
+            ("", "empty string"),
+        ] {
+            let cmd = format!("awk 'BEGIN {{ print \"x\" > \"{target}\"; print \"unreached\" }}'");
+            let r = crate::shell::run_command_with_root(&cmd, Some(&cwd), None, Some(&root))
+                .await
+                .unwrap();
+            assert_eq!(
+                r.exit_code, 2,
+                "{target}: stdout={} stderr={}",
+                r.stdout, r.stderr
+            );
+            assert!(r.stderr.contains(needle), "{target}: {}", r.stderr);
+            assert!(!r.stdout.contains("unreached"), "{target}: {}", r.stdout);
+        }
+        assert!(!dir.path().join("escape.txt").exists());
+        assert!(!root.join("data.txt").exists());
+        assert!(!root.join("newdir").exists());
+
+        // Command pipes are not implemented: a clear message and exit 2, never a silent no-op.
+        for cmd in [
+            "awk 'BEGIN { print \"x\" | \"sort\" }'",
+            "awk 'BEGIN { \"date\" | getline d; print d }'",
+        ] {
+            let r = crate::shell::run_command_with_root(cmd, Some(&cwd), None, Some(&root))
+                .await
+                .unwrap();
+            assert_eq!(r.exit_code, 2, "{cmd}: {}", r.stderr);
+            assert!(r.stderr.contains("command pipes"), "{cmd}: {}", r.stderr);
+        }
+        // `||` is still the logical OR.
+        let r_or = crate::shell::run_command("awk 'BEGIN { print (0 || 3) }'", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_or.stdout, "1\n", "{}", r_or.stderr);
+
+        // Syntax errors around redirects fail at parse time.
+        for cmd in [
+            "awk 'BEGIN { print \"x\" > }'",
+            "awk 'BEGIN { print \"x\" > \"a\" > \"b\" }'",
+            "awk 'BEGIN { printf > \"a\" }'",
+        ] {
+            let r = crate::shell::run_command_with_root(cmd, Some(&cwd), None, Some(&root))
+                .await
+                .unwrap();
+            assert_eq!(r.exit_code, 2, "{cmd}: {}", r.stderr);
+        }
+        assert!(!root.join("a").exists() && !root.join("b").exists());
+
+        // A runtime error still flushes and closes what was redirected before it.
+        let r_err = crate::shell::run_command_with_root(
+            "awk 'BEGIN { print \"kept\" > \"kept.txt\"; $2000000 = 1; print \"lost\" > \"kept.txt\" }'",
+            Some(&cwd),
+            None,
+            Some(&root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_err.exit_code, 2, "{}", r_err.stderr);
+        assert_eq!(fs::read_to_string(root.join("kept.txt")).unwrap(), "kept\n");
+
+        // Without close(), too many distinct targets is a clean error, not handle exhaustion.
+        let r_many = crate::shell::run_command_with_root(
+            "awk 'BEGIN { for (i = 0; i < 300; i++) print i > (\"many\" i \".txt\") }'",
+            Some(&cwd),
+            None,
+            Some(&root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_many.exit_code, 2, "{}", r_many.stderr);
+        assert!(
+            r_many.stderr.contains("too many open output files"),
+            "{}",
+            r_many.stderr
+        );
+        let r_closed = crate::shell::run_command_with_root(
+            "awk 'BEGIN { for (i = 0; i < 300; i++) { f = \"c\" i \".txt\"; print i > f; close(f) } print \"done\" }'",
+            Some(&cwd),
+            None,
+            Some(&root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_closed.exit_code, 0, "{}", r_closed.stderr);
+        assert_eq!(fs::read_to_string(root.join("c299.txt")).unwrap(), "299\n");
+    }
+
+    #[test]
+    fn awk_output_redirect_split_only_at_top_level() {
+        let split = |src: &str| {
+            let toks = tokenize_awk(src).unwrap();
+            let (args, redirect) = split_awk_output_redirect(&toks).unwrap();
+            (
+                args.len(),
+                redirect.map(|(append, target)| (append, target.len())),
+            )
+        };
+        assert_eq!(split("a, b"), (3, None));
+        assert_eq!(split("(a > b)"), (5, None));
+        assert_eq!(split("arr[a > b]"), (6, None));
+        assert_eq!(split("a >= b"), (3, None));
+        assert_eq!(split("a > \"f\""), (1, Some((false, 1))));
+        assert_eq!(split("a, b >> \"f\" \".txt\""), (3, Some((true, 2))));
+        assert_eq!(split("> \"f\""), (0, Some((false, 1))));
+        let toks = tokenize_awk("a >").unwrap();
+        assert!(split_awk_output_redirect(&toks).is_err());
+
+        let stmt = |src: &str| parse_awk_simple(&tokenize_awk(src).unwrap());
+        assert!(
+            matches!(stmt("print (a > b)"), Ok(AwkStmt::Print(ref exprs, None)) if exprs.len() == 1)
+        );
+        assert!(matches!(
+            stmt("print a, b > \"f\""),
+            Ok(AwkStmt::Print(ref exprs, Some(ref rd))) if exprs.len() == 2 && !rd.append
+        ));
+        assert!(matches!(
+            stmt("printf \"%s\\n\", a >> \"f\""),
+            Ok(AwkStmt::Printf(ref exprs, Some(ref rd))) if exprs.len() == 2 && rd.append
+        ));
+        assert!(
+            matches!(stmt("print > \"f\""), Ok(AwkStmt::Print(ref exprs, Some(_))) if exprs.is_empty())
+        );
+    }
+
+    #[tokio::test]
+    async fn touch_and_tee_handle_device_targets_and_still_refuse_unsafe_ones() {
+        let dir = ScratchDir::new("touch_tee");
+        let base = dir.path();
+        fs::create_dir_all(base.join("existing")).unwrap();
+        let cwd = dir.cwd();
+
+        for cmd in [
+            "touch /dev/null",
+            "touch NUL",
+            "touch /dev/null new.txt",
+            "touch existing/",
+            "touch existing",
+            "touch .",
+        ] {
+            let r = crate::shell::run_command(cmd, Some(&cwd), None)
+                .await
+                .unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert!(r.stderr.is_empty(), "{cmd}: {}", r.stderr);
+        }
+        assert!(base.join("new.txt").is_file());
+        assert!(!base.join("NUL").exists());
+
+        for (cmd, needle) in [
+            ("touch 'ads.txt:stream'", "alternate data stream"),
+            ("touch CON", "reserved device name"),
+            ("touch missing/", "No such file or directory"),
+        ] {
+            let r = crate::shell::run_command(cmd, Some(&cwd), None)
+                .await
+                .unwrap();
+            assert_eq!(r.exit_code, 1, "{cmd}: {}", r.stderr);
+            assert!(r.stderr.contains(needle), "{cmd}: {}", r.stderr);
+        }
+        assert!(!base.join("ads.txt").exists());
+        let fenced = base.join("existing");
+        let fenced_cwd = fenced.to_string_lossy().into_owned();
+        let r_root = crate::shell::run_command_with_root(
+            "touch ../escaped.txt",
+            Some(&fenced_cwd),
+            None,
+            Some(&fenced),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_root.exit_code, 1, "{}", r_root.stderr);
+        assert!(
+            r_root.stderr.contains("blocked by --root"),
+            "{}",
+            r_root.stderr
+        );
+        assert!(!base.join("escaped.txt").exists());
+
+        let r_out = crate::shell::run_command("echo hi | tee /dev/stdout", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_out.exit_code, 0, "{}", r_out.stderr);
+        assert_eq!(r_out.stdout, "hi\nhi\n");
+
+        let r_err =
+            crate::shell::run_command("echo hi | tee /dev/stderr copy.txt", Some(&cwd), None)
+                .await
+                .unwrap();
+        assert_eq!(r_err.exit_code, 0, "{}", r_err.stderr);
+        assert_eq!(r_err.stdout, "hi\n");
+        assert_eq!(r_err.stderr, "hi\n");
+        assert_eq!(fs::read_to_string(base.join("copy.txt")).unwrap(), "hi\n");
+
+        let r_null = crate::shell::run_command("echo hi | tee /dev/null", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_null.exit_code, 0, "{}", r_null.stderr);
+        assert_eq!(r_null.stdout, "hi\n");
+
+        for (cmd, needle) in [
+            ("echo hi | tee existing/", "Is a directory"),
+            ("echo hi | tee existing", "Is a directory"),
+            ("echo hi | tee 'ads.txt:stream'", "alternate data stream"),
+            ("echo hi | tee COM1", "reserved device name"),
+        ] {
+            let r = crate::shell::run_command(cmd, Some(&cwd), None)
+                .await
+                .unwrap();
+            assert_eq!(r.exit_code, 1, "{cmd}: {}", r.stderr);
+            assert!(r.stderr.contains(needle), "{cmd}: {}", r.stderr);
+            assert_eq!(r.stdout, "hi\n", "{cmd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cut_and_nl_preserve_mixed_crlf_and_lf_line_endings() {
+        let dir = ScratchDir::new("cut_nl_crlf");
+        let file = dir.path().join("mixed.txt");
+        fs::write(&file, b"a:1\r\nb:2\nc:3\r\nd:4\n").unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+
+        let r_cut = crate::shell::run_command("cut -d: -f1 mixed.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_cut.exit_code, 0, "stderr={}", r_cut.stderr);
+        assert_eq!(r_cut.stdout, "a\r\nb\nc\r\nd\n");
+
+        let r_nl = crate::shell::run_command("nl -w1 -s':' mixed.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_nl.exit_code, 0, "stderr={}", r_nl.stderr);
+        assert_eq!(r_nl.stdout, "1:a:1\r\n2:b:2\n3:c:3\r\n4:d:4\n");
     }
 }

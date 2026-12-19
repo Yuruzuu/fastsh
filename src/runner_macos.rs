@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 
 const ORPHAN_DRAIN: Duration = Duration::from_millis(150);
 const STOPPED_PIPE_DRAIN: Duration = Duration::from_millis(25);
-const ABORT_POLL_SLICE: Duration = Duration::from_millis(250);
+const ABORT_POLL_SLICE: Duration = Duration::from_millis(50);
 
 const POSIX_SPAWN_SETPGROUP: libc::c_short = 0x0002;
 const POSIX_SPAWN_SETSIGDEF: libc::c_short = 0x0004;
@@ -37,7 +37,29 @@ extern "C" {
     ) -> libc::c_int;
 }
 
-pub type AbortEvent = ();
+pub(crate) const MAX_PIPE_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+
+/// When a bounded pipe capture truncates a valid UTF-8 stream mid-codepoint,
+/// drop the trailing incomplete 1-3 byte sequence so `decode_vec_smart` stays
+/// in UTF-8 mode instead of triggering whole-buffer legacy-fallback mojibake.
+pub(crate) fn trim_truncated_utf8_tail(buf: &mut Vec<u8>) {
+    if let Err(err) = std::str::from_utf8(buf) {
+        if err.error_len().is_none() {
+            buf.truncate(err.valid_up_to());
+        }
+    }
+}
+
+// A manual reset event is shared by the foreground runner and session writers.
+// kqueue waits check the cancellation flag on each bounded poll.
+pub type OwnedHandle = AtomicBool;
+pub fn create_manual_reset_event() -> Result<OwnedHandle, String> {
+    Ok(AtomicBool::new(false))
+}
+pub fn signal_event(event: &OwnedHandle) {
+    event.store(true, Ordering::Release);
+}
+
 pub type JobHandle = Arc<ProcessGroup>;
 
 pub struct ProcessGroup {
@@ -192,6 +214,8 @@ pub struct SpawnedProcess {
 
 pub struct ExternalResult {
     pub stdout: Vec<u8>,
+    pub truncated_stdout_bytes: u64,
+    pub truncated_stderr_bytes: u64,
     pub stderr: Vec<u8>,
     pub exit_code: i32,
     pub reaped_helpers: usize,
@@ -320,6 +344,24 @@ pub fn resolve_executable(
     }
     guard.insert((path_hash, cwd_key, name_key), resolved.clone());
     Ok(resolved)
+}
+
+pub fn resolve_all_executables(name: &OsStr, cwd: &Path, env: &HashMap<OsString, OsString>) -> Vec<PathBuf> {
+    if name.as_bytes().contains(&b'/') {
+        return resolve_executable(name, cwd, env).into_iter().collect();
+    }
+    let path = env
+        .get(OsStr::new("PATH"))
+        .map(OsString::as_os_str)
+        .unwrap_or(OsStr::new("/usr/bin:/bin"));
+    let mut hits = Vec::new();
+    for dir in std::env::split_paths(path) {
+        let candidate = cwd.join(dir).join(name);
+        if is_executable_file(&candidate) && !hits.contains(&candidate) {
+            hits.push(candidate);
+        }
+    }
+    hits
 }
 
 fn create_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
@@ -634,25 +676,73 @@ fn poll_pipe(fd: RawFd, events: libc::c_short, group: &ProcessGroup) -> io::Resu
     Ok(())
 }
 
-pub fn read_pipe(pipe: &mut PipeReader, buf: &mut [u8]) -> Option<usize> {
-    pipe.read(buf).ok().filter(|count| *count > 0)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteAbortReason {
+    TimedOut,
+    Cancelled,
+    Shutdown,
+    Io,
 }
 
-pub fn write_all_handle(pipe: &PipeWriter, mut bytes: &[u8]) -> Result<(), String> {
-    let mut file = &pipe.file;
-    while !bytes.is_empty() {
-        if pipe.group.stopped() {
-            return Err("child stdin closed".to_string());
+#[derive(Debug)]
+pub struct WriteError {
+    pub bytes_written: usize,
+    pub reason: WriteAbortReason,
+    pub message: String,
+    pub delivery_uncertain: bool,
+}
+
+/// Nonblocking writes with a stall deadline. Once any bytes have reached the
+/// child the caller must mark a failed write as desynchronized.
+pub fn write_session_input(
+    pipe: &PipeWriter,
+    input: &[u8],
+    stall_timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    shutdown: Option<&OwnedHandle>,
+) -> Result<(), WriteError> {
+    let mut written = 0;
+    let mut progress = Instant::now();
+    while written < input.len() {
+        let fail = |reason, message: &str| WriteError {
+            bytes_written: written,
+            reason,
+            message: message.to_owned(),
+            delivery_uncertain: false,
+        };
+        if pipe.group.stopped() || shutdown.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return Err(fail(WriteAbortReason::Shutdown, "interrupted by shutdown"));
         }
-        match file.write(bytes) {
-            Ok(0) => return Err("child stdin wrote zero bytes".to_string()),
-            Ok(count) => bytes = &bytes[count..],
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                poll_pipe(file.as_raw_fd(), libc::POLLOUT, &pipe.group)
-                    .map_err(|err| err.to_string())?;
+        if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Err(fail(WriteAbortReason::Cancelled, "write cancelled"));
+        }
+        match (&pipe.file).write(&input[written..]) {
+            Ok(0) => return Err(fail(WriteAbortReason::Io, "closed")),
+            Ok(n) => {
+                written += n;
+                progress = Instant::now();
             }
-            Err(error) => return Err(error.to_string()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let remaining = stall_timeout.saturating_sub(progress.elapsed());
+                if remaining.is_zero() {
+                    return Err(fail(WriteAbortReason::TimedOut, "write timed out"));
+                }
+                let mut fd = libc::pollfd {
+                    fd: pipe.file.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let wait_ms = remaining.as_millis().clamp(1, 25) as i32;
+                // The pipe stays open for as long as the caller holds its input lock.
+                if unsafe { libc::poll(&mut fd, 1, wait_ms) } < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::Interrupted {
+                        return Err(fail(WriteAbortReason::Io, &err.to_string()));
+                    }
+                }
+            }
+            Err(e) => return Err(fail(WriteAbortReason::Io, &e.to_string())),
         }
     }
     Ok(())
@@ -714,17 +804,44 @@ fn child_has_exited_nowait(pid: libc::pid_t) -> bool {
     res == 0 && info.si_pid != 0
 }
 
-fn drain_nonblocking(file: &mut File, out: &mut Vec<u8>) -> bool {
+#[derive(Default)]
+struct Capture {
+    bytes: Vec<u8>,
+    omitted: u64,
+    binary: bool,
+}
+
+impl Capture {
+    fn push(&mut self, chunk: &[u8]) {
+        self.binary |= chunk.contains(&0);
+        let take = chunk.len().min(MAX_PIPE_CAPTURE_BYTES - self.bytes.len());
+        self.bytes.extend_from_slice(&chunk[..take]);
+        self.omitted += (chunk.len() - take) as u64;
+    }
+
+    fn finish(mut self) -> (Vec<u8>, u64) {
+        if self.omitted != 0 && !self.binary {
+            let before = self.bytes.len();
+            trim_truncated_utf8_tail(&mut self.bytes);
+            self.omitted += (before - self.bytes.len()) as u64;
+        }
+        (self.bytes, self.omitted)
+    }
+}
+
+fn drain_nonblocking(file: &mut File, out: &mut Capture) -> bool {
     let mut buf = [0u8; 16 * 1024];
-    loop {
+    // Yield to deadline checks even when a producer can fill the pipe continuously.
+    for _ in 0..64 {
         match file.read(&mut buf) {
             Ok(0) => return false,
-            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Ok(n) => out.push(&buf[..n]),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => return true,
             Err(_) => return false,
         }
     }
+    true
 }
 
 fn duration_to_timespec(dur: Duration) -> libc::timespec {
@@ -738,8 +855,8 @@ fn drain_after_kill(
     kq_fd: RawFd,
     stdout_file: &mut Option<File>,
     stderr_file: &mut Option<File>,
-    stdout_buf: &mut Vec<u8>,
-    stderr_buf: &mut Vec<u8>,
+    stdout_buf: &mut Capture,
+    stderr_buf: &mut Capture,
 ) {
     if let Some(f) = stdout_file.as_mut() {
         if !drain_nonblocking(f, stdout_buf) {
@@ -813,9 +930,13 @@ pub fn run_external<R: Read + Send + 'static>(
     stdin_reader: Option<R>,
     deadline: Option<Instant>,
     abort_flag: &AtomicBool,
-    _abort_event: Option<&AbortEvent>,
+    abort_event: Option<&OwnedHandle>,
 ) -> Result<ExternalResult, String> {
+    let mut stdout_capture = Capture::default();
+    let mut stderr_capture = Capture::default();
     let mut result = ExternalResult {
+        truncated_stdout_bytes: 0,
+        truncated_stderr_bytes: 0,
         stdout: Vec::new(),
         stderr: Vec::new(),
         exit_code: 124,
@@ -927,14 +1048,14 @@ pub fn run_external<R: Read + Send + 'static>(
         match ev.udata as usize {
             1 => {
                 if let Some(f) = stdout_file.as_mut() {
-                    if !drain_nonblocking(f, &mut result.stdout) {
+                    if !drain_nonblocking(f, &mut stdout_capture) {
                         stdout_file = None;
                     }
                 }
             }
             2 => {
                 if let Some(f) = stderr_file.as_mut() {
-                    if !drain_nonblocking(f, &mut result.stderr) {
+                    if !drain_nonblocking(f, &mut stderr_capture) {
                         stderr_file = None;
                     }
                 }
@@ -954,12 +1075,12 @@ pub fn run_external<R: Read + Send + 'static>(
     loop {
         if exited {
             if let Some(f) = stdout_file.as_mut() {
-                if !drain_nonblocking(f, &mut result.stdout) {
+                if !drain_nonblocking(f, &mut stdout_capture) {
                     stdout_file = None;
                 }
             }
             if let Some(f) = stderr_file.as_mut() {
-                if !drain_nonblocking(f, &mut result.stderr) {
+                if !drain_nonblocking(f, &mut stderr_capture) {
                     stderr_file = None;
                 }
             }
@@ -978,8 +1099,8 @@ pub fn run_external<R: Read + Send + 'static>(
                     kq.as_raw_fd(),
                     &mut stdout_file,
                     &mut stderr_file,
-                    &mut result.stdout,
-                    &mut result.stderr,
+                    &mut stdout_capture,
+                    &mut stderr_capture,
                 );
                 break;
             }
@@ -1005,14 +1126,14 @@ pub fn run_external<R: Read + Send + 'static>(
                 match ev.udata as usize {
                     1 => {
                         if let Some(f) = stdout_file.as_mut() {
-                            if !drain_nonblocking(f, &mut result.stdout) {
+                            if !drain_nonblocking(f, &mut stdout_capture) {
                                 stdout_file = None;
                             }
                         }
                     }
                     2 => {
                         if let Some(f) = stderr_file.as_mut() {
-                            if !drain_nonblocking(f, &mut result.stderr) {
+                            if !drain_nonblocking(f, &mut stderr_capture) {
                                 stderr_file = None;
                             }
                         }
@@ -1023,15 +1144,15 @@ pub fn run_external<R: Read + Send + 'static>(
             continue;
         }
 
-        if abort_flag.load(Ordering::Relaxed) {
+        if abort_flag.load(Ordering::Relaxed) || abort_event.is_some_and(|ev| ev.load(Ordering::Acquire)) {
             timed_out = true;
             guard.kill_group();
             drain_after_kill(
                 kq.as_raw_fd(),
                 &mut stdout_file,
                 &mut stderr_file,
-                &mut result.stdout,
-                &mut result.stderr,
+                &mut stdout_capture,
+                &mut stderr_capture,
             );
             break;
         }
@@ -1046,15 +1167,15 @@ pub fn run_external<R: Read + Send + 'static>(
                         kq.as_raw_fd(),
                         &mut stdout_file,
                         &mut stderr_file,
-                        &mut result.stdout,
-                        &mut result.stderr,
+                        &mut stdout_capture,
+                        &mut stderr_capture,
                     );
                     break;
                 }
                 if proc_filter_error {
                     rem.min(Duration::from_millis(10))
                 } else {
-                    rem
+                    rem.min(ABORT_POLL_SLICE)
                 }
             }
             None => {
@@ -1089,14 +1210,14 @@ pub fn run_external<R: Read + Send + 'static>(
             match ev.udata as usize {
                 1 => {
                     if let Some(f) = stdout_file.as_mut() {
-                        if !drain_nonblocking(f, &mut result.stdout) {
+                        if !drain_nonblocking(f, &mut stdout_capture) {
                             stdout_file = None;
                         }
                     }
                 }
                 2 => {
                     if let Some(f) = stderr_file.as_mut() {
-                        if !drain_nonblocking(f, &mut result.stderr) {
+                        if !drain_nonblocking(f, &mut stderr_capture) {
                             stderr_file = None;
                         }
                     }
@@ -1121,5 +1242,28 @@ pub fn run_external<R: Read + Send + 'static>(
         result.exit_code = exit_code;
         result.timed_out = false;
     }
+    (result.stdout, result.truncated_stdout_bytes) = stdout_capture.finish();
+    (result.stderr, result.truncated_stderr_bytes) = stderr_capture.finish();
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capped_capture_counts_split_utf8_bytes_but_keeps_binary_prefix() {
+        for binary in [false, true] {
+            let mut capture = Capture::default();
+            capture.push(&vec![b'x'; MAX_PIPE_CAPTURE_BYTES - 1]);
+            capture.push("€".as_bytes());
+            if binary {
+                capture.push(&[0]);
+            }
+            let (bytes, dropped) = capture.finish();
+            assert_eq!(bytes.len(), MAX_PIPE_CAPTURE_BYTES - usize::from(!binary));
+            assert_eq!(dropped, 3);
+            assert_eq!(bytes.last(), Some(if binary { &0xe2 } else { &b'x' }));
+        }
+    }
 }
