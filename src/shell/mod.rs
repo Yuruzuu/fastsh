@@ -34,7 +34,8 @@ pub use fence::{
     resolve_root_dir,
 };
 pub(crate) use fs_ops::{
-    arg_strings, format_path_display, read_text_inputs, stdin_is_connected, utc_ymdhms_from_secs,
+    arg_strings, format_path_display, pipe_write_error, read_text_inputs, stdin_is_connected,
+    utc_ymdhms_from_secs,
 };
 pub use preprocess::preprocess_command;
 pub(crate) use text_ops::{
@@ -460,6 +461,85 @@ mod tests {
         cache.unwatch_root(&ok_root);
         cache.unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_pipeline_stops_unbounded_producers_when_readers_exit() {
+        for (cmd, expected) in [
+            ("yes | head -n 2", "y\ny\n"),
+            ("/usr/bin/yes abc | head -c 6", "abc\nab"),
+            ("yes | head -n 0", ""),
+            ("yes hello | /usr/bin/head -n 2", "hello\nhello\n"),
+            ("yes | /bin/cat | head -1", "y\n"),
+            ("yes | cat | head -1", "y\n"),
+            ("yes | tee /dev/null | head -1", "y\n"),
+            ("yes | /bin/cat | /usr/bin/head -n 1", "y\n"),
+            ("env FOO=bar yes env | head -1", "env\n"),
+            ("yes | env /bin/cat | head -1", "y\n"),
+            ("yes | tr y Y | head -1", "Y\n"),
+            ("yes | rg -m 2 y", "y\ny\n"),
+            ("yes | grep -q y", ""),
+            ("yes | grep y | head -1", "y\n"),
+            ("yes | rg -n y | head -1", "1:y\n"),
+            ("yes | tr -d '\\n' | head -1 | head -c 4", "yyyy"),
+            ("yes | cat -n | head -1", "     1\ty\n"),
+            ("yes | head -n 2 | wc -l", "2\n"),
+            ("/bin/sh -c 'exec /usr/bin/yes err >&2' |& head -n 1", "err\n"),
+            ("yes 2>/dev/null | head -1", "y\n"),
+            ("echo $(yes done | head -1)", "done\n"),
+        ] {
+            let out = run_command(cmd, None, Some(2000)).await.unwrap();
+            assert!(!out.timed_out, "{cmd} hit the deadline");
+            assert_eq!(out.exit_code, 0, "{cmd}: {}", out.stderr);
+            assert_eq!(out.stdout, expected, "{cmd}");
+            assert_eq!(out.stderr, "", "{cmd}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_pipeline_preserves_large_binary_streams_and_timeouts() {
+        // This is larger than the final response cap. Only wc's result is captured.
+        let out = run_command(
+            "/bin/dd if=/dev/zero bs=1048576 count=17 2>/dev/null | wc -c",
+            None,
+            Some(5000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        assert_eq!(out.stdout.trim(), (17 * 1024 * 1024).to_string());
+        assert!(out.stderr.is_empty(), "{}", out.stderr);
+
+        let out = run_command("yes | head -c 16777217", None, Some(5000))
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout.len(), crate::runner_win::MAX_PIPE_CAPTURE_BYTES);
+        assert!(out.stderr.contains("dropped 1 stdout byte"), "{}", out.stderr);
+
+        let out = run_command("set -o pipefail; yes | head -1", None, Some(2000))
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 128 + libc::SIGPIPE, "{}", out.stderr);
+
+        let out = run_command("yes | /bin/sh -c 'exit 7'", None, Some(2000))
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 7, "{}", out.stderr);
+
+        let out = run_command("time /usr/bin/yes | head -1", None, Some(2000))
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        assert_eq!(out.stdout, "y\n");
+        assert!(out.stderr.contains("real"));
+
+        let out = run_command("yes | /bin/sleep 10", None, Some(150)).await.unwrap();
+        assert!(out.timed_out);
+        assert_eq!(out.exit_code, 124);
+        assert!(out.elapsed_ms < 2000);
     }
 
     #[cfg(target_os = "macos")]

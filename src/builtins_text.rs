@@ -132,6 +132,20 @@ pub(crate) fn dispatch_nested_raw(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> SubcommandOutput {
+    dispatch_nested(wrapper, cmd_name, args, cwd, env, ctx, stdin, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_nested(
+    wrapper: &str,
+    cmd_name: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
+    ctx: &ExecCtx,
+    stdin: Option<ShellPipeReader>,
+    writers: Option<(&mut ShellPipeWriter, &mut ShellPipeWriter)>,
+) -> SubcommandOutput {
     let Some(_guard) = NestedDispatchGuard::enter() else {
         return SubcommandOutput {
             exit_code: NESTED_DISPATCH_DEPTH_EXIT,
@@ -145,7 +159,7 @@ pub(crate) fn dispatch_nested_raw(
             external: false,
         };
     };
-    let out = dispatch_subcommand_raw(cmd_name, args, cwd, env, ctx, stdin);
+    let out = dispatch_subcommand_raw(cmd_name, args, cwd, env, ctx, stdin, writers);
     if out.external {
         ctx.stats.used_external.store(true, Ordering::Relaxed);
     }
@@ -621,7 +635,7 @@ pub(crate) const TR_SPECS: &[FlagSpec] = &[
 
 pub(crate) fn run_tr_sync(
     args: &[String],
-    stdin: ShellPipeReader,
+    mut stdin: ShellPipeReader,
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
@@ -669,12 +683,6 @@ pub(crate) fn run_tr_sync(
         None => Vec::new(),
     };
 
-    let mut raw = Vec::new();
-    if let Err(e) = stdin.pipe_to(&mut raw) {
-        let _ = stderr.write_line(&format!("tr: {e}"));
-        return 1;
-    }
-
     let mut set1_mask = [false; 256];
     for &b in &set1_raw {
         set1_mask[b as usize] = true;
@@ -713,22 +721,36 @@ pub(crate) fn run_tr_sync(
         }
     }
 
-    let mut out = Vec::with_capacity(raw.len());
-    let mut last_out: Option<u8> = None;
-    for &b in &raw {
-        if delete && delete_mask[b as usize] {
-            continue;
+    // Translate each block in place. Squeezing carries across read boundaries.
+    let mut buf = [0u8; 16 * 1024];
+    let mut last_out = None;
+    loop {
+        let n = match stdin.read(&mut buf) {
+            Ok(0) => return 0,
+            Ok(n) => n,
+            Err(e) => {
+                let _ = stderr.write_line(&format!("tr: {e}"));
+                return 1;
+            }
+        };
+        let mut used = 0;
+        for pos in 0..n {
+            let b = buf[pos];
+            if delete_mask[b as usize] {
+                continue;
+            }
+            let mapped = trans_map[b as usize];
+            if squeeze_mask[mapped as usize] && last_out == Some(mapped) {
+                continue;
+            }
+            buf[used] = mapped;
+            used += 1;
+            last_out = Some(mapped);
         }
-        let mapped = trans_map[b as usize];
-        if squeeze && squeeze_mask[mapped as usize] && last_out == Some(mapped) {
-            continue;
+        if let Err(e) = stdout.write_all(&buf[..used]) {
+            return crate::shell::pipe_write_error("tr", e, stderr);
         }
-        out.push(mapped);
-        last_out = Some(mapped);
     }
-
-    pipe_bytes(stdout, stderr, &out, b"");
-    0
 }
 
 // ============================================================================
@@ -770,7 +792,7 @@ pub(crate) fn run_tee_sync(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
+    mut stdin: ShellPipeReader,
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
@@ -793,12 +815,9 @@ pub(crate) fn run_tee_sync(
     }
     let append = parsed.has("append");
     let files = parsed.into_positionals();
-    let mut data = Vec::new();
-    if let Err(e) = stdin.pipe_to(&mut data) {
-        let _ = stderr.write_line(&format!("tee: {e}"));
-        return 1;
-    }
-    let _ = stdout.write_all(&data);
+    let mut outputs = Vec::new();
+    let mut stdout_copies = 1;
+    let mut stderr_copies = 0;
     let mut code = 0;
     for f in files {
         if raw_implies_dir_target(&f) {
@@ -823,11 +842,11 @@ pub(crate) fn run_tee_sync(
         let clean = match target {
             ResolvedWriteTarget::NullSink => continue,
             ResolvedWriteTarget::Stdout => {
-                let _ = stdout.write_all(&data);
+                stdout_copies += 1;
                 continue;
             }
             ResolvedWriteTarget::Stderr => {
-                let _ = stderr.write_all(&data);
+                stderr_copies += 1;
                 continue;
             }
             ResolvedWriteTarget::File(path) => path,
@@ -837,13 +856,54 @@ pub(crate) fn run_tee_sync(
         } else {
             File::create(&clean)
         };
-        match res.and_then(|mut file| file.write_all(&data)) {
-            Ok(()) => workspace_cache::global().invalidate_file_mutation(&clean, true),
+        match res {
+            Ok(file) => {
+                workspace_cache::global().invalidate_file_mutation(&clean, true);
+                outputs.push((clean, Some(file)));
+            }
             Err(e) => {
                 let _ = stderr.write_line(&format!("tee: {f}: {e}"));
                 code = 1;
             }
         }
+    }
+    let mut buf = [0; 16 * 1024];
+    'copy: loop {
+        let size = match stdin.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                let _ = stderr.write_line(&format!("tee: {e}"));
+                code = 1;
+                break;
+            }
+        };
+        let data = &buf[..size];
+        for _ in 0..stdout_copies {
+            if let Err(e) = stdout.write_all(data) {
+                code = crate::shell::pipe_write_error("tee", e, stderr);
+                break 'copy;
+            }
+        }
+        for _ in 0..stderr_copies {
+            if let Err(e) = stderr.write_all(data) {
+                code = crate::shell::pipe_write_error("tee", e, stderr);
+                break 'copy;
+            }
+        }
+        for (path, target) in &mut outputs {
+            if let Some(file) = target {
+                if let Err(e) = file.write_all(data) {
+                    let _ = stderr.write_line(&format!("tee: {}: {e}", path.display()));
+                    *target = None;
+                    code = 1;
+                }
+            }
+        }
+    }
+    for (path, file) in outputs {
+        drop(file);
+        workspace_cache::global().invalidate_file_mutation(&path, false);
     }
     code
 }
@@ -2630,7 +2690,16 @@ pub(crate) fn run_env_sync(
     if cmd_idx < pos.len() {
         let cmd_name = &pos[cmd_idx];
         let cmd_args = &pos[cmd_idx + 1..];
-        let out = dispatch_nested_raw("env", cmd_name, cmd_args, cwd, &env_map, ctx, stdin);
+        let out = dispatch_nested(
+            "env",
+            cmd_name,
+            cmd_args,
+            cwd,
+            &env_map,
+            ctx,
+            stdin,
+            Some((stdout, stderr)),
+        );
         pipe_bytes(stdout, stderr, &out.stdout, &out.stderr);
         out.exit_code
     } else {
@@ -3233,7 +3302,16 @@ pub(crate) fn run_time_sync(
         return 2;
     }
     let start = Instant::now();
-    let out = dispatch_nested_raw("time", &rest[0], &rest[1..], cwd, env, ctx, stdin);
+    let out = dispatch_nested(
+        "time",
+        &rest[0],
+        &rest[1..],
+        cwd,
+        env,
+        ctx,
+        stdin,
+        Some((stdout, stderr)),
+    );
     let elapsed = start.elapsed();
     let timing = if posix {
         format!("real {:.3}\nuser 0.000\nsys 0.000\n", elapsed.as_secs_f64())

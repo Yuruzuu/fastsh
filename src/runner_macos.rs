@@ -12,7 +12,6 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -489,20 +488,17 @@ impl Drop for SpawnAttrGuard {
     }
 }
 
-struct RawSpawned {
-    pid: libc::pid_t,
-    stdin_write: Option<OwnedFd>,
-    stdout_read: OwnedFd,
-    stderr_read: OwnedFd,
-}
-
+/// Take ownership of the child ends. The parent must close them as soon as
+/// posix_spawn returns so a finished consumer can deliver SIGPIPE upstream.
 fn posix_spawn_isolated(
     program: &Path,
     args: &[OsString],
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
-    pipe_stdin: bool,
-) -> Result<RawSpawned, String> {
+    stdin_read: Option<OwnedFd>,
+    stdout_write: OwnedFd,
+    stderr_write: OwnedFd,
+) -> Result<libc::pid_t, String> {
     let prog_c = CString::new(program.as_os_str().as_bytes())
         .map_err(|_| format!("{}: path contains NUL byte", program.display()))?;
     let cwd_c = CString::new(cwd.as_os_str().as_bytes())
@@ -527,17 +523,6 @@ fn posix_spawn_isolated(
         custom_envp = build_envp(env);
         custom_envp.ptrs.as_ptr()
     };
-
-    let (stdin_read, stdin_write) = if pipe_stdin {
-        let (r, w) = create_cloexec_pipe().map_err(|e| format!("create stdin pipe: {e}"))?;
-        (Some(r), Some(w))
-    } else {
-        (None, None)
-    };
-    let (stdout_read, stdout_write) =
-        create_cloexec_pipe().map_err(|e| format!("create stdout pipe: {e}"))?;
-    let (stderr_read, stderr_write) =
-        create_cloexec_pipe().map_err(|e| format!("create stderr pipe: {e}"))?;
 
     let mut actions = FileActionsGuard::new()?;
     if let Some(ref r) = stdin_read {
@@ -567,17 +552,11 @@ fn posix_spawn_isolated(
         return Err(format!("{}: {err}", program.display()));
     }
 
-    // Drop child-side pipe ends in parent immediately so EOF is observed when child exits.
-    drop(stdin_read);
-    drop(stdout_write);
-    drop(stderr_write);
+    Ok(pid)
+}
 
-    Ok(RawSpawned {
-        pid,
-        stdin_write,
-        stdout_read,
-        stderr_read,
-    })
+fn child_pipe(name: &str) -> Result<(OwnedFd, OwnedFd), String> {
+    create_cloexec_pipe().map_err(|e| format!("create {name} pipe: {e}"))
 }
 
 pub fn spawn_isolated(
@@ -587,22 +566,31 @@ pub fn spawn_isolated(
     env: &HashMap<OsString, OsString>,
 ) -> Result<SpawnedProcess, String> {
     let (stop_read, stop_write) = UnixStream::pair().map_err(|error| error.to_string())?;
-    let raw = posix_spawn_isolated(program, args, cwd, env, true)?;
-    let pid = raw.pid as u32;
+    let (stdin_read, stdin_fd) = child_pipe("stdin")?;
+    let (stdout_read, stdout_write) = child_pipe("stdout")?;
+    let (stderr_read, stderr_write) = child_pipe("stderr")?;
+    let pid = posix_spawn_isolated(
+        program,
+        args,
+        cwd,
+        env,
+        Some(stdin_read),
+        stdout_write,
+        stderr_write,
+    )?;
     let job = Arc::new(ProcessGroup {
-        leader: Mutex::new(Some(raw.pid)),
+        leader: Mutex::new(Some(pid)),
         stop_read,
         stop_write,
     });
     let process = Process {
-        pid: Some(raw.pid),
+        pid: Some(pid),
         group: job.clone(),
     };
 
     let pipes = (|| -> io::Result<_> {
-        let stdout = PipeReader::new(raw.stdout_read, job.clone())?;
-        let stderr = PipeReader::new(raw.stderr_read, job.clone())?;
-        let stdin_fd = raw.stdin_write.unwrap();
+        let stdout = PipeReader::new(stdout_read, job.clone())?;
+        let stderr = PipeReader::new(stderr_read, job.clone())?;
         set_nonblocking(stdin_fd.as_raw_fd())?;
         Ok((
             PipeWriter {
@@ -619,7 +607,7 @@ pub fn spawn_isolated(
     Ok(SpawnedProcess {
         job,
         process,
-        pid,
+        pid: pid as u32,
         stdin_write: Some(stdin),
         stdout_read: Some(stdout),
         stderr_read: Some(stderr),
@@ -922,7 +910,7 @@ fn drain_after_kill(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn run_external<R: Read + Send + 'static>(
+pub fn run_external<R: Into<OwnedFd>>(
     program: &Path,
     args: &[OsString],
     cwd: &Path,
@@ -931,6 +919,45 @@ pub fn run_external<R: Read + Send + 'static>(
     deadline: Option<Instant>,
     abort_flag: &AtomicBool,
     abort_event: Option<&OwnedHandle>,
+) -> Result<ExternalResult, String> {
+    run_external_with_pipes(
+        program,
+        args,
+        cwd,
+        env,
+        stdin_reader.map(Into::into),
+        deadline,
+        abort_flag,
+        abort_event,
+        None,
+        None,
+    )
+}
+
+/// For a pipeline the shell already owns a pipe to the next stage. Let the
+/// kernel apply backpressure there. Only allocate and drain private pipes
+/// when the caller needs the output returned in ExternalResult.
+fn output_pipe(name: &str, direct: Option<OwnedFd>) -> Result<(Option<File>, OwnedFd), String> {
+    if let Some(writer) = direct {
+        return Ok((None, writer));
+    }
+    let (reader, writer) = child_pipe(name)?;
+    set_nonblocking(reader.as_raw_fd()).map_err(|e| format!("configure {name} pipe: {e}"))?;
+    Ok((Some(File::from(reader)), writer))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_external_with_pipes(
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    stdin: Option<OwnedFd>,
+    deadline: Option<Instant>,
+    abort_flag: &AtomicBool,
+    abort_event: Option<&OwnedHandle>,
+    stdout: Option<OwnedFd>,
+    stderr: Option<OwnedFd>,
 ) -> Result<ExternalResult, String> {
     let mut stdout_capture = Capture::default();
     let mut stderr_capture = Capture::default();
@@ -947,28 +974,10 @@ pub fn run_external<R: Read + Send + 'static>(
         return Ok(result);
     }
 
-    let raw = posix_spawn_isolated(program, args, cwd, env, stdin_reader.is_some())?;
-    let pid = raw.pid;
+    let (mut stdout_file, stdout_write) = output_pipe("stdout", stdout)?;
+    let (mut stderr_file, stderr_write) = output_pipe("stderr", stderr)?;
+    let pid = posix_spawn_isolated(program, args, cwd, env, stdin, stdout_write, stderr_write)?;
     let guard = ChildCleanup::new(pid);
-
-    set_nonblocking(raw.stdout_read.as_raw_fd())
-        .map_err(|e| format!("configure stdout pipe: {e}"))?;
-    set_nonblocking(raw.stderr_read.as_raw_fd())
-        .map_err(|e| format!("configure stderr pipe: {e}"))?;
-    let mut stdout_file: Option<File> = Some(File::from(raw.stdout_read));
-    let mut stderr_file: Option<File> = Some(File::from(raw.stderr_read));
-
-    if let Some(mut input) = stdin_reader {
-        let mut stdin = File::from(raw.stdin_write.unwrap());
-        thread::spawn(move || {
-            let mut buf = [0u8; 16 * 1024];
-            while let Ok(count @ 1..) = input.read(&mut buf) {
-                if stdin.write_all(&buf[..count]).is_err() {
-                    break;
-                }
-            }
-        });
-    }
 
     let kq_raw = unsafe { libc::kqueue() };
     if kq_raw < 0 {
@@ -977,34 +986,29 @@ pub fn run_external<R: Read + Send + 'static>(
     let kq = unsafe { OwnedFd::from_raw_fd(kq_raw) };
     let _ = unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
 
-    let stdout_fd = stdout_file.as_ref().unwrap().as_raw_fd();
-    let stderr_fd = stderr_file.as_ref().unwrap().as_raw_fd();
-    let changes = [
-        libc::kevent {
-            ident: stdout_fd as usize,
-            filter: libc::EVFILT_READ,
-            flags: libc::EV_ADD,
-            fflags: 0,
-            data: 0,
-            udata: std::ptr::without_provenance_mut(1),
-        },
-        libc::kevent {
-            ident: stderr_fd as usize,
-            filter: libc::EVFILT_READ,
-            flags: libc::EV_ADD,
-            fflags: 0,
-            data: 0,
-            udata: std::ptr::without_provenance_mut(2),
-        },
-        libc::kevent {
-            ident: pid as usize,
-            filter: libc::EVFILT_PROC,
-            flags: libc::EV_ADD | libc::EV_ONESHOT,
-            fflags: libc::NOTE_EXIT,
-            data: 0,
-            udata: std::ptr::without_provenance_mut(3),
-        },
-    ];
+    let proc_event = libc::kevent {
+        ident: pid as usize,
+        filter: libc::EVFILT_PROC,
+        flags: libc::EV_ADD | libc::EV_ONESHOT,
+        fflags: libc::NOTE_EXIT,
+        data: 0,
+        udata: std::ptr::without_provenance_mut(3),
+    };
+    let mut changes = [proc_event; 3];
+    let mut count = 1;
+    for (tag, file) in [(1, &stdout_file), (2, &stderr_file)] {
+        if let Some(file) = file {
+            changes[count] = libc::kevent {
+                ident: file.as_raw_fd() as usize,
+                filter: libc::EVFILT_READ,
+                flags: libc::EV_ADD,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::without_provenance_mut(tag),
+            };
+            count += 1;
+        }
+    }
 
     let mut events: [libc::kevent; 8] = unsafe { std::mem::zeroed() };
     let zero_ts = libc::timespec {
@@ -1016,7 +1020,7 @@ pub fn run_external<R: Read + Send + 'static>(
             libc::kevent(
                 kq.as_raw_fd(),
                 changes.as_ptr(),
-                changes.len() as libc::c_int,
+                count as libc::c_int,
                 events.as_mut_ptr(),
                 events.len() as libc::c_int,
                 &zero_ts,

@@ -1126,8 +1126,8 @@ impl ShellCommand for SearchCommand {
                     is_rg,
                     &args,
                     &cwd,
-                    has_stdin,
-                    Some(&mut stdin),
+                    has_stdin.then_some(&mut stdin),
+                    Some(&mut stdout),
                     Some(&env),
                     &ctx,
                 ) {
@@ -1141,7 +1141,9 @@ impl ShellCommand for SearchCommand {
                         code
                     }
                     Err((code, err)) => {
-                        let _ = stderr.write_line(&err);
+                        if !err.is_empty() {
+                            let _ = stderr.write_line(&err);
+                        }
                         code
                     }
                 }
@@ -1198,6 +1200,7 @@ struct SearchSink<'a> {
     files_with_matches: bool,
     line_nums: bool,
     out: &'a mut String,
+    pipe: Option<&'a mut ShellPipeWriter>,
     count: u64,
     found_any: Option<&'a AtomicBool>,
     abort_flag: Option<&'a AtomicBool>,
@@ -1238,6 +1241,18 @@ fn split_sunk_line(raw: &[u8], keep_eol: bool) -> (&[u8], &'static str) {
         (body, "\r\n")
     } else {
         (raw.strip_suffix(b"\n").unwrap_or(raw), "\n")
+    }
+}
+
+impl SearchSink<'_> {
+    fn flush_chunk(&mut self) -> io::Result<bool> {
+        if let Some(pipe) = &mut self.pipe {
+            if self.out.len() >= 8192 {
+                pipe.write_all(self.out.as_bytes())?;
+                self.out.clear();
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -1308,7 +1323,7 @@ impl Sink for SearchSink<'_> {
                 (None, false) => write!(self.out, "{text}{eol}"),
             };
         }
-        Ok(true)
+        self.flush_chunk()
     }
 
     fn context(
@@ -1339,7 +1354,7 @@ impl Sink for SearchSink<'_> {
             (None, true) => write!(self.out, "{lnum}-{text}{eol}"),
             (None, false) => write!(self.out, "{text}{eol}"),
         };
-        Ok(true)
+        self.flush_chunk()
     }
 
     fn context_break(&mut self, _searcher: &grep_searcher::Searcher) -> Result<bool, Self::Error> {
@@ -1347,7 +1362,7 @@ impl Sink for SearchSink<'_> {
             && !self.count_only
             && !self.files_with_matches
             && !self.only_matching
-            && !self.out.is_empty()
+            && (self.count > 0 || !self.out.is_empty())
         {
             self.out.push_str("--\n");
         }
@@ -1365,23 +1380,24 @@ impl Sink for SearchSink<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn search_slice_matches(
+fn search_stdin_matches(
     searcher: &mut grep_searcher::Searcher,
     matcher: &grep_regex::RegexMatcher,
-    buf: &[u8],
+    reader: impl Read,
     invert_match: bool,
     only_matching: bool,
     quiet: bool,
     count_only: bool,
     files_with_matches: bool,
     line_nums: bool,
-    prefix_name: Option<&str>,
+    pipe: Option<&mut ShellPipeWriter>,
     line_output: LineOutput,
-) -> Result<(u64, String, Option<u64>), String> {
+) -> io::Result<(u64, String, Option<u64>)> {
     let mut out = String::new();
     let mut sink = SearchSink {
         matcher,
-        prefix_name,
+        prefix_name: None,
+        pipe,
         invert_match,
         only_matching,
         quiet,
@@ -1395,9 +1411,7 @@ fn search_slice_matches(
         binary_offset: None,
         line_output,
     };
-    searcher
-        .search_slice(matcher, buf, &mut sink)
-        .map_err(|e| format!("search error: {e}"))?;
+    searcher.search_reader(matcher, reader, &mut sink)?;
     let count = sink.count;
     let binary_offset = sink.binary_offset;
     Ok((count, out, binary_offset))
@@ -1624,6 +1638,7 @@ fn search_one_file(
         files_with_matches,
         line_nums,
         out: &mut file_out,
+        pipe: None,
         count: 0,
         found_any: Some(found_any),
         abort_flag: Some(abort_flag),
@@ -1710,11 +1725,12 @@ pub(super) fn run_search_sync(
     is_rg: bool,
     args: &[String],
     cwd: &Path,
-    has_stdin: bool,
     stdin: Option<&mut ShellPipeReader>,
+    stdout: Option<&mut ShellPipeWriter>,
     env: Option<&HashMap<OsString, OsString>>,
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
+    let has_stdin = stdin.is_some();
     let stats = &ctx.stats;
     let cmd_name = if is_rg { "rg" } else { "grep" };
     let specs = if is_rg { RG_FLAGS } else { GREP_FLAGS };
@@ -1954,12 +1970,16 @@ pub(super) fn run_search_sync(
     let bom_sniffing = encoding_mode.bom_sniffing();
 
     // Piped stdin search when no path arguments are given and stdin is connected
-    if path_args.is_empty() && has_stdin {
+    if let Some(stdin) = stdin.filter(|_| path_args.is_empty()) {
+        // Probe only the prefix needed for legacy encodings. Replay it before
+        // reading the rest so -m, -q and a closed consumer can stop the search.
+        let mut reader = PipeReaderAdapter(stdin.clone());
         let mut buf = Vec::new();
-        if let Some(stdin) = stdin {
-            stdin
-                .clone()
-                .pipe_to(&mut buf)
+        if fallback_enc.is_some() {
+            reader
+                .by_ref()
+                .take((FALLBACK_PROBE_BYTES + 1) as u64)
+                .read_to_end(&mut buf)
                 .map_err(|e| (2, format!("{cmd_name}: stdin read error: {e}")))?;
         }
         let line_nums = show_line_numbers.unwrap_or(false);
@@ -1991,20 +2011,26 @@ pub(super) fn run_search_sync(
             searcher_enc,
             if use_fb { false } else { bom_sniffing },
         );
-        let (match_count, mut out, binary_offset) = search_slice_matches(
+        let (match_count, mut out, binary_offset) = search_stdin_matches(
             &mut searcher,
             &matcher,
-            &buf,
+            buf.as_slice().chain(reader),
             invert_match,
             only_matching,
             quiet,
             count_only,
             files_with_matches,
             line_nums,
-            None,
+            stdout.filter(|w| matches!(w, ShellPipeWriter::OsPipe(_))),
             line_output,
         )
-        .map_err(|e| (2, format!("{cmd_name}: {e}")))?;
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::BrokenPipe {
+                (141, String::new())
+            } else {
+                (2, format!("{cmd_name}: {e}"))
+            }
+        })?;
         if quiet {
             return Ok((if match_count > 0 { 0 } else { 1 }, String::new(), String::new()));
         }
@@ -4047,7 +4073,7 @@ mod tests {
     /// `(exit code, stdout, stderr)`. A request that cannot run at all comes back as its exit
     /// code with the message in the stderr slot.
     fn search(is_rg: bool, args: &[&str], cwd: &Path) -> (i32, String, String) {
-        match run_search_sync(is_rg, &argv(args), cwd, false, None, None, &test_ctx()) {
+        match run_search_sync(is_rg, &argv(args), cwd, None, None, None, &test_ctx()) {
             Ok(done) => done,
             Err((code, message)) => (code, String::new(), message),
         }
@@ -4062,8 +4088,8 @@ mod tests {
             is_rg,
             &argv(args),
             cwd,
-            true,
             Some(&mut reader),
+            None,
             None,
             &test_ctx(),
         ) {

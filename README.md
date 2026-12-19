@@ -145,7 +145,7 @@ The installer copies the binary to `~/.local/bin/fastsh` and adds an `mcp` entry
 
 On macOS a native `zsh` call costs about 3 ms, against roughly 150 ms for PowerShell on Windows, so routing single commands through fastsh saves little. The gains come from fewer agent turns (batching), compact output, and not hanging on background processes that hold pipes open.
 
-External commands buffer output up to the capture limit before passing it down a pipeline. For an unbounded producer such as `yes`, run the entire pipeline inside `/bin/sh -c 'yes | head -n 2'` or set a timeout.
+On macOS, external commands pass bytes directly to the next pipeline stage. For example, `yes | head -n 2` stops when `head` closes the pipe. Intermediate streams can exceed 16 MiB. The final captured output still has a 16 MiB limit per stream. Commands that need the entire input, such as `sort`, need a finite input. Put the limit first, as in `yes | head -n 20 | sort`.
 
 To benchmark with Node.js and `rg` on `PATH`, run the following. The harness compares local stdio MCP round trips with fresh `zsh` commands and native `rg` processes, checks each result, and reports medians, p95s, and raw samples.
 

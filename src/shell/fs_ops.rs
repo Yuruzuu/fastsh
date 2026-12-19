@@ -27,6 +27,16 @@ use super::ExecStats;
 
 pub(super) struct PipeReadAdapter(pub(super) ShellPipeReader);
 
+#[cfg(target_os = "macos")]
+impl From<PipeReadAdapter> for std::os::fd::OwnedFd {
+    fn from(reader: PipeReadAdapter) -> Self {
+        match reader.0 {
+            ShellPipeReader::OsPipe(pipe) => pipe.into(),
+            ShellPipeReader::StdFile(file) => file.into(),
+        }
+    }
+}
+
 impl io::Read for PipeReadAdapter {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.0.read(buf)
@@ -766,6 +776,16 @@ impl ShellCommand for CatCommand {
     }
 }
 
+/// A consumer closing its pipe is normal shell control flow. Report the
+/// producer's SIGPIPE status to pipefail without printing a diagnostic.
+pub(crate) fn pipe_write_error(cmd: &str, error: io::Error, stderr: &mut ShellPipeWriter) -> i32 {
+    if error.kind() == io::ErrorKind::BrokenPipe {
+        return 141; // 128 + SIGPIPE
+    }
+    let _ = stderr.write_line(&format!("{cmd}: {error}"));
+    1
+}
+
 pub(super) fn run_cat_sync(
     args: &[String],
     cwd: &Path,
@@ -801,8 +821,7 @@ pub(super) fn run_cat_sync(
         if !number_all && !number_nonblank && !squeeze_blank {
             if path_str == "-" {
                 if let Err(e) = stdin.clone().pipe_to_sender(stdout.clone()) {
-                    let _ = stderr.write_line(&format!("cat: {e}"));
-                    exit_code = 1;
+                    return pipe_write_error("cat", e, stderr);
                 }
             } else {
                 let full = match ctx.resolve_path(cwd, &path_str, PathAccess::Read) {
@@ -820,8 +839,8 @@ pub(super) fn run_cat_sync(
                             match f.read(&mut buf) {
                                 Ok(0) => break,
                                 Ok(n) => {
-                                    if stdout.write_all(&buf[..n]).is_err() {
-                                        break;
+                                    if let Err(e) = stdout.write_all(&buf[..n]) {
+                                        return pipe_write_error("cat", e, stderr);
                                     }
                                 }
                                 Err(e) => {
@@ -874,20 +893,15 @@ pub(super) fn run_cat_sync(
                         continue;
                     }
                     prev_blank = is_blank;
-                    if number_nonblank {
-                        if is_blank {
-                            let _ = stdout.write_all(&raw_line);
-                        } else {
-                            let _ = stdout.write_all(format!("{line_num:6}\t").as_bytes());
-                            let _ = stdout.write_all(&raw_line);
-                            line_num += 1;
+                    let numbered = if number_nonblank { !is_blank } else { number_all };
+                    if numbered {
+                        if let Err(e) = stdout.write_all(format!("{line_num:6}\t").as_bytes()) {
+                            return pipe_write_error("cat", e, stderr);
                         }
-                    } else if number_all {
-                        let _ = stdout.write_all(format!("{line_num:6}\t").as_bytes());
-                        let _ = stdout.write_all(&raw_line);
                         line_num += 1;
-                    } else {
-                        let _ = stdout.write_all(&raw_line);
+                    }
+                    if let Err(e) = stdout.write_all(&raw_line) {
+                        return pipe_write_error("cat", e, stderr);
                     }
                 }
                 Err(e) => {
@@ -1210,23 +1224,34 @@ pub(super) fn run_head_or_tail_sync(
 
         match (&count, is_head) {
             (SliceCount::Lines(n), true) => {
-                let mut line = Vec::new();
-                for _ in 0..*n {
+                // Forward partial lines too: an unbounded producer may never
+                // emit a newline, and a later stage can still limit the bytes.
+                let mut remaining = *n;
+                while remaining > 0 {
                     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                         return 124;
                     }
-                    line.clear();
-                    match reader.read_until(b'\n', &mut line) {
-                        Ok(0) => break,
-                        Ok(_) => {
-                            let _ = stdout.write_all(&line);
-                        }
+                    let bytes = match reader.fill_buf() {
+                        Ok([]) => break,
+                        Ok(bytes) => bytes,
                         Err(e) => {
                             let _ = stderr.write_line(&format!("{cmd_name}: {e}"));
                             exit_code = 1;
                             break;
                         }
+                    };
+                    let mut take = bytes.len();
+                    for pos in memchr::memchr_iter(b'\n', bytes) {
+                        remaining -= 1;
+                        if remaining == 0 {
+                            take = pos + 1;
+                            break;
+                        }
                     }
+                    if let Err(e) = stdout.write_all(&bytes[..take]) {
+                        return pipe_write_error(cmd_name, e, stderr);
+                    }
+                    reader.consume(take);
                 }
             }
             (SliceCount::Bytes(n), true) => {
@@ -1240,7 +1265,9 @@ pub(super) fn run_head_or_tail_sync(
                     match reader.read(&mut buf[..to_read]) {
                         Ok(0) => break,
                         Ok(got) => {
-                            let _ = stdout.write_all(&buf[..got]);
+                            if let Err(e) = stdout.write_all(&buf[..got]) {
+                                return pipe_write_error(cmd_name, e, stderr);
+                            }
                             remaining -= got;
                         }
                         Err(e) => {

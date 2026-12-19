@@ -358,13 +358,12 @@ fn d_search(
     mut stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
     let is_rg = name == "rg";
-    let has_stdin = stdin.as_ref().is_some_and(stdin_is_connected);
     match run_search_sync(
         is_rg,
         args,
         cwd,
-        has_stdin,
-        stdin.as_mut(),
+        stdin.as_mut().filter(|reader| stdin_is_connected(reader)),
+        None,
         Some(env),
         ctx,
     ) {
@@ -1717,11 +1716,7 @@ fn execute_sub_raw<'a>(
         rewrite_shell_words_into(&mut list, table, root.is_some());
         rewrite_dynamic_commands(&mut list);
         let (stdout_r, stdout_w) = pipe();
-        let out_handle = tokio::task::spawn_blocking(move || {
-            let mut buf = Vec::new();
-            let _ = stdout_r.pipe_to(&mut buf);
-            buf
-        });
+        let out_handle = pipe_to_capped_vec_handle(stdout_r, runner_win::MAX_PIPE_CAPTURE_BYTES);
         let code =
             execute_with_pipes(list, state.with_child_signal(), stdin, stdout_w, stderr).await;
         // Arithmetic expansion `$((...))` is lowered to `$(__fastsh_arith ...)`, so a
@@ -1729,8 +1724,13 @@ fn execute_sub_raw<'a>(
         if !is_arith || code != 0 {
             let _ = LAST_SUB_STATUS.try_with(|s| s.set(Some(code)));
         }
-        let data = trim_trailing_cmd_newlines(out_handle.await.unwrap_or_default());
-        Ok(bytes_to_os_string(data))
+        let (data, dropped) = out_handle.await.map_err(|e| e.to_string())?;
+        if dropped != 0 {
+            return Err(format!(
+                "command substitution exceeded the capture limit by {dropped} bytes"
+            ));
+        }
+        Ok(bytes_to_os_string(trim_trailing_cmd_newlines(data)))
     })
 }
 
@@ -4587,6 +4587,63 @@ pub(super) fn is_readonly_external(cmd_name: &str, args: &[OsString]) -> bool {
     }
 }
 
+/// An external stage may write to another command, or return captured
+/// bytes to its caller (e.g. a find -exec batch).
+#[allow(clippy::too_many_arguments)]
+fn run_external_stage(
+    exe: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    stdin: Option<PipeReadAdapter>,
+    deadline: Option<Instant>,
+    ctx: &ExecCtx,
+    writers: Option<(&mut ShellPipeWriter, &mut ShellPipeWriter)>,
+) -> Result<runner_win::ExternalResult, String> {
+    #[cfg(target_os = "macos")]
+    if let Some((stdout, stderr)) = writers {
+        // Transfer the pipe instead of keeping another writer alive until
+        // the process exits. Closing stdout in the child must deliver EOF.
+        let out = match std::mem::replace(stdout, ShellPipeWriter::Null) {
+            ShellPipeWriter::OsPipe(pipe) => Some(pipe.into()),
+            other => {
+                *stdout = other;
+                None
+            }
+        };
+        // With |& stderr also goes to the consumer. Keep the original for
+        // diagnostics if spawning fails.
+        let err = match stderr {
+            ShellPipeWriter::OsPipe(pipe) => Some(pipe.try_clone().map_err(|e| e.to_string())?.into()),
+            _ => None,
+        };
+        return runner_win::run_external_with_pipes(
+            exe,
+            args,
+            cwd,
+            env,
+            stdin.map(Into::into),
+            deadline,
+            &ctx.stats.abort_flag,
+            ctx.abort_event.as_deref(),
+            out,
+            err,
+        );
+    }
+    #[cfg(windows)]
+    let _ = writers;
+    runner_win::run_external(
+        exe,
+        args,
+        cwd,
+        env,
+        stdin,
+        deadline,
+        &ctx.stats.abort_flag,
+        ctx.abort_event.as_deref(),
+    )
+}
+
 impl ShellCommand for ExternalWinCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.ctx.stats.used_external.store(true, Ordering::Relaxed);
@@ -4613,7 +4670,6 @@ impl ShellCommand for ExternalWinCommand {
             let mut stderr = context.stderr;
 
             let stats_for_ext = ctx.stats.clone();
-            let abort_ev = ctx.abort_event.clone();
             let code = tokio::task::spawn_blocking(move || {
                 let resolved = match resolved_exe {
                     Some(p) => Ok(p),
@@ -4626,15 +4682,15 @@ impl ShellCommand for ExternalWinCommand {
                         return if msg.contains("command not found") { 127 } else { 1 };
                     }
                 };
-                let res = runner_win::run_external(
+                let res = run_external_stage(
                     &exe,
                     &args,
                     &cwd,
                     &env,
                     stdin_opt,
                     deadline,
-                    &stats_for_ext.abort_flag,
-                    abort_ev.as_deref(),
+                    &ctx,
+                    Some((&mut stdout, &mut stderr)),
                 );
                 if !is_readonly_external(&command_name, &args) {
                     workspace_cache::global().invalidate_tree(ctx.root.as_deref().unwrap_or(&cwd));
@@ -6520,6 +6576,7 @@ fn dispatch_subcommand_inner(
     env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     stdin_opt: Option<ShellPipeReader>,
+    writers: Option<(&mut ShellPipeWriter, &mut ShellPipeWriter)>,
 ) -> DispatchCapture {
     let lower = cmd_name.to_ascii_lowercase();
     if let Some(spec) = lookup_builtin(cmd_name) {
@@ -6584,16 +6641,7 @@ fn dispatch_subcommand_inner(
     };
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
     let ext_stdin = stdin_opt.map(PipeReadAdapter);
-    let res = runner_win::run_external(
-        &exe,
-        &os_args,
-        cwd,
-        env,
-        ext_stdin,
-        None,
-        &ctx.stats.abort_flag,
-        ctx.abort_event.as_deref(),
-    );
+    let res = run_external_stage(&exe, &os_args, cwd, env, ext_stdin, None, ctx, writers);
     if !is_readonly_external(cmd_name, &os_args) {
         workspace_cache::global().invalidate_tree(ctx.root.as_deref().unwrap_or(cwd));
     }
@@ -6627,8 +6675,9 @@ pub(crate) fn dispatch_subcommand_raw(
     env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     stdin_opt: Option<ShellPipeReader>,
+    writers: Option<(&mut ShellPipeWriter, &mut ShellPipeWriter)>,
 ) -> SubcommandOutput {
-    match dispatch_subcommand_inner(cmd_name, args, cwd, env, ctx, stdin_opt) {
+    match dispatch_subcommand_inner(cmd_name, args, cwd, env, ctx, stdin_opt, writers) {
         DispatchCapture::Raw(out) => out,
         DispatchCapture::Text {
             code,
@@ -6667,7 +6716,7 @@ fn dispatch_subcommand_top(
     ctx: &ExecCtx,
     stdin_opt: Option<ShellPipeReader>,
 ) -> (i32, String, String, bool) {
-    match dispatch_subcommand_inner(cmd_name, args, cwd, env, ctx, stdin_opt) {
+    match dispatch_subcommand_inner(cmd_name, args, cwd, env, ctx, stdin_opt, None) {
         DispatchCapture::Text {
             code,
             stdout,
@@ -7000,6 +7049,7 @@ mod tests {
             &HashMap::new(),
             &ctx,
             None,
+            None,
         );
         assert_eq!(out.exit_code, 0, "{}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(out.stdout, bytes);
@@ -7015,6 +7065,7 @@ mod tests {
             &dir,
             &HashMap::new(),
             &ctx,
+            None,
             None,
         );
         assert_ne!(missing.exit_code, 0);
