@@ -1,5 +1,5 @@
 //! Literal command output. Preserve text independently of the usual digest and compact paths.
-use crate::output::{save_overflow_file, truncate_head_tail_strict, FormattedOutput};
+use crate::output::{save_overflow_file_registered, truncate_head_tail_strict, FormattedOutput};
 use crate::shell::{BatchJob, BatchOutput, RunOutput};
 use std::fmt::Write;
 
@@ -28,10 +28,13 @@ fn finish(mut text: String, cap: usize) -> FormattedOutput {
     let raw_bytes = text.len();
     let mut spilled = false;
     if cap != 0 && raw_bytes > cap {
-        let note = match save_overflow_file(&text) {
-            Ok(path) => {
+        let note = match save_overflow_file_registered(&text) {
+            Ok((path, id, _, _)) => {
                 spilled = true;
-                format!("full output saved to: {}", path.display())
+                match id {
+                    Some(id) => format!("@{id} · full output saved to: {}", path.display()),
+                    None => format!("full output saved to: {}", path.display()),
+                }
             }
             Err(e) => format!("failed to save full output: {e}"),
         };
@@ -117,7 +120,7 @@ mod tests {
     fn literal_wire_spill_retains_exact_bytes_and_obeys_zero_cap() {
         let mut out = sample();
         out.stdout = "\"\t\\\n".repeat(2000);
-        let render = |cap| crate::format_mcp_response(cap, |limit| run(&out, limit));
+        let render = |cap| crate::output::render_within_wire(cap, |limit| run(&out, limit));
         assert_eq!(render(0).text, out.stdout);
         let limited = render(8800);
         assert!(limited.spilled);

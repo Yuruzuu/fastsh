@@ -2,7 +2,7 @@ use std::path::Path;
 
 use crate::builtins_code;
 
-const MAX_SYMBOL_LINES: usize = 200;
+pub(crate) const MAX_SYMBOL_LINES: usize = 200;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SliceSelectors<'a> {
