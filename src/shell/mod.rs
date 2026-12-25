@@ -3,6 +3,8 @@ mod exec;
 pub(crate) mod fence;
 mod fs_ops;
 mod mktemp;
+#[cfg(test)]
+mod parity_tests;
 pub(crate) mod plan;
 mod preprocess;
 #[allow(dead_code)] // `plan` starts the shell through `launch`; `run` serves this module's tests
@@ -18,8 +20,12 @@ pub use batch::{run_batch, run_batch_with_opts_cancel, run_batch_with_root};
 #[allow(unused_imports)]
 pub use batch::run_batch_with_opts;
 pub(crate) use exec::run_command_with_root_env_and_files_cancel as run_job;
+pub(crate) use route_win::without_comments as cmd_without_comments;
 use crate::session::Stream;
-pub(crate) use exec::{dispatch_subcommand_raw, lookup_env_ci, write_pipes_async, SubcommandOutput};
+pub(crate) use exec::{
+    dispatch_subcommand_raw, lookup_env_ci, refuse_program_outside_root, write_pipes_async,
+    SubcommandOutput,
+};
 #[allow(unused_imports)]
 pub use exec::run_command_with_root;
 #[cfg(test)]
@@ -40,11 +46,13 @@ pub use fence::{
     resolve_root_dir,
 };
 pub(crate) use fs_ops::{
-    arg_strings, format_path_display, read_text_inputs, stdin_is_connected, utc_ymdhms_from_secs,
+    arg_strings, format_path_display, read_text_inputs, set_file_times, stdin_is_connected,
+    utc_ymdhms_from_secs,
 };
 pub use preprocess::preprocess_command;
+pub(crate) use preprocess::{to_native_env_value, to_native_program_arg};
 pub(crate) use text_ops::{
-    read_stdin, read_text_inputs_with_eol, read_text_records, sed_pattern_is_exact,
+    read_stdin, read_text_inputs_with_eol, read_text_records, sed_pattern_is_exact, RUN_TIME_ARG,
     RegexClassMode, RegexClassState, LINE_RECORD, MAX_STDIN,
 };
 #[allow(unused_imports)]
@@ -190,6 +198,19 @@ pub struct RunOutput {
 }
 
 impl RunOutput {
+    /// The result for `--json`. Bytes that are not text appear as U+FFFD.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "stdout": self.stdout,
+            "stderr": self.stderr,
+            "exit_code": self.exit_code,
+            "timed_out": self.timed_out,
+            "elapsed_ms": self.elapsed_ms,
+            "closed_helpers": self.reaped_helpers,
+            "hint": self.hint.as_deref().filter(|h| !h.is_empty()),
+        })
+    }
+
     pub fn timing_footer(&self) -> String {
         let time_str = if self.web_tag.is_some() && self.elapsed_us < 1000 {
             format!("{:.1}ms", self.elapsed_us as f64 / 1000.0)
@@ -276,6 +297,22 @@ pub struct BatchOutput {
 }
 
 impl BatchOutput {
+    /// The results for `--json`, in the order of `jobs`.
+    pub fn to_json(&self, jobs: &[BatchJob]) -> serde_json::Value {
+        let jobs = jobs.iter().zip(&self.results).map(|(job, result)| {
+            let mut item = match result {
+                Ok(out) => out.to_json(),
+                Err(e) => serde_json::json!({ "error": e, "exit_code": 1 }),
+            };
+            item["cmd"] = job.cmd.as_str().into();
+            item
+        });
+        serde_json::json!({
+            "jobs": jobs.collect::<Vec<_>>(),
+            "elapsed_ms": self.total_elapsed_ms,
+        })
+    }
+
     pub fn format_output(&self, cmds: &[BatchJob]) -> String {
         let mut out = String::new();
         let mut builtin_count = 0usize;
@@ -350,6 +387,32 @@ mod tests {
 
     use crate::encoding::EncodingMode;
     use crate::workspace_cache::{self, CachedFileEntry};
+
+    #[tokio::test]
+    async fn json_output_holds_the_whole_result() {
+        let run = run_command("printf 'a \\\"b\\\"\\n'; ls no-such-file; exit 3", None, None);
+        let one = run.await.unwrap().to_json();
+        assert_eq!(one["stdout"], "a \"b\"\n");
+        assert_eq!((&one["exit_code"], &one["timed_out"]), (&3.into(), &false.into()));
+        assert!(one["stderr"].as_str().unwrap().contains("no-such-file"), "{one}");
+
+        let job = |cmd: &str| BatchJob {
+            cmd: cmd.into(),
+            cwd: None,
+            id: None,
+            timeout_ms: None,
+            after: vec![],
+            after_any: vec![],
+            reserve_output_bytes: None,
+        };
+        let jobs = [job("echo one"), job("exit 4"), job("never started")];
+        let mut all = run_batch_with_root(jobs[..2].to_vec(), None, None).await;
+        all.results.push(Err("no such folder".into()));
+        let all = all.to_json(&jobs);
+        assert_eq!((&all["jobs"][0]["cmd"], &all["jobs"][0]["stdout"]), (&"echo one".into(), &"one\n".into()));
+        assert_eq!((&all["jobs"][1]["cmd"], &all["jobs"][1]["exit_code"]), (&"exit 4".into(), &4.into()));
+        assert_eq!((&all["jobs"][2]["error"], &all["jobs"][2]["exit_code"]), (&"no such folder".into(), &1.into()));
+    }
 
     #[test]
     fn preprocess_double_quoted_spaces_and_special_dirs() {
@@ -3029,7 +3092,6 @@ mod tests {
         for bad_compile in [
             "echo $(( +9223372036854775808 ))",
             "echo $(( -(-9223372036854775808) ))",
-            "echo $(( -9223372036854775808 / -1 ))",
         ] {
             let err = run_command(bad_compile, Some(&cwd), None).await.unwrap_err();
             assert!(
@@ -3039,6 +3101,7 @@ mod tests {
         }
 
         for bad_runtime in [
+            "echo $(( -9223372036854775808 / -1 ))",
             "x=-9223372036854775808; echo $(( -x ))",
             "x=-1; echo $(( -9223372036854775808 / x ))",
         ] {
@@ -3213,6 +3276,20 @@ mod tests {
         assert!(!exec::is_readonly_external("cmd.exe", &os(&["/c", "dir"])));
     }
 
+    /// Runs `cmd` until `file` is in the global cache. The cache keeps only a few watched roots
+    /// and tests running in parallel arm their own, so one run can lose its watcher, and with it
+    /// the cached file, before the caller looks.
+    async fn prime_global_cache(cmd: &str, cwd: &str, file: &std::path::Path) {
+        for _ in 0..50 {
+            let prime = run_command(cmd, Some(cwd), None).await.unwrap();
+            assert_eq!(prime.exit_code, 0, "stderr: {}", prime.stderr);
+            if workspace_cache::global().get_cached_bytes(file).is_some() {
+                return;
+            }
+        }
+        panic!("expected {} to be cached after `{cmd}`", file.display());
+    }
+
     #[tokio::test]
     async fn unrooted_cd_redirect_invalidates_cached_file_immediately() {
         let base = std::env::temp_dir().join(format!("fastsh_m8_cd_redir_{}", std::process::id()));
@@ -3226,12 +3303,7 @@ mod tests {
         let cwd_s = base_clean.to_string_lossy().into_owned();
 
         // Prime cache and arm watcher via rg
-        let prime = run_command("rg initial_old .", Some(&cwd_s), None).await.unwrap();
-        assert_eq!(prime.exit_code, 0, "stderr: {}", prime.stderr);
-        assert!(
-            workspace_cache::global().get_cached_bytes(&data_clean).is_some(),
-            "expected sub/data.txt to be cached after initial rg"
-        );
+        prime_global_cache("rg initial_old .", &cwd_s, &data_clean).await;
 
         // Unrooted `cd sub && echo updated > data.txt` must track sim_cwd and evict sub/data.txt immediately
         let mut_res = run_command("cd sub && echo updated > data.txt", Some(&cwd_s), None)
@@ -3263,12 +3335,7 @@ mod tests {
         let cwd_s = base_clean.to_string_lossy().into_owned();
 
         // Prime cache and arm watcher via rg
-        let prime = run_command("rg ext_old .", Some(&cwd_s), None).await.unwrap();
-        assert_eq!(prime.exit_code, 0, "stderr: {}", prime.stderr);
-        assert!(
-            workspace_cache::global().get_cached_bytes(&data_clean).is_some(),
-            "expected data.txt to be cached after initial rg"
-        );
+        prime_global_cache("rg ext_old .", &cwd_s, &data_clean).await;
 
         // External non-readonly command modifies data.txt -> must invalidate cache immediately
         let ext = run_command(r#"cmd /c "echo ext_new > data.txt""#, Some(&cwd_s), None)
@@ -5120,12 +5187,11 @@ mod tests {
             let res = run_command(cmd, None, Some(5_000)).await.unwrap();
             assert_eq!(res.stdout.trim(), expected, "cmd={cmd} stderr={}", res.stderr);
         }
-        // Failing arithmetic expansion still fails: constant at parse time, variable at runtime.
-        assert!(run_command("x=$((1/0)); echo $?", None, Some(5_000)).await.is_err());
-        let r_div0 = run_command("z=0; x=$((1/z)); echo $?", None, Some(5_000))
-            .await
-            .unwrap();
-        assert_eq!(r_div0.stdout.trim(), "1", "stderr={}", r_div0.stderr);
+        // A failing arithmetic expansion fails where it runs, with a constant or a variable.
+        for cmd in ["x=$((1/0)); echo $?", "z=0; x=$((1/z)); echo $?"] {
+            let r_div0 = run_command(cmd, None, Some(5_000)).await.unwrap();
+            assert_eq!(r_div0.stdout.trim(), "1", "stderr={}", r_div0.stderr);
+        }
     }
 
     #[tokio::test]

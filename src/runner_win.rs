@@ -359,6 +359,61 @@ fn changed_just_now(mtime_ns: Option<u128>) -> bool {
     mtime_ns.is_some_and(|t| t + 2_000_000_000 > now)
 }
 
+/// What follows `#!` in the first line of a script. Empty for a `.sh` file without that line,
+/// `None` for a file that is no script.
+pub(crate) fn first_line(file: &Path) -> Option<String> {
+    let mut start = Vec::new();
+    let opened = std::fs::File::open(file).ok()?;
+    opened.take(512).read_to_end(&mut start).ok()?;
+    let line = start.split(|b| *b == b'\n').next()?;
+    if let Some(command) = line.strip_prefix(b"#!") {
+        return Some(String::from_utf8_lossy(command).trim().to_string());
+    }
+    let is_shell = file.extension().is_some_and(|ext| ext == "sh" || ext == "bash");
+    is_shell.then(String::new)
+}
+
+/// Puts the interpreter in front of a script, because Windows itself starts only programs.
+/// `typed` is the command as it was written, which becomes `$0`.
+pub fn with_interpreter(
+    typed: &str,
+    exe: PathBuf,
+    args: Vec<OsString>,
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+) -> Result<(PathBuf, Vec<OsString>), String> {
+    let ext = exe.extension().map(|ext| format!(".{}", ext.to_string_lossy().to_ascii_lowercase()));
+    if ext.is_some_and(|ext| is_win32_runnable_ext(&ext)) {
+        return Ok((exe, args));
+    }
+    let Some(line) = first_line(&exe) else {
+        return Ok((exe, args));
+    };
+    let mut words = line.split_whitespace();
+    let mut program = words.next().unwrap_or("bash");
+    let base = |path: &str| path.rsplit(['/', '\\']).next().unwrap_or_default().to_string();
+    if base(program) == "env" {
+        program = words.find(|word| *word != "-S").unwrap_or("bash");
+    }
+    let name = base(program);
+    let mut found = resolve_executable(OsStr::new(&name), cwd, env);
+    if found.is_err() && name == "python3" {
+        found = resolve_executable(OsStr::new("python"), cwd, env);
+    }
+    let found = found.map_err(|_| {
+        format!("{typed}: {program}: bad interpreter: No such file or directory")
+    })?;
+    // A script found on PATH is named by its full path, as in Bash.
+    let script = match typed.contains(['/', '\\']) {
+        true => crate::shell::to_native_program_arg(typed).replace('\\', "/"),
+        false => exe.to_string_lossy().replace('\\', "/"),
+    };
+    let mut all: Vec<OsString> = words.map(OsString::from).collect();
+    all.push(script.into());
+    all.extend(args);
+    Ok((found, all))
+}
+
 fn resolve_candidate_in_dir(candidate: &Path, exts: &[String]) -> Option<PathBuf> {
     let ext_lower = candidate
         .extension()
@@ -387,10 +442,8 @@ fn resolve_candidate_in_dir(candidate: &Path, exts: &[String]) -> Option<PathBuf
                     return Some(with_ext);
                 }
             }
-            if ext_lower.is_none() && candidate.is_file() {
-                return Some(candidate.to_path_buf());
-            }
-            None
+            let runs = candidate.is_file() && (ext_lower.is_none() || first_line(candidate).is_some());
+            runs.then(|| candidate.to_path_buf())
         }
     }
 }
@@ -799,6 +852,8 @@ mod git_bash {
             };
             let tick = fs::metadata(&bin).unwrap().modified().unwrap();
             let own = bin.join("base64.cmd");
+            // The warm entry is checked by the directory's modified time, which moves in ticks.
+            std::thread::sleep(std::time::Duration::from_millis(20));
             fs::write(&own, []).unwrap();
             set_time(tick);
             assert_eq!(find("base64").unwrap(), own);
@@ -903,6 +958,77 @@ mod git_bash {
     }
 }
 
+/// Whether `exe`, found for a name without a path, is a file of the current directory that PATH
+/// does not offer.
+pub(crate) fn only_in_cwd(exe: &Path, cwd: &Path, env: &HashMap<OsString, OsString>) -> bool {
+    let path_var = env
+        .iter()
+        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v.as_os_str());
+    exe.parent() == Some(cwd) && !path_search_dirs(path_var, cwd).iter().any(|dir| dir == cwd)
+}
+
+/// A name with a `:` that is not the one of `C:\`: `C:tool` means a folder nobody sees, and
+/// `file:stream` hides a program behind an ordinary file.
+fn has_stray_colon(native: &str) -> bool {
+    let path = native
+        .strip_prefix(r"\\?\")
+        .or_else(|| native.strip_prefix(r"\\.\"))
+        .unwrap_or(native);
+    match path.as_bytes() {
+        [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic() => path[2..].contains(':'),
+        _ => path.contains(':'),
+    }
+}
+
+fn native_name(raw: &str) -> String {
+    let mut native = raw.replace('/', "\\");
+    if matches!(raw.as_bytes(), [b'/', drive, b'/', ..] if drive.is_ascii_alphabetic()) {
+        native.replace_range(..2, &format!("{}:", raw[1..2].to_ascii_uppercase()));
+    }
+    native
+}
+
+/// The status a shell gives a command it could not start: 127 not found, 126 a folder.
+pub fn unresolved_status(message: &str) -> i32 {
+    if message.contains("command not found") {
+        127
+    } else if message.ends_with(IS_A_DIRECTORY) {
+        126
+    } else {
+        1
+    }
+}
+
+const IS_A_DIRECTORY: &str = ": Is a directory";
+
+/// The program that a name with a path means. As in Git Bash, `/c/dir/tool` is on drive C and
+/// `/usr/bin/tool` is the one that comes with Git for Windows.
+fn named_file(
+    raw: &str,
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    exts: &[String],
+) -> Option<PathBuf> {
+    let native = native_name(raw);
+    if has_stray_colon(&native) {
+        return None;
+    }
+    let hit = resolve_candidate_in_dir(&cwd.join(native), exts);
+    hit.or_else(|| {
+        let (folder, name) = raw.rsplit_once('/')?;
+        if !matches!(folder, "/bin" | "/usr/bin" | "/mingw64/bin") {
+            return None;
+        }
+        let path_var = env
+            .iter()
+            .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
+            .map(|(_, v)| v.as_os_str());
+        let hash = path_var.map(hash_os_str).unwrap_or(0);
+        git_bash::tool(OsStr::new(name), hash, &path_search_dirs(path_var, cwd))
+    })
+}
+
 fn resolve_on_path(
     cmd_name: &OsStr,
     cwd: &Path,
@@ -912,15 +1038,15 @@ fn resolve_on_path(
     if raw.is_empty() || raw.contains('\0') {
         return Err(format!("{}: command not found", raw));
     }
-    let has_sep = raw.contains('/') || raw.contains('\\') || raw.contains(':');
     let exts = pathext_candidates(env);
-    if has_sep {
-        let p = PathBuf::from(raw.replace('/', "\\"));
-        let candidate = if p.is_absolute() { p } else { cwd.join(p) };
-        if let Some(hit) = resolve_candidate_in_dir(&candidate, &exts) {
-            return Ok(hit);
-        }
-        return Err(format!("{}: command not found", raw));
+    if raw.contains(['/', '\\', ':']) {
+        return named_file(&raw, cwd, env, &exts).ok_or_else(|| {
+            if cwd.join(native_name(&raw)).is_dir() {
+                format!("{raw}{IS_A_DIRECTORY}")
+            } else {
+                format!("{raw}: command not found")
+            }
+        });
     }
 
     let skip_default_cwd = has_no_default_cwd_in_exe_path(env);
@@ -1054,12 +1180,9 @@ pub fn resolve_all_executables(
     if raw.is_empty() || raw.contains('\0') {
         return Vec::new();
     }
-    let has_sep = raw.contains('/') || raw.contains('\\') || raw.contains(':');
     let exts = pathext_candidates(env);
-    if has_sep {
-        let p = PathBuf::from(raw.replace('/', "\\"));
-        let candidate = if p.is_absolute() { p } else { cwd.join(p) };
-        return resolve_candidate_in_dir(&candidate, &exts).into_iter().collect();
+    if raw.contains(['/', '\\', ':']) {
+        return named_file(&raw, cwd, env, &exts).into_iter().collect();
     }
 
     let skip_default_cwd = has_no_default_cwd_in_exe_path(env);
@@ -1385,7 +1508,7 @@ mod msys_args {
             || bytes.starts_with(b"@")
             || bytes.iter().any(|&c| {
                 c.is_ascii_whitespace()
-                    || matches!(c, b'"' | b'\'' | b'*' | b'?' | b'[' | b'{' | b'}' | b'~')
+                    || matches!(c, b'"' | b'\'' | b'*' | b'?' | b'[' | b'{' | b'}' | b'(' | b')' | b'~')
             });
         if !quote {
             out.extend(arg.encode_wide());
@@ -1728,6 +1851,31 @@ mod msys_args {
     }
 }
 
+/// Whether `program` reads `/x` as an option: the tools of Windows itself and those for building.
+fn takes_slash_switches(program: &Path) -> bool {
+    let name = program.file_stem().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let mut folders = program.iter();
+    let ships_with_windows = Path::new(&windows)
+        .iter()
+        .all(|part| folders.next().is_some_and(|folder| folder.eq_ignore_ascii_case(part)));
+    let unix_style = ["bash", "curl", "py", "pyw", "scp", "sftp", "ssh", "tar", "wsl"];
+    let build_tools = [
+        "cl", "csc", "devenv", "dumpbin", "editbin", "iscc", "lib", "link", "makensis", "midl",
+        "ml", "ml64", "msbuild", "mt", "nmake", "rc", "signtool", "vbc", "vstest.console",
+    ];
+    (ships_with_windows && !unix_style.contains(&name.as_str()))
+        || build_tools.contains(&name.as_str())
+}
+
+/// `cmd //c` as people write it for Git Bash, which would take `/c` for a drive: `/c`.
+fn escaped_switch(arg: &OsStr) -> Option<OsString> {
+    let switch = arg.to_str()?.strip_prefix('/')?;
+    let name = switch.strip_prefix('/')?;
+    let starts_well = name.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '?');
+    (starts_well && !name.contains(['/', '\\'])).then(|| switch.into())
+}
+
 fn build_command_line(program: &Path, args: &[OsString], cwd: &Path) -> Result<Vec<u16>, String> {
     if has_embedded_nul(program.as_os_str()) {
         return Err("program path contains embedded NUL".to_string());
@@ -1747,9 +1895,11 @@ fn build_command_line(program: &Path, args: &[OsString], cwd: &Path) -> Result<V
         wide.push(0);
         wide
     } else {
+        let takes_switches = takes_slash_switches(program);
         for arg in args {
             cmdline.push(' ');
-            append_quoted_arg(&mut cmdline, arg);
+            let switch = takes_switches.then(|| escaped_switch(arg)).flatten();
+            append_quoted_arg(&mut cmdline, switch.as_deref().unwrap_or(arg));
         }
         cmdline.encode_utf16().chain(std::iter::once(0)).collect()
     };
@@ -2060,6 +2210,7 @@ fn resolve_comspec(env: &HashMap<OsString, OsString>) -> PathBuf {
     env.iter()
         .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("COMSPEC"))
         .map(|(_, v)| PathBuf::from(v))
+        .filter(|path| path.is_absolute())
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"))
 }
 
@@ -2366,19 +2517,19 @@ mod cmd_lookup {
         fn cmd_finds_programs_on_path_first_and_project_scripts_still_run() {
             let f = fixture("run");
             for (args, want) in [
-                (vec!["/c", "tool"], "TOOL-PATH"),
-                (vec!["/c", "tool & echo x"], "TOOL-PATH\r\nx"),
+                (vec!["/d", "/c", "tool"], "TOOL-PATH"),
+                (vec!["/d", "/c", "tool & echo x"], "TOOL-PATH\r\nx"),
                 (vec!["/d", "/s", "/c", "echo x & call tool"], "x \r\nTOOL-PATH"),
-                (vec!["/c", "shim"], "TOOL-PATH"),
-                (vec!["/c", "build.bat", "1"], "BUILD 1"),
-                (vec!["/c", "build", "1"], "BUILD 1"),
-                (vec!["/c", r".\build.bat 1"], "BUILD 1"),
-                (vec!["/c", "echo x& call build.bat 1"], "x\r\nBUILD 1"),
-                (vec!["/c", "cmd", "/c", "build.bat", "1"], "BUILD 1"),
-                (vec!["/c", "cmd", "/c", "tool"], "TOOL-PATH"),
-                (vec!["/c", "tool & build.bat"], "TOOL-PATH\r\n'build.bat' is not recognized as an internal or external command,\r\noperable program or batch file."),
-                (vec!["/c", "if exist build.bat build 1"], "BUILD 1"),
-                (vec!["/c", "cd sub dir&& inner"], "INNER"),
+                (vec!["/d", "/c", "shim"], "TOOL-PATH"),
+                (vec!["/d", "/c", "build.bat", "1"], "BUILD 1"),
+                (vec!["/d", "/c", "build", "1"], "BUILD 1"),
+                (vec!["/d", "/c", r".\build.bat 1"], "BUILD 1"),
+                (vec!["/d", "/c", "echo x& call build.bat 1"], "x\r\nBUILD 1"),
+                (vec!["/d", "/c", "cmd", "/d", "/c", "build.bat", "1"], "BUILD 1"),
+                (vec!["/d", "/c", "cmd", "/d", "/c", "tool"], "TOOL-PATH"),
+                (vec!["/d", "/c", "tool & build.bat"], "TOOL-PATH\r\n'build.bat' is not recognized as an internal or external command,\r\noperable program or batch file."),
+                (vec!["/d", "/c", "if exist build.bat build 1"], "BUILD 1"),
+                (vec!["/d", "/c", "cd sub dir&& inner"], "INNER"),
             ] {
                 assert_eq!(f.run(Path::new(CMD), &args), want, "{args:?}");
             }
@@ -2416,7 +2567,7 @@ mod cmd_lookup {
             let mut f = fixture("caller");
             f.env
                 .insert("nodefaultcurrentdirectoryinexepath".into(), "0".into());
-            let vars = f.run(Path::new(CMD), &["/c", "set NoDefaultCurrent"]);
+            let vars = f.run(Path::new(CMD), &["/d", "/c", "set NoDefaultCurrent"]);
             assert_eq!(vars, "nodefaultcurrentdirectoryinexepath=0");
             std::fs::remove_dir_all(&f.base).unwrap();
         }
@@ -3455,6 +3606,12 @@ pub(crate) struct ManagedChild {
 /// How often a session whose main process has exited re-reads the job's process count. Windows
 /// does not guarantee delivery of job completion messages, so the count is the authority.
 const JOB_COUNT_POLL: Duration = Duration::from_millis(200);
+/// How long output pipes may stay open once every process of a command has ended. A program that
+/// Windows started outside the job (a Store alias does that) can hold them open for as long as it
+/// lives.
+const LEFT_OPEN_GRACE: Duration = Duration::from_millis(150);
+/// The same limit when that program never stops writing.
+const LEFT_OPEN_LIMIT: Duration = Duration::from_secs(2);
 /// How long a stopped command waits for its terminated processes to be gone.
 const STOPPED_SESSION_REAP: Duration = Duration::from_secs(2);
 const STOPPED_COMMAND_REAP: Duration = Duration::from_millis(250);
@@ -3663,6 +3820,8 @@ impl ManagedChild {
         let mut timed_out = false;
         let mut reap_deadline: Option<Instant> = None;
         let mut zero_fallback_deadline: Option<Instant> = None;
+        let mut job_zero_at: Option<Instant> = None;
+        let mut left_open = false;
         // Session mode: handles of every helper seen, so completion can wait for the processes
         // themselves (a job reports zero shortly before the last process object is signalled).
         let mut helper_handles: Vec<OwnedHandle> = Vec::new();
@@ -3743,6 +3902,18 @@ impl ManagedChild {
                 None if _abort_guard.is_some() => INFINITE,
                 None => 50,
             };
+            // Nobody the command started is left to write. What the pipes already hold is still
+            // read, so this ends only when a wait finds nothing.
+            let grace_ends = (job_zero && (mode == ChildMode::OneShot || self.ends_helpers))
+                .then(|| *job_zero_at.get_or_insert_with(Instant::now) + LEFT_OPEN_GRACE);
+            let wait_ms = match grace_ends {
+                Some(at) => wait_ms.min(compute_wait_ms(Some(at), Instant::now())),
+                None => wait_ms,
+            };
+            if job_zero_at.is_some_and(|at| at.elapsed() >= LEFT_OPEN_LIMIT) {
+                left_open = true;
+                break;
+            }
 
             let mut bytes_transferred: u32 = 0;
             let mut completion_key: usize = 0;
@@ -3760,6 +3931,10 @@ impl ManagedChild {
             if ok == 0 && lp_overlapped.is_null() {
                 let err = unsafe { GetLastError() };
                 if err == WAIT_TIMEOUT_WIN32 {
+                    if grace_ends.is_some_and(|at| Instant::now() >= at) {
+                        left_open = true;
+                        break;
+                    }
                     continue;
                 }
                 break;
@@ -3832,6 +4007,8 @@ impl ManagedChild {
                 TerminateJobObject(self.job.raw(), 124);
                 TerminateProcess(self.process.raw(), 124);
             }
+        }
+        if timed_out || left_open {
             stdout_slot.cancel_io();
             stderr_slot.cancel_io();
 
@@ -5014,6 +5191,99 @@ mod tests {
             res.reaped_helpers
         );
         assert!(t0.elapsed() < Duration::from_secs(2), "orphan reap took {:?}", t0.elapsed());
+    }
+
+    /// Copies the pipe ends `child` writes to, as a program outside its job would hold them.
+    fn copy_pipes(child: &ManagedChild) -> Vec<OwnedHandle> {
+        use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
+        use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        (1..=16_384usize)
+            .filter_map(|n| {
+                let mut copy = null_mut();
+                let ok = unsafe {
+                    DuplicateHandle(
+                        child.process.raw(),
+                        (n * 4) as HANDLE,
+                        GetCurrentProcess(),
+                        &mut copy,
+                        0,
+                        0,
+                        DUPLICATE_SAME_ACCESS,
+                    )
+                };
+                let copy = (ok != 0).then(|| OwnedHandle(copy))?;
+                (unsafe { GetFileType(copy.raw()) } == FILE_TYPE_PIPE).then_some(copy)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_program_outside_the_job_cannot_keep_a_command_waiting() {
+        use windows_sys::Win32::Storage::FileSystem::WriteFile;
+        let env = cached_process_env();
+        for chatty in [false, true] {
+            let args = ["/d", "/c", "echo first& ping -n 2 127.0.0.1 >nul& echo last& exit 3"]
+                .map(OsString::from);
+            let mut child = ManagedChild::spawn(
+                &resolve_comspec(&env),
+                &args,
+                &std::env::temp_dir(),
+                &env,
+                ChildMode::OneShot,
+            )
+            .unwrap();
+            let held = copy_pipes(&child);
+            assert!(!held.is_empty(), "no pipe found");
+            let done = Arc::new(AtomicBool::new(false));
+            let ended = done.clone();
+            let writer = thread::spawn(move || {
+                while !ended.load(Ordering::Acquire) {
+                    if chatty {
+                        for pipe in &held {
+                            let mut n = 0;
+                            unsafe { WriteFile(pipe.raw(), b"~".as_ptr(), 1, &mut n, null_mut()) };
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(if chatty { 0 } else { 5 }));
+                }
+            });
+            let (mut out, mut err) = (PipeSink::capped(1 << 28), PipeSink::capped(1 << 28));
+            let start = Instant::now();
+            let outcome = child.drive(
+                ChildMode::OneShot,
+                &mut out,
+                &mut err,
+                Some(start + Duration::from_secs(60)),
+                (&AtomicBool::new(false), None),
+                ChildHooks::default(),
+            );
+            let took = start.elapsed();
+            done.store(true, Ordering::Release);
+            writer.join().unwrap();
+            assert_eq!((outcome.exit_code, outcome.timed_out), (3, false));
+            let text = String::from_utf8(out.take_bytes()).unwrap().replace('~', "");
+            assert_eq!(text, "first\r\nlast\r\n");
+            assert!(took < Duration::from_secs(30), "{chatty}: {took:?}");
+        }
+    }
+
+    #[test]
+    fn odd_colons_name_no_program_and_comspec_is_a_full_path() {
+        for (name, stray) in [
+            (r"C:\Windows\System32\cmd.exe", false),
+            (r"\\?\C:\Windows\System32\cmd.exe", false),
+            (r"\\server\share\tool.exe", false),
+            (r"..\tool.exe", false),
+            ("C:tool.exe", true),
+            ("a.txt:tool.exe", true),
+            (r"C:\dir\a.txt:tool.exe", true),
+        ] {
+            assert_eq!(has_stray_colon(name), stray, "{name}");
+        }
+        let env = |v: &str| HashMap::from([(OsString::from("ComSpec"), OsString::from(v))]);
+        assert_eq!(resolve_comspec(&env(r"D:\x\cmd.exe")), Path::new(r"D:\x\cmd.exe"));
+        assert_eq!(resolve_comspec(&env("evil.exe")), Path::new(r"C:\Windows\System32\cmd.exe"));
     }
 
     #[test]

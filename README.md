@@ -4,11 +4,13 @@
 
 ---
 
-## Windows fork · 2.0
+## Windows fork · 2.0.3
 
 The Windows fork keeps short MCP responses, literal output and multi-symbol Luau reads. The `fastsh update` command downloads upstream releases and can replace these fork features. To keep the fork features, build this branch with `cargo build --release --locked` and run `target\release\fastsh.exe install --with-rules --only codex,claude-code,antigravity` for those clients.
 
 - Write Bash loops, functions, arrays and conditionals directly. Unsupported scripts can be routed to a compatible shell before execution. Use `./name` for an executable in the current directory.
+- Use `$(<version.txt)` to read a file in Bash and `./build.sh` to run a local script. In scripts and pipes, `ls` prints plain names and `diff` uses the classic format by default.
+- For automation, use `fastsh run --json "echo ok"`, `fastsh batch --json "echo one" "echo two"` or `fastsh doctor --json`. A failed command still sets the process exit code. For binary data, pipe plain `run` output directly to a file.
 - Use `slice Player.luau#Jump,Run` to read two methods in order. Qualified names such as `slice src/main.rs#FastshMcp::new` can locate members in larger files.
 - If a large result says `@3`, use `slice @3:1-40` or `rg -n ERROR @3` on the same server. Handles are read-only. Use the handle returned by the current process.
 - If an Antigravity call returns `NOT FINISHED`, keep the session ID. Call `session` with `{"action":"read","id":"s1","wait_for":"@exit","timeout_ms":170000}` using that ID. Repeating the original command can duplicate its effects.
@@ -155,8 +157,8 @@ cargo build --release --locked
 
 ## Security Boundaries & Opt-Outs
 
-- **`--root` / `FASTSH_ROOT` scope (built-in FS fence + `cwd`, not an OS sandbox):** `--root` restricts `fastsh` built-in file reads, writes, unlinks, redirects, globs, recursive `cp`/`rm`, `fetch -o`, and `cwd` inside the target directory (with eager symlink and NTFS junction canonicalization). It is **not** an OS process or network sandbox — external binaries (`git`, `cargo`, `node`, `python`, `powershell`, etc.) run under your normal Windows user token. Use a VM, container, or Windows Sandbox for untrusted code.
-- **`fetch` SSRF & proxy policy (`LoopbackOnly` vs `Strict`):** Direct `fetch` honors `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` and the Windows WinINET system proxy, permits `LoopbackOnly` targets (`127.0.0.1`, `localhost`, `[::1]`) plus explicit `FASTSH_SSRF_ALLOW_CIDRS` entries for corporate intranets while blocking cloud IMDS (`169.254.169.254`), RFC1918 private ranges, CGNAT, link-local, `.local`/`.internal`, reserved IPv4/IPv6 ranges, and fail-closed DNS errors. Any cross-origin redirect and all `websearch --fetch` calls enforce `Strict` mode, which blocks loopback targets as well.
+- **`--root` / `FASTSH_ROOT` scope (built-in FS fence + `cwd`, not an OS sandbox):** In both foreground commands and background sessions, `--root` restricts `fastsh` built-in file reads, writes, unlinks, redirects, globs, recursive `cp`/`rm`, `fetch -o`, and `cwd` inside the target directory (with eager symlink and NTFS junction canonicalization). It is **not** an OS process or network sandbox — external binaries (`git`, `cargo`, `node`, `python`, `powershell`, etc.) run under your normal Windows user token. Use a VM, container, or Windows Sandbox for untrusted code.
+- **Web requests** use the proxy and network settings FastSH inherited at startup. Direct `fetch` allows loopback by default. Cross-origin redirects and `websearch --fetch` use stricter checks. See [SECURITY.md](SECURITY.md) for explicit address exceptions and how FastSH handles proxy settings supplied by a command.
 - **`FASTSH_NO_BUILTIN` opt-out & safe external fallback:** When `--root` is not set, eligible read-only/POSIX built-ins (`rg`, `grep`, `fd`, `awk`, `jq`, `sed`, `diff`, `wc`, etc.) automatically fall back to the matching external `PATH` binary (with a stderr notice, while skipping Windows `System32` traps like MS-DOS `find.exe`/`sort.exe`) whenever an unsupported flag is passed. Built-in `awk`, `jq` and `sed` run a program themselves only when they give the result of the real tool. Any other program goes to the real tool before it reads input or prints, and without one it fails with exit code 2. Set `FASTSH_NO_BUILTIN=awk,jq` (or `1` / `*`) to bypass specific (or all) `fastsh` built-ins unconditionally. If `fastsh` returns `shell parse error`, fall back to the native shell.
 
 ---

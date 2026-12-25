@@ -11,6 +11,7 @@ mod hash_ops;
 mod install;
 mod jq;
 mod ledger;
+mod memory;
 mod metrics;
 mod output;
 mod printf;
@@ -63,6 +64,9 @@ enum Commands {
         /// Suppress the timing footnote (also honors FASTSH_QUIET=1)
         #[arg(short = 'q', long)]
         quiet: bool,
+        /// Print one JSON object with stdout, stderr and exit_code instead of the plain output
+        #[arg(long)]
+        json: bool,
         /// Force forwarding stdin into the command even when stdin is not a file/pipe
         #[arg(long, conflicts_with = "no_stdin")]
         stdin: bool,
@@ -86,9 +90,16 @@ enum Commands {
         /// Read JSON array of strings or {cmd, cwd?, timeout_ms?} objects from stdin
         #[arg(long)]
         stdin: bool,
+        /// Print one JSON object with the result of every command
+        #[arg(long)]
+        json: bool,
     },
     /// Run 1-second latency profiler and Windows 11 Dev Drive check
-    Doctor,
+    Doctor {
+        /// Output structured JSON instead of human-readable text (omits personal paths)
+        #[arg(long)]
+        json: bool,
+    },
     /// Auto-configure fastsh for installed AI coding agents
     Install {
         /// Preview detected agents and target config paths without modifying files
@@ -1320,6 +1331,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             cwd,
             timeout_ms,
             quiet,
+            json,
             stdin,
             no_stdin,
         } => {
@@ -1351,23 +1363,23 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             let mut stderr = std::io::stderr();
             let suppress_footer = quiet || env_flag_truthy("FASTSH_QUIET");
             let stdout_is_tty = stdout.is_terminal();
-            write_cli_run_output(
-                &out,
-                suppress_footer,
-                stdout_is_tty,
-                stderr.is_terminal(),
-                &mut stdout,
-                &mut stderr,
-            )?;
-
-            let sent_stdout_bytes = if !stdout_is_tty {
-                out.raw_stdout_bytes
-                    .as_ref()
-                    .map_or(out.stdout.len(), Vec::len)
+            let sent_bytes = if json {
+                let text = format!("{}\n", out.to_json());
+                stdout.write_all(text.as_bytes())?;
+                stdout.flush()?;
+                text.len()
             } else {
-                out.stdout.len()
+                write_cli_run_output(
+                    &out,
+                    suppress_footer,
+                    stdout_is_tty,
+                    stderr.is_terminal(),
+                    &mut stdout,
+                    &mut stderr,
+                )?;
+                let raw = out.raw_stdout_bytes.as_ref().filter(|_| !stdout_is_tty);
+                raw.map_or(out.stdout.len(), Vec::len) + out.stderr.len()
             };
-            let sent_bytes = sent_stdout_bytes + out.stderr.len();
             let measured = output::FormattedOutput {
                 text: String::new(),
                 raw_bytes,
@@ -1392,6 +1404,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             max_concurrency,
             timeout_ms,
             stdin,
+            json,
         } => {
             let resolved_root = resolve_cli_root(None)?;
             let mut jobs = Vec::new();
@@ -1451,7 +1464,11 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 }
             }
             let batch_out = shell::run_batch_with_root(jobs.clone(), max_concurrency, resolved_root.as_deref()).await;
-            let formatted_text = batch_out.format_output(&jobs);
+            let formatted_text = if json {
+                batch_out.to_json(&jobs).to_string()
+            } else {
+                batch_out.format_output(&jobs)
+            };
             let measured = output::FormattedOutput {
                 text: formatted_text.clone(),
                 raw_bytes: formatted_text.len(),
@@ -1487,8 +1504,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 std::process::exit(exit_code);
             }
         }
-        Commands::Doctor => {
-            println!("{}", session::run_doctor().await);
+        Commands::Doctor { json } => {
+            println!("{}", session::run_doctor(json).await);
         }
         Commands::Install {
             dry_run,

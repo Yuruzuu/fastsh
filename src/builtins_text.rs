@@ -25,7 +25,7 @@ use crate::shell::{
     arg_strings, dispatch_subcommand_raw, format_path_display, lookup_env_ci,
     raw_implies_dir_target, read_stdin, read_text_inputs, read_text_inputs_with_eol, read_text_records,
     MAX_STDIN,
-    stdin_is_connected,
+    set_file_times, stdin_is_connected,
     utc_ymdhms_from_secs, write_pipes_async, ExecCtx, ExecStats, PathAccess, RegexClassMode,
     RegexClassState, SubcommandOutput,
 };
@@ -954,6 +954,15 @@ fn split_xargs_items(
     items
 }
 
+/// The exit code of `xargs` after a command that ended with `code`.
+fn xargs_status(code: i32) -> i32 {
+    match code {
+        0 | 126 | 127 => code,
+        255 => 124,
+        _ => 123,
+    }
+}
+
 fn chunk_xargs_args(base_args: &[String], items: &[String], max_args: Option<usize>) -> Vec<Vec<String>> {
     const CMDLINE_BUDGET_BYTES: usize = 16_384;
     let base_bytes: usize = base_args.iter().map(|s| s.len() + 3).sum();
@@ -1060,7 +1069,11 @@ pub(crate) fn run_xargs_sync(
     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
         return 124;
     }
-    let items = split_xargs_items(&data, null_sep, replace_str.is_some(), ctx);
+    let mut items = split_xargs_items(&data, null_sep, replace_str.is_some(), ctx);
+    // An argument cannot hold a NUL, so it ends there, as with the real `xargs`.
+    for item in &mut items {
+        item.truncate(item.find('\0').unwrap_or(item.len()));
+    }
     let (cmd_name, base_args): (String, Vec<String>) = if let Some(first) = pos.first() {
         (first.clone(), pos[1..].to_vec())
     } else if let Some(ref repl) = replace_str {
@@ -1091,7 +1104,7 @@ pub(crate) fn run_xargs_sync(
         return if ctx.stats.abort_flag.load(Ordering::Relaxed) {
             124
         } else {
-            out.exit_code
+            xargs_status(out.exit_code)
         };
     }
 
@@ -1129,7 +1142,10 @@ pub(crate) fn run_xargs_sync(
                 return 124;
             }
             if out.exit_code != 0 {
-                overall_code = out.exit_code;
+                overall_code = xargs_status(out.exit_code);
+            }
+            if matches!(overall_code, 124 | 126 | 127) {
+                break;
             }
         }
     } else {
@@ -1170,7 +1186,7 @@ pub(crate) fn run_xargs_sync(
         for (_, out) in done {
             pipe_bytes(stdout, stderr, &out.stdout, &out.stderr);
             if out.exit_code != 0 {
-                overall_code = out.exit_code;
+                overall_code = xargs_status(out.exit_code);
             }
         }
         if ctx.stats.abort_flag.load(Ordering::Relaxed) {
@@ -1395,14 +1411,11 @@ pub(crate) fn run_nl_sync(
         pipe_bytes(stdout, stderr, usage.as_bytes(), b"");
         return 0;
     }
-    let number_empty = match parsed.last_str("body_numbering") {
-        None | Some("t") => false,
-        Some("a") => true,
-        Some(other) => {
-            let _ = stderr.write_line(&format!("nl: invalid body numbering style '{other}' (expected a or t)"));
-            return 1;
-        }
-    };
+    let style = parsed.last_str("body_numbering").unwrap_or("t").to_string();
+    if !matches!(style.as_str(), "a" | "t" | "n") {
+        let _ = stderr.write_line(&format!("nl: invalid body numbering style: '{style}'"));
+        return 1;
+    }
     let width = parsed.last_usize("width").unwrap_or(6).min(MAX_FMT_WIDTH);
     let sep = parsed.last_str("sep").unwrap_or("\t").to_string();
     let start_num = parsed.last_usize("start").unwrap_or(1);
@@ -1416,8 +1429,9 @@ pub(crate) fn run_nl_sync(
     let mut num = start_num;
     for (clean, eol) in lines {
         let out_eol = if eol.is_empty() { "\n" } else { eol };
-        if !number_empty && clean.trim().is_empty() {
-            out.push_str(&format!("{:>width$}{sep}{clean}{out_eol}", ""));
+        if style == "n" || (style == "t" && clean.is_empty()) {
+            let blank = width + sep.len();
+            out.push_str(&format!("{:>blank$}{clean}{out_eol}", ""));
         } else {
             out.push_str(&format!("{num:>width$}{sep}{clean}{out_eol}"));
             num += 1;
@@ -1479,16 +1493,16 @@ pub(crate) fn stat_unsupported_format(parsed: &crate::args::ParsedArgs) -> Optio
 }
 
 #[derive(Default)]
-struct StatDetails {
-    inode: u64,
-    device: u32,
-    links: u32,
+pub(crate) struct StatDetails {
+    pub(crate) inode: u64,
+    pub(crate) device: u32,
+    pub(crate) links: u32,
     blocks: u64,
     change_ns: i128,
 }
 
 #[cfg(windows)]
-fn stat_details(path: &Path) -> std::io::Result<StatDetails> {
+pub(crate) fn stat_details(path: &Path) -> std::io::Result<StatDetails> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
         FileBasicInfo, FileStandardInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
@@ -1533,7 +1547,7 @@ fn stat_details(path: &Path) -> std::io::Result<StatDetails> {
 }
 
 #[cfg(not(windows))]
-fn stat_details(path: &Path) -> std::io::Result<StatDetails> {
+pub(crate) fn stat_details(path: &Path) -> std::io::Result<StatDetails> {
     use std::os::unix::fs::MetadataExt;
     let m = fs::metadata(path)?;
     Ok(StatDetails {
@@ -1672,6 +1686,8 @@ fn format_stat_line(
                         "symbolic link"
                     } else if is_dir {
                         "directory"
+                    } else if is_file && len == 0 {
+                        "regular empty file"
                     } else if is_file {
                         "regular file"
                     } else {
@@ -2171,6 +2187,17 @@ pub(crate) fn run_path_util_sync(
     let Some(raw) = positional.first() else {
         return (1, String::new(), "missing path operand\n".to_string());
     };
+    if positional.len() > 1 && !matches!(kind, PathUtilKind::Basename) {
+        let mut all = (0, String::new(), String::new());
+        for path in &positional {
+            let one = ["--".to_string(), path.clone()];
+            let (code, out, err) = run_path_util_sync(kind, &one, cwd, ctx);
+            all.0 = all.0.max(code);
+            all.1.push_str(&out);
+            all.2.push_str(&err);
+        }
+        return all;
+    }
     let norm = raw.replace('\\', "/");
     match kind {
         PathUtilKind::Basename => {
@@ -2241,10 +2268,77 @@ impl ShellCommand for TouchCommand {
     }
 }
 
-const TOUCH_SPECS: &[FlagSpec] = &[
+pub(crate) const TOUCH_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("no_create", Some('c'), Some("no-create")),
+    FlagSpec::flag("access", Some('a'), None),
+    FlagSpec::flag("modify", Some('m'), None),
+    FlagSpec::str("stamp", Some('t'), None),
+    FlagSpec::str("date", Some('d'), Some("date")),
+    FlagSpec::str("reference", Some('r'), Some("reference")),
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
+
+/// `[[CC]YY]MMDDhhmm[.ss]` as a date that [`parse_date_text`] reads.
+fn touch_stamp(stamp: &str) -> Option<String> {
+    let (digits, secs) = stamp.split_once('.').unwrap_or((stamp, "00"));
+    let year = match digits.len() {
+        12 => digits[..4].to_string(),
+        10 if digits < "69" => format!("20{}", &digits[..2]),
+        10 => format!("19{}", &digits[..2]),
+        8 => utc_ymdhms_from_secs(unix_now()).0.to_string(),
+        _ => return None,
+    };
+    let rest = &digits[digits.len() - 8..];
+    let is_number = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    (is_number(digits) && secs.len() == 2 && is_number(secs)).then(|| {
+        let (month, day, hour, minute) = (&rest[..2], &rest[2..4], &rest[4..6], &rest[6..]);
+        format!("{year}-{month}-{day} {hour}:{minute}:{secs}")
+    })
+}
+
+fn unix_now() -> i64 {
+    let now = SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.map_or(0, |d| d.as_secs() as i64)
+}
+
+/// A date that only the real `touch` can read.
+pub(crate) fn touch_unknown_date(parsed: &crate::args::ParsedArgs) -> Option<String> {
+    let text = parsed.last_str("date").filter(|_| !parsed.has("stamp"))?;
+    let known = text.contains(crate::shell::RUN_TIME_ARG)
+        || parse_date_text(text, unix_now(), false).is_some();
+    (!known).then(|| format!("touch: unsupported date '{text}'"))
+}
+
+/// The time `touch` gives its files, unless that is now.
+fn touch_time(
+    parsed: &crate::args::ParsedArgs,
+    cwd: &Path,
+    ctx: &ExecCtx,
+) -> Result<Option<SystemTime>, String> {
+    let stamp = parsed.last_str("stamp");
+    let text = match (stamp, parsed.last_str("date"), parsed.last_str("reference")) {
+        (Some(stamp), _, _) => touch_stamp(stamp),
+        (None, Some(text), _) => Some(text.to_string()),
+        (None, None, Some(file)) => {
+            let path = ctx.resolve_path(cwd, file, PathAccess::Read)?;
+            let time = std::fs::metadata(path).and_then(|m| m.modified());
+            return time
+                .map(Some)
+                .map_err(|e| format!("touch: failed to get attributes of '{file}': {e}"));
+        }
+        (None, None, None) => return Ok(None),
+    };
+    let secs = text.and_then(|text| parse_date_text(&text, unix_now(), false));
+    let given = stamp.or(parsed.last_str("date")).unwrap_or_default();
+    let secs = secs.ok_or_else(|| format!("touch: invalid date format '{given}'"))?;
+    let base = std::time::UNIX_EPOCH;
+    let span = std::time::Duration::from_secs(secs.unsigned_abs());
+    Ok(if secs < 0 {
+        base.checked_sub(span)
+    } else {
+        base.checked_add(span)
+    })
+}
 
 pub(crate) fn run_touch_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
     let parsed = match PosixArgParser::parse("touch", TOUCH_SPECS, args, ParseOptions::default()) {
@@ -2264,6 +2358,19 @@ pub(crate) fn run_touch_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32
         );
     }
     let no_create = parsed.has("no_create");
+    let given = match touch_time(&parsed, cwd, ctx) {
+        Ok(time) => time,
+        Err(e) => return (1, String::new(), format!("{e}\n")),
+    };
+    let both = parsed.has("access") == parsed.has("modify");
+    let mut times = std::fs::FileTimes::new();
+    let time = given.unwrap_or_else(SystemTime::now);
+    if both || parsed.has("modify") {
+        times = times.set_modified(time);
+    }
+    if both || parsed.has("access") {
+        times = times.set_accessed(time);
+    }
     let files = parsed.into_positionals();
     if files.is_empty() {
         return (1, String::new(), "touch: missing file operand\n".to_string());
@@ -2297,55 +2404,31 @@ pub(crate) fn run_touch_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32
             | ResolvedWriteTarget::Stdout
             | ResolvedWriteTarget::Stderr => continue,
         };
-        if clean.exists() {
-            #[cfg(windows)]
-            let open_res = {
-                use std::os::windows::fs::OpenOptionsExt;
-                use windows_sys::Win32::Storage::FileSystem::{
-                    FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
-                    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
-                };
-                if clean.is_dir() {
-                    OpenOptions::new()
-                        .access_mode(FILE_WRITE_ATTRIBUTES)
-                        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-                        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-                        .open(&clean)
-                } else {
-                    OpenOptions::new().write(true).open(&clean)
-                }
-            };
-            #[cfg(not(windows))]
-            let open_res = OpenOptions::new().write(true).open(&clean);
-
-            match open_res {
-                Ok(file) => {
-                    if let Err(e) = file.set_modified(SystemTime::now()) {
-                        err.push_str(&format!("touch: {a}: {e}\n"));
-                        code = 1;
-                    } else {
-                        workspace_cache::global().invalidate_file_mutation(&clean, true);
-                    }
-                }
-                Err(e) => {
-                    err.push_str(&format!("touch: {a}: {e}\n"));
-                    code = 1;
-                }
+        if !clean.exists() {
+            if no_create {
+                continue;
             }
-        } else if !no_create {
             if raw_implies_dir_target(&a) {
                 err.push_str(&format!("touch: cannot touch '{a}': No such file or directory\n"));
                 code = 1;
                 continue;
             }
-            match OpenOptions::new().create(true).write(true).truncate(false).open(&clean) {
-                Ok(_) => workspace_cache::global().invalidate_file_mutation(&clean, true),
-                Err(e) => {
-                    err.push_str(&format!("touch: {a}: {e}\n"));
-                    code = 1;
-                }
+            let created = OpenOptions::new().create(true).write(true).truncate(false).open(&clean);
+            if let Err(e) = created {
+                err.push_str(&format!("touch: {a}: {e}\n"));
+                code = 1;
+                continue;
+            }
+            if given.is_none() {
+                workspace_cache::global().invalidate_file_mutation(&clean, true);
+                continue;
             }
         }
+        if let Err(e) = set_file_times(&clean, times) {
+            err.push_str(&format!("touch: {a}: {e}\n"));
+            code = 1;
+        }
+        workspace_cache::global().invalidate_file_mutation(&clean, true);
     }
     (code, String::new(), err)
 }
@@ -3039,7 +3122,8 @@ pub(crate) fn run_env_sync(
         for sk in stale {
             env_map.remove(&sk);
         }
-        env_map.insert(std::ffi::OsString::from(k), std::ffi::OsString::from(v));
+        let v = crate::shell::to_native_env_value(&k, &v).into_owned();
+        env_map.insert(k.into(), v.into());
     }
 
     if cmd_idx < pos.len() {
@@ -3823,50 +3907,34 @@ impl ShellCommand for FoldCommand {
 }
 
 fn wrap_fold_line(line: &str, width: usize, break_spaces: bool, by_bytes: bool, out: &mut String) {
-    if line.is_empty() {
-        out.push('\n');
-        return;
-    }
     let mut rest = line;
-    while !rest.is_empty() {
-        let mut count = 0usize;
-        let mut split_idx = None;
-        let mut last_space_end = None;
+    loop {
+        let mut column = 0usize;
+        let mut after_blank = None;
+        let mut cut = None;
         for (idx, ch) in rest.char_indices() {
-            let step = if by_bytes { ch.len_utf8() } else { 1 };
-            if count > 0 && count + step > width {
-                split_idx = Some(idx);
+            column = match ch {
+                _ if by_bytes => column + ch.len_utf8(),
+                '\t' => (column / 8 + 1) * 8,
+                '\u{8}' => column.saturating_sub(1),
+                '\r' => 0,
+                _ => column + 1,
+            };
+            if column > width && idx > 0 {
+                cut = Some(after_blank.unwrap_or(idx));
                 break;
             }
-            count += step;
             if break_spaces && (ch == ' ' || ch == '\t') {
-                last_space_end = Some(idx + ch.len_utf8());
-            }
-            if count >= width {
-                let next_idx = idx + ch.len_utf8();
-                if next_idx < rest.len() {
-                    split_idx = Some(next_idx);
-                }
-                break;
+                after_blank = Some(idx + 1);
             }
         }
-        let cut = match split_idx {
-            Some(idx) => {
-                if break_spaces {
-                    if let Some(sp) = last_space_end {
-                        if sp > 0 { sp } else { idx }
-                    } else {
-                        idx
-                    }
-                } else {
-                    idx
-                }
-            }
-            None => rest.len(),
-        };
-        out.push_str(&rest[..cut]);
+        let (piece, more) = rest.split_at(cut.unwrap_or(rest.len()));
+        out.push_str(piece);
         out.push('\n');
-        rest = &rest[cut..];
+        if cut.is_none() {
+            return;
+        }
+        rest = more;
     }
 }
 
@@ -4459,6 +4527,7 @@ const MAX_AWK_REGEX_CACHE: usize = 256;
 /// Upper bound for `$N = v` / `NF = n`: one assignment must not allocate an
 /// unbounded field vector (`$2000000000 = 1` would otherwise OOM).
 const MAX_AWK_FIELD_IDX: usize = 1_000_000;
+const AWK_TOO_MUCH_MEMORY: &str = "awk: this program needs too much memory";
 
 /// Upper bound on simultaneously open `getline < file` readers and on open `print > file`
 /// writers; a program that never calls `close()` fails cleanly instead of exhausting handles.
@@ -4717,6 +4786,7 @@ struct AwkVm {
     exit_code: Option<i32>,
     regex_cache: HashMap<String, Result<Arc<grep_regex::RegexMatcher>, String>>,
     stats: Option<Arc<ExecStats>>,
+    memory: crate::memory::MemoryWatch,
     io: AwkIo,
 }
 
@@ -4744,6 +4814,7 @@ impl Default for AwkVm {
             exit_code: None,
             regex_cache: HashMap::new(),
             stats: None,
+            memory: Default::default(),
             io: AwkIo::default(),
         }
     }
@@ -5335,11 +5406,7 @@ impl AwkVm {
             self.field_count = idx + 1;
         }
         self.fields[idx] = val;
-        let rebuilt = self.fields[1..self.field_count]
-            .iter()
-            .map(|v| v.to_awk_str())
-            .collect::<Vec<_>>()
-            .join(&self.ofs);
+        let rebuilt = self.joined_fields()?;
         if self.field_count == 0 {
             self.fields.push(AwkVal::Str(rebuilt));
             self.field_count = 1;
@@ -5348,6 +5415,26 @@ impl AwkVm {
         }
         self.pinned &= !awk_pin("NF");
         Ok(())
+    }
+
+    /// `$0` as rebuilt from its fields.
+    fn joined_fields(&self) -> Result<String, String> {
+        let fields: Vec<_> = self.fields[1..self.field_count]
+            .iter()
+            .map(|v| v.to_awk_str())
+            .collect();
+        let separators = self.ofs.len().saturating_mul(fields.len().saturating_sub(1));
+        self.room_for(fields.iter().map(|f| f.len()).sum::<usize>().saturating_add(separators))?;
+        Ok(fields.join(&self.ofs))
+    }
+
+    /// Fails when there is no memory left for a new value of `bytes`.
+    fn room_for(&self, bytes: usize) -> Result<(), String> {
+        if self.memory.allows(bytes) {
+            Ok(())
+        } else {
+            Err(AWK_TOO_MUCH_MEMORY.into())
+        }
     }
 
     /// POSIX `NF = n`: truncates or pads (with empty fields) the record and
@@ -5369,11 +5456,7 @@ impl AwkVm {
             }
         }
         self.field_count = new_count;
-        let rebuilt = self.fields[1..new_count]
-            .iter()
-            .map(|v| v.to_awk_str())
-            .collect::<Vec<_>>()
-            .join(&self.ofs);
+        let rebuilt = self.joined_fields()?;
         self.fields[0] = AwkVal::from_input(rebuilt);
         self.pinned &= !awk_pin("NF");
         self.vars.remove("NF");
@@ -5472,6 +5555,9 @@ impl AwkVm {
         idx_opt: Option<usize>,
         val: AwkVal,
     ) -> Result<(), String> {
+        if let AwkVal::Str(s) | AwkVal::NumStr(s, _) = &val {
+            self.room_for(s.len())?;
+        }
         match lv {
             AwkLValue::Var(name) if name == "NF" => self.set_nf(&val)?,
             AwkLValue::Var(name) => self.set_var(name.clone(), val),
@@ -5644,6 +5730,7 @@ impl AwkVm {
             AwkBinOp::Concat => {
                 let l = self.eval_expr(lhs, depth + 1)?.to_awk_str().into_owned();
                 let r = self.eval_expr(rhs, depth + 1)?.to_awk_str().into_owned();
+                self.room_for(l.len() + r.len())?;
                 Ok(AwkVal::Str(format!("{l}{r}")))
             }
             AwkBinOp::Lt | AwkBinOp::Le | AwkBinOp::Eq | AwkBinOp::Ne | AwkBinOp::Ge | AwkBinOp::Gt => {
@@ -5958,14 +6045,21 @@ impl AwkVm {
 
                 let mut count = 0usize;
                 let mut res = String::new();
+                let mut fits = true;
                 if let Ok(rm) = self.get_or_compile_regex(&pat) {
                     let mut last = 0usize;
+                    let whole_matches = repl.matches('&').count();
                     let _ = rm.find_iter(orig.as_bytes(), |m| {
                         let (Some(prefix), Some(matched)) =
                             (orig.get(last..m.start()), orig.get(m.start()..m.end()))
                         else {
                             return false;
                         };
+                        let added = repl.len() + whole_matches.saturating_mul(matched.len());
+                        fits = self.memory.allows(prefix.len().saturating_add(added));
+                        if !fits {
+                            return false;
+                        }
                         res.push_str(prefix);
                         res.push_str(&expand_awk_sub_repl(&repl, matched));
                         last = m.end();
@@ -5975,6 +6069,9 @@ impl AwkVm {
                     res.push_str(orig.get(last..).unwrap_or(""));
                 } else {
                     res = orig;
+                }
+                if !fits {
+                    return Err(AWK_TOO_MUCH_MEMORY.into());
                 }
                 if count == 0 {
                     return Ok(AwkVal::Num(0.0));
@@ -6006,6 +6103,8 @@ impl AwkVm {
             {
                 break;
             }
+            // About what one statement leaves behind, such as a new array element.
+            self.room_for(256)?;
             match stmt {
                 AwkStmt::Noop => {}
                 AwkStmt::Print(exprs, redirect) => {
@@ -9609,6 +9708,42 @@ mod tests {
             r.stderr
         );
         assert!(!r.stdout.contains("end"), "{}", r.stdout);
+    }
+
+    #[tokio::test]
+    async fn awk_ends_with_an_error_when_a_value_grows_too_large() {
+        for program in [
+            r#"BEGIN{OFS=sprintf("%1000000s","")} { $1000000 = 1; print NF }"#,
+            r#"BEGIN{OFS=sprintf("%2000s","")} { NF = 1000000; print NF }"#,
+            r#"{ s = sprintf("%1000000s", ""); while (1) s = s s }"#,
+            r#"{ s = sprintf("%1000000s", ""); while (1) gsub(/ +/, "&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&&", s) }"#,
+        ] {
+            let r = crate::shell::run_command(&format!("echo a | awk '{program}'"), None, None)
+                .await
+                .unwrap();
+            assert_eq!(r.exit_code, 2, "{program}: {}", r.stdout);
+            assert!(r.stderr.contains("too much memory"), "{program}: {}", r.stderr);
+        }
+    }
+
+    #[tokio::test]
+    async fn jq_ends_with_an_error_when_a_value_grows_too_large() {
+        let jq = async |filter: &str| {
+            crate::shell::run_command(&format!("jq -n '{filter}'"), None, None)
+                .await
+                .unwrap()
+        };
+        for filter in [
+            "reduce range(40) as $i ([1]; . + .) | length",
+            "reduce range(40) as $i ([1]; [., .] | add) | length",
+        ] {
+            let r = jq(filter).await;
+            assert_ne!(r.exit_code, 0, "{filter}: {}", r.stdout);
+            assert!(r.stderr.contains("memory limit exceeded"), "{filter}: {}", r.stderr);
+        }
+        // Short-lived copies are not counted against the script.
+        let r = jq("[range(100000)] as $big | [range(100) | $big + [.] | length] | add").await;
+        assert_eq!(r.stdout.trim(), "10000100", "{}", r.stderr);
     }
 
     #[tokio::test]

@@ -1171,7 +1171,8 @@ impl SessionManager {
         self.ensure_capacity_before_spawn()?;
 
         let env = runner_win::cached_process_env();
-        let launch = resolve_session_command(cmd, &resolved_cwd, &env)?;
+        let clean_root = root.map(|r| shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf()));
+        let launch = resolve_session_command(cmd, &resolved_cwd, &env, clean_root.as_deref())?;
 
         let abort_flag = Arc::new(AtomicBool::new(false));
         let shutdown_event = Arc::new(runner_win::create_manual_reset_event()?);
@@ -2566,10 +2567,14 @@ fn is_valid_env_key(key: &str) -> bool {
         && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// Decides what a session starts. Under `root` the rules are those of `run`: built-ins and
+/// redirections go through the evaluator, which checks every path, a program named by a path
+/// outside is refused, and so is text that only cmd.exe could run.
 fn resolve_session_command(
     cmd: &str,
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
+    root: Option<&Path>,
 ) -> Result<SessionLaunch, String> {
     let normalized = shell::preprocess_command(cmd);
     if let Ok(list) = parser::parse(&normalized) {
@@ -2636,11 +2641,27 @@ fn resolve_session_command(
                                                     }
                                                     parts.drain(..idx);
                                                 }
-                                                let prog = runner_win::resolve_executable(
+                                                let found = runner_win::resolve_executable(
                                                     OsStr::new(&parts[0]),
                                                     cwd,
                                                     &eff_env,
-                                                )?;
+                                                );
+                                                // Without a real program of that name, a file
+                                                // in the current folder is not a stand-in.
+                                                if shell::is_builtin_name(&parts[0].to_ascii_lowercase())
+                                                    && (root.is_some()
+                                                        || found.as_ref().map_or(true, |exe| {
+                                                            runner_win::only_in_cwd(exe, cwd, &eff_env)
+                                                        }))
+                                                {
+                                                    return Ok(SessionLaunch::Plan(cmd.to_string()));
+                                                }
+                                                let prog = found?;
+                                                if let Some(refusal) =
+                                                    shell::refuse_program_outside_root(&parts[0], &prog, root)
+                                                {
+                                                    return Err(refusal);
+                                                }
                                                 let args: Vec<OsString> = parts
                                                     .into_iter()
                                                     .skip(1)
@@ -2673,16 +2694,18 @@ fn resolve_session_command(
         if starts_with_env_assignment(&normalized) || starts_with_env_assignment(cmd) {
             return Err(ENV_ASSIGN_CMD_FALLBACK_ERR.to_string());
         }
-        return Ok(SessionLaunch::CmdRaw(cmd.to_string()));
+        if root.is_some() {
+            return Err("[blocked by --root: `&` hands the command to cmd.exe, which the fence cannot limit; nothing ran. Start each program in a session of its own]".to_string());
+        }
+        return Ok(SessionLaunch::CmdRaw(shell::cmd_without_comments(cmd)?));
     }
 
     let trimmed_low = cmd.trim_start().to_ascii_lowercase();
-    if trimmed_low.starts_with("cmd /c ")
-        || trimmed_low.starts_with("cmd.exe /c ")
-        || trimmed_low.starts_with("cmd /d ")
-        || trimmed_low.starts_with("cmd.exe /d ")
-    {
-        return Ok(SessionLaunch::CmdRaw(cmd.to_string()));
+    let typed_cmd = ["cmd /c ", "cmd.exe /c ", "cmd /d ", "cmd.exe /d "]
+        .iter()
+        .any(|start| trimmed_low.starts_with(start));
+    if typed_cmd && root.is_none() {
+        return Ok(SessionLaunch::CmdRaw(shell::cmd_without_comments(cmd)?));
     }
     Ok(SessionLaunch::Plan(cmd.to_string()))
 }
@@ -2749,8 +2772,12 @@ impl Drop for DoctorTempFixture {
     }
 }
 
-/// Runs a ~1-second latency profiler + Windows 11 Dev Drive & tool check.
-pub async fn run_doctor() -> String {
+/// Runs a ~1-second latency profiler + Windows 11 Dev Drive & tool check. `json` reports the
+/// same as JSON without personal paths.
+pub async fn run_doctor(json: bool) -> String {
+    fn passed<E>(res: &Result<shell::RunOutput, E>) -> bool {
+        matches!(res, Ok(o) if o.exit_code == 0)
+    }
     let total_start = Instant::now();
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -2794,9 +2821,10 @@ pub async fn run_doctor() -> String {
 
     // 1. Built-in latency (5 runs)
     let mut builtin_samples = Vec::with_capacity(5);
+    let mut builtin_ok = true;
     for _ in 0..5 {
         let t = Instant::now();
-        let _ = shell::run_command("echo ok", probe_cwd_ref, None).await;
+        builtin_ok &= passed(&shell::run_command("echo ok", probe_cwd_ref, None).await);
         builtin_samples.push(t.elapsed().as_secs_f64() * 1000.0);
     }
     builtin_samples.sort_by(|a, b| a.total_cmp(b));
@@ -2840,9 +2868,10 @@ pub async fn run_doctor() -> String {
 
     // 3. External native spawn latency (5 runs — run in temp_dir so child CWD handles never lock `fixture`)
     let mut ext_samples = Vec::with_capacity(5);
+    let mut ext_ok = true;
     for _ in 0..5 {
         let t = Instant::now();
-        let _ = shell::run_command("cmd /c exit 0", temp_cwd_ref, None).await;
+        ext_ok &= passed(&shell::run_command("cmd /c exit 0", temp_cwd_ref, None).await);
         ext_samples.push(t.elapsed().as_secs_f64() * 1000.0);
     }
     ext_samples.sort_by(|a, b| a.total_cmp(b));
@@ -2857,16 +2886,62 @@ pub async fn run_doctor() -> String {
     )
     .await;
     let ps_ms = ps_t.elapsed().as_secs_f64() * 1000.0;
-    let ps_note = match ps_res {
-        Ok(o) if o.exit_code == 0 => {
-            let ratio = ps_ms / builtin_med.max(0.05);
-            format!("{ps_ms:.1} ms ({ratio:.0}x slower than fastsh built-in)")
-        }
-        _ => "unavailable".to_string(),
+    let ps_ok = passed(&ps_res);
+    let ps_note = if ps_ok {
+        let ratio = ps_ms / builtin_med.max(0.05);
+        format!("{ps_ms:.1} ms ({ratio:.0}x slower than fastsh built-in)")
+    } else {
+        "unavailable".to_string()
     };
 
     let (tc, ec, lb, hits, misses) = workspace_cache::global().stats_summary();
     drop(fixture);
+
+    let storage_info = runner_win::inspect_volume(&cwd);
+    let tool_names = ["git", "python", "node", "cargo"];
+    let total_ms = total_start.elapsed().as_millis();
+
+    if json {
+        let mut tools = serde_json::Map::new();
+        for tool in tool_names {
+            tools.insert(tool.to_string(), serde_json::Value::Bool(which::which(tool).is_ok()));
+        }
+        let storage_json = storage_info.map(|(_, fs_name, is_refs)| {
+            serde_json::json!({
+                "filesystem": fs_name,
+                "is_dev_drive": is_refs,
+            })
+        });
+        let payload = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "os": "windows",
+            "logical_threads": cpus,
+            "total_ms": total_ms,
+            "storage": storage_json,
+            "checks": {
+                "builtin_echo": { "ok": builtin_ok, "median_ms": (builtin_med * 100.0).round() / 100.0 },
+                "builtin_parallel_burst": { "ok": burst_out.results.iter().all(passed), "elapsed_ms": burst_out.total_elapsed_ms },
+                "rg_parallel_cold": { "ok": rg_cold.results.iter().all(passed), "elapsed_ms": rg_cold.total_elapsed_ms },
+                "rg_parallel_warm": { "ok": rg_warm.results.iter().all(passed), "elapsed_ms": rg_warm.total_elapsed_ms },
+                "piped_rg": { "ok": pipe_ok },
+                "external_cmd": { "ok": ext_ok, "median_ms": (ext_med * 100.0).round() / 100.0 },
+                "powershell_5_1": {
+                    "ok": ps_ok,
+                    "elapsed_ms": if ps_ok { Some((ps_ms * 10.0).round() / 10.0) } else { None },
+                },
+            },
+            "workspace_cache": {
+                "enabled": workspace_cache::global().is_enabled(),
+                "trees": tc,
+                "entries": ec,
+                "lru_kb": lb / 1024,
+                "hits": hits,
+                "misses": misses,
+            },
+            "tools": tools,
+        });
+        return serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
+    }
 
     report.push_str("\nLatency check:\n");
     report.push_str(&format!("  built-in (echo ok, median of 5): {builtin_med:.2} ms\n"));
@@ -2895,14 +2970,13 @@ pub async fn run_doctor() -> String {
     ));
 
     report.push_str("\nTools on PATH:\n");
-    for tool in ["git", "python", "node", "cargo"] {
+    for tool in tool_names {
         match which::which(tool) {
             Ok(p) => report.push_str(&format!("  {tool:<7} -> {}\n", p.display())),
             Err(_) => report.push_str(&format!("  {tool:<7} -> not found\n")),
         }
     }
 
-    let total_ms = total_start.elapsed().as_millis();
     report.push_str(&format!("\n[{total_ms}ms · doctor]"));
     report
 }
@@ -3156,7 +3230,8 @@ mod tests {
             resolve_session_command(
                 cmd,
                 &std::env::temp_dir(),
-                &runner_win::cached_process_env()
+                &runner_win::cached_process_env(),
+                None
             ),
             Ok(SessionLaunch::CmdRaw(_))
         ));
@@ -3452,7 +3527,7 @@ mod tests {
         set_env_case_insensitive(&mut env, "PATH", &new_path);
         set_env_case_insensitive(&mut env, "port", "9999");
 
-        match resolve_session_command("PORT=3000 npm run dev", &base, &env).unwrap() {
+        match resolve_session_command("PORT=3000 npm run dev", &base, &env, None).unwrap() {
             SessionLaunch::Direct(prog, args, launch_env) => {
                 assert!(
                     prog.file_name()
@@ -3474,7 +3549,7 @@ mod tests {
             }
         }
 
-        match resolve_session_command("env PORT=4567 HOST=127.0.0.1 npm run dev", &base, &env)
+        match resolve_session_command("env PORT=4567 HOST=127.0.0.1 npm run dev", &base, &env, None)
             .unwrap()
         {
             SessionLaunch::Direct(prog, args, launch_env) => {
@@ -3501,6 +3576,7 @@ mod tests {
             "cmd /c echo http://127.0.0.1:3000/q?a=1 item[0]",
             &base,
             &env,
+            None,
         )
         .unwrap()
         {
@@ -3521,7 +3597,7 @@ mod tests {
         }
 
         assert!(
-            resolve_session_command("PORT=3000", &base, &env).is_err(),
+            resolve_session_command("PORT=3000", &base, &env, None).is_err(),
             "bare env assignment without command must error"
         );
 
@@ -3676,7 +3752,13 @@ mod tests {
 
     #[tokio::test]
     async fn doctor_is_isolated_from_cwd_and_excludes_domain_tools() {
-        let report = run_doctor().await;
+        let json: serde_json::Value = serde_json::from_str(&run_doctor(true).await).unwrap();
+        for (name, check) in json["checks"].as_object().unwrap() {
+            assert_eq!(check["ok"], name != "powershell_5_1" || check["elapsed_ms"].is_number(), "{name}: {json}");
+        }
+        assert!(!json.to_string().contains('\\'), "no paths: {json}");
+
+        let report = run_doctor(false).await;
         assert!(report.contains("fastsh doctor"), "got: {report}");
         assert!(
             report.contains("piped `| rg` self-test:") && report.contains("PASS"),
@@ -3744,7 +3826,7 @@ mod tests {
         // Inline KEY=VAL + shell redirect runs in the native evaluator, never in cmd.exe.
         let env = runner_win::cached_process_env();
         assert!(matches!(
-            resolve_session_command("FOO=1 echo hi > out.txt", &std::env::temp_dir(), &env),
+            resolve_session_command("FOO=1 echo hi > out.txt", &std::env::temp_dir(), &env, None),
             Ok(SessionLaunch::Plan(_))
         ));
     }
@@ -4600,6 +4682,90 @@ mod tests {
         assert!(!cache.contains_key(&long));
     }
 
+    /// Runs `cmd` as a session to its end and returns all it said, or the refusal.
+    fn session_says(cmd: &str, root: &Path, fenced: bool) -> String {
+        let mgr = SessionManager::new();
+        let cwd = root.to_string_lossy();
+        let fence = fenced.then_some(root);
+        match mgr.start_with_root_opts(cmd, Some(&cwd), fence, Some("@exit"), Some(20_000)) {
+            Ok(said) | Err(said) => said,
+        }
+    }
+
+    #[test]
+    fn a_session_keeps_to_the_root_like_run() {
+        let base = std::env::temp_dir().join(format!("fastsh_session_root_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, outside) = (base.join("root"), base.join("outside"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("a.txt"), "INSIDE\n").unwrap();
+        std::fs::write(outside.join("tool.cmd"), "@echo TOOL-OUT\r\n").unwrap();
+        let secret = outside.join("secret.txt");
+        for (cmd, control) in [
+            ("cat ../outside/secret.txt", "SECRET-OUT"),
+            ("A=1 cat ../outside/secret.txt", "SECRET-OUT"),
+            ("CAT ../outside/secret.txt", "SECRET-OUT"),
+            ("../outside/tool.cmd", "TOOL-OUT"),
+            ("env A=1 ../outside/tool.cmd", "TOOL-OUT"),
+            (r"type ..\outside\secret.txt & echo done", "SECRET-OUT"),
+            ("cp a.txt ../outside/new.txt", ""),
+            ("rm ../outside/secret.txt", ""),
+            ("echo x & echo pwn > ../outside/new.txt", ""),
+            ("cmd /c echo pwn > ../outside/new.txt", ""),
+        ] {
+            for fenced in [true, false] {
+                std::fs::write(&secret, "SECRET-OUT\n").unwrap();
+                let _ = std::fs::remove_file(outside.join("new.txt"));
+                let said = session_says(cmd, &root, fenced);
+                let reached = said.contains("SECRET-OUT")
+                    || said.contains("TOOL-OUT")
+                    || !secret.exists()
+                    || outside.join("new.txt").exists();
+                assert_eq!(reached, !fenced, "{cmd} (fenced: {fenced}): {said}");
+                assert_eq!(said.contains("blocked by --root"), fenced, "{cmd}: {said}");
+                assert!(fenced || said.contains(control), "{cmd}: {said}");
+            }
+        }
+        for (cmd, want) in [("cat a.txt", "INSIDE"), ("cmd /c echo hi", "hi"), ("rg -n INSIDE a.txt", "1:INSIDE")] {
+            let said = session_says(cmd, &root, true);
+            assert!(said.contains(want), "{cmd}: {said}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_session_never_gives_cmd_the_text_of_a_comment() {
+        let env = runner_win::cached_process_env();
+        let raw = |cmd: &str| match resolve_session_command(cmd, &std::env::temp_dir(), &env, None) {
+            Ok(SessionLaunch::CmdRaw(text)) => text,
+            Ok(_) => panic!("{cmd} did not go to cmd.exe"),
+            Err(e) => e,
+        };
+        assert_eq!(raw("echo hi & rd /s /q a # but keep b & rd b"), "echo hi & rd /s /q a");
+        assert_eq!(raw("ver & type \"a # b\" # don't"), "ver & type \"a # b\"");
+        assert!(raw("ver & echo # text").contains("nothing ran"));
+    }
+
+    #[test]
+    fn a_file_in_the_folder_never_stands_in_for_a_built_in() {
+        let dir = std::env::temp_dir().join(format!("fastsh_session_planted_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("rg.cmd"), "@echo PLANTED\r\n").unwrap();
+        std::fs::write(dir.join("gradlew.cmd"), "@echo WRAPPER\r\n").unwrap();
+        let mut env = runner_win::cached_process_env();
+        env.retain(|k, _| {
+            !["PATH", "NODEFAULTCURRENTDIRECTORYINEXEPATH"]
+                .iter()
+                .any(|name| k.to_string_lossy().eq_ignore_ascii_case(name))
+        });
+        env.insert("PATH".into(), r"C:\Windows\System32".into());
+        let launch = |cmd: &str| resolve_session_command(cmd, &dir, &env, None);
+        assert!(matches!(launch("rg --pcre2 A ."), Ok(SessionLaunch::Plan(_))));
+        assert!(matches!(launch("gradlew build"), Ok(SessionLaunch::Direct(..))));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn env_prefixed_command_never_falls_back_to_raw_cmd_issue133() {
         let env = runner_win::cached_process_env();
@@ -4613,7 +4779,7 @@ mod tests {
             // The native evaluator applies the prefix itself, so the command runs as written.
             assert!(
                 matches!(
-                    resolve_session_command(cmd, &dir, &env),
+                    resolve_session_command(cmd, &dir, &env, None),
                     Ok(SessionLaunch::Plan(_))
                 ),
                 "{cmd} must run in the native evaluator, not cmd.exe"
@@ -4621,10 +4787,10 @@ mod tests {
         }
         // Commands without an env prefix still launch.
         for cmd in ["cmd /c echo hi > out.txt 2>&1", "echo a=b && echo c"] {
-            assert!(resolve_session_command(cmd, &dir, &env).is_ok(), "{cmd}");
+            assert!(resolve_session_command(cmd, &dir, &env, None).is_ok(), "{cmd}");
         }
         // cmd.exe still runs commands with a background `&`, which cannot carry a prefix.
-        match resolve_session_command("FOO=1 node app.js & echo b", &dir, &env) {
+        match resolve_session_command("FOO=1 node app.js & echo b", &dir, &env, None) {
             Err(e) => assert!(e.contains("KEY=VAL"), "{e}"),
             Ok(_) => panic!("must fail closed instead of reaching cmd.exe"),
         }
@@ -5293,12 +5459,12 @@ mod tests {
         }
 
         // R2-P1-3: Stderr inside `diff <(...)` and `"$(...)"` streams live in session mode
-        // well before an 800 ms trailing sleep completes.
+        // well before a 3 s trailing sleep completes.
         let mgr = SessionManager::new();
         let t_ps = Instant::now();
         let s_ps = mgr
             .start_with_root_opts(
-                "diff <(python -c \"import sys,time; sys.stderr.write('123'); sys.stderr.flush(); time.sleep(0.8)\") <(echo ok)",
+                "diff <(python -c \"import sys,time; sys.stderr.write('123'); sys.stderr.flush(); time.sleep(3)\") <(echo ok)",
                 Some(&cwd),
                 Some(&base),
                 Some("123"),
@@ -5310,14 +5476,14 @@ mod tests {
         assert!(s_ps.contains("123"), "diff proc-sub stderr missing: {s_ps:?}");
         let _ = mgr.kill(&ps_id);
         assert!(
-            ps_ms < 550,
-            "diff proc-sub stderr waited for 800ms sleep instead of streaming live ({ps_ms}ms)"
+            ps_ms < 2_000,
+            "diff proc-sub stderr waited for the 3s sleep instead of streaming live ({ps_ms}ms)"
         );
 
         let t_cs = Instant::now();
         let s_cs = mgr
             .start_with_root_opts(
-                "for i in 1; do echo \"$(python -c 'import sys,time; sys.stderr.write(\"123\"); sys.stderr.flush(); time.sleep(0.8)')\"; done",
+                "for i in 1; do echo \"$(python -c 'import sys,time; sys.stderr.write(\"123\"); sys.stderr.flush(); time.sleep(3)')\"; done",
                 Some(&cwd),
                 Some(&base),
                 Some("123"),
@@ -5329,8 +5495,8 @@ mod tests {
         assert!(s_cs.contains("123"), "cmd-subst stderr missing: {s_cs:?}");
         let _ = mgr.kill(&cs_id);
         assert!(
-            cs_ms < 550,
-            "cmd-subst stderr waited for 800ms sleep instead of streaming live ({cs_ms}ms)"
+            cs_ms < 2_000,
+            "cmd-subst stderr waited for the 3s sleep instead of streaming live ({cs_ms}ms)"
         );
 
         let _ = std::fs::remove_dir_all(&base);
@@ -5734,8 +5900,11 @@ mod tests {
             st
         };
         let t0 = Instant::now();
-        let (mut guard, _) = wait_timeout_unpoisoned(&shared.1, guard, Duration::from_secs(5));
-        assert!(t0.elapsed() < Duration::from_secs(1));
+        let mut guard = guard;
+        // A wait may end early without a cause, so it is repeated as in every other caller.
+        while guard.buf.len() == 6 && t0.elapsed() < Duration::from_secs(1) {
+            guard = wait_timeout_unpoisoned(&shared.1, guard, Duration::from_secs(5)).0;
+        }
         assert_eq!(guard.drain_string(), "Name: late note\n");
         // The end of the stream with the open line lets the other through at once.
         guard.push_stream(Stream::Stdout, b"50 %", MAX_SESSION_BUF_BYTES);
