@@ -12,23 +12,39 @@ use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 
 use crate::output;
+#[cfg(windows)]
+pub(crate) type SessionJob = runner_win::OwnedHandle;
+#[cfg(unix)]
+pub(crate) type SessionJob = runner_win::ProcessGroup;
 use crate::runner_win::{self, OwnedHandle};
 #[cfg(windows)]
 use crate::runner_win::{
-    write_all_handle_overlapped_timeout as write_pipe_input, ChildHooks, ChildMode, ManagedChild,
-    OwnedHandle as SessionJob, OwnedHandle as SessionPipe, PipeSink,
+    write_all_handle_overlapped_timeout as write_pipe_input,
+    OwnedHandle as SessionPipe,
 };
 #[cfg(target_os = "macos")]
 use crate::runner_win::{
-    write_session_input as write_pipe_input, PipeWriter as SessionPipe, ProcessGroup as SessionJob,
+    write_session_input as write_pipe_input, PipeWriter as SessionPipe,
 };
-use crate::shell::{self, BatchJob};
+use crate::runner_win::{ChildHooks, ChildMode, ManagedChild, PipeSink};
+use crate::shell::{self, BatchJob, CancelHandle, OutputTap, RunOutput};
 use crate::workspace_cache;
 
 const MAX_SESSION_BUF_BYTES: usize = 1024 * 1024;
 const STDIN_STALL_MS: u64 = 10_000;
+/// Longest wait a caller can ask for: it ends before clients that drop a call after 180 s.
+const MAX_REQUESTED_WAIT_MS: u64 = 170_000;
+/// `wait_for` value that means "until the session is over".
+const WAIT_FOR_EXIT: &str = "@exit";
 const EOF_DRAIN_GRACE_MS: u64 = 100;
 const MAX_SESSIONS: usize = 32;
+/// A command that went on as a session without being asked to ends when nobody has read it for
+/// this long. In recorded agent work the longest pause between two reads was 12 minutes.
+pub(crate) const UNREAD_LIMIT: Duration = Duration::from_secs(15 * 60);
+/// How long one output stream waits for the other to end its line.
+const LINE_GRACE: Duration = Duration::from_millis(100);
+/// How long `kill` waits for such a command to end.
+const ADOPTED_KILL_WAIT: Duration = Duration::from_secs(3);
 const REGEX_SCAN_OVERLAP_BYTES: usize = 2048;
 /// Re-scan bound for `wait_for` regexes that can match `\n` (multi-line patterns such as `\r?\n`,
 /// `\s+`, `(?s).*`, or CRLF `^`/`$` anchors): a match is found when it starts within this many
@@ -38,30 +54,45 @@ const REGEX_SCAN_MULTILINE_OVERLAP_BYTES: usize = 16 * 1024;
 const WAIT_FOR_CACHE_MAX: usize = 32;
 /// Longer `wait_for` patterns are compiled per call and never cached.
 const WAIT_FOR_CACHE_MAX_PATTERN_BYTES: usize = 1024;
-/// Error for inline `KEY=VAL` prefixes that would reach the raw cmd.exe fallback (#133).
-const ENV_ASSIGN_CMD_FALLBACK_ERR: &str = "session command combines inline `KEY=VAL` env assignments with shell redirection or operators (not supported by cmd.exe fallback); pass env vars without redirection/operators (stdout/stderr are already captured by session)";
+
+const ENV_ASSIGN_CMD_FALLBACK_ERR: &str = "session command combines inline `KEY=VAL` env assignments with a background `&` (not supported by cmd.exe fallback); drop the `&` (a session already runs in the background)";
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn wait_timeout_unpoisoned<'a, T>(
+fn wait_timeout_unpoisoned<'a>(
     cvar: &Condvar,
-    guard: MutexGuard<'a, T>,
+    mut guard: MutexGuard<'a, SessionOutputState>,
     dur: Duration,
-) -> (MutexGuard<'a, T>, WaitTimeoutResult) {
-    cvar.wait_timeout(guard, dur)
-        .unwrap_or_else(|e| e.into_inner())
+) -> (MutexGuard<'a, SessionOutputState>, WaitTimeoutResult) {
+    let end = Instant::now() + dur;
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        let step = match guard.held_since {
+            Some(_) => left.min(LINE_GRACE),
+            None => left,
+        };
+        let (next, res) = cvar
+            .wait_timeout(guard, step)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next;
+        if guard.release_overdue() || !res.timed_out() || step == left {
+            return (guard, res);
+        }
+    }
 }
 
 enum WaitForSpec {
     Port(u16),
     Regex(Arc<RegexMatcher>),
+    Exit,
 }
 
 enum SessionLaunch {
     Direct(PathBuf, Vec<OsString>, HashMap<OsString, OsString>),
     CmdRaw(String),
+    Plan(String),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -94,12 +125,39 @@ impl CloseReason {
     }
 }
 
+/// One of the two output streams of a command.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Stream {
+    Stdout,
+    Stderr,
+}
+
+impl Stream {
+    fn other(self) -> Self {
+        match self {
+            Self::Stdout => Self::Stderr,
+            Self::Stderr => Self::Stdout,
+        }
+    }
+}
+
 #[derive(Default)]
 struct SessionOutputState {
     buf: VecDeque<u8>,
+    /// The stream whose unfinished line is the end of `buf`, and when it last wrote.
+    open_line: Option<(Stream, Instant)>,
+    /// What the other stream wrote since then. Programs such as Python send a line and its end
+    /// separately, so without this a warning lands in the middle of a line of normal output.
+    held: Vec<u8>,
+    held_since: Option<Instant>,
     base_offset: u64,
+    /// The session is over: every process it owns is gone and its output is complete.
     exited: bool,
     exit_code: Option<i32>,
+    /// Exit code of the main process, known while helpers or output may still remain.
+    main_exit: Option<i32>,
+    /// The single job of a direct session, used to count helpers that are still running.
+    job: Option<Arc<SessionJob>>,
     stdout_eof: bool,
     stderr_eof: bool,
     generation: u64,
@@ -107,6 +165,7 @@ struct SessionOutputState {
     consumer_queue: VecDeque<u64>,
     next_consumer_id: u64,
     close_reason: CloseReason,
+    last_read: Option<Instant>,
     #[cfg(test)]
     on_stdin_blocked: Option<std::sync::mpsc::Sender<()>>,
 }
@@ -133,6 +192,19 @@ impl SessionOutputState {
         self.exited && self.stdout_eof && self.stderr_eof
     }
 
+    /// What keeps a session running after its main process has ended.
+    fn unfinished_note(&self) -> Option<String> {
+        let code = self.main_exit.filter(|_| !self.exited)?;
+        let helpers = self.job.as_deref().map_or(0, runner_win::live_helper_count);
+        let rest = match helpers {
+            0 => "finishing".to_string(),
+            1 => "1 helper still running".to_string(),
+            n => format!("{n} helpers still running"),
+        };
+        // Not worded as "exited <code>", which is reserved for a finished session.
+        Some(format!("main process ended (code {code}), {rest}"))
+    }
+
     fn end_offset(&self) -> u64 {
         self.base_offset.saturating_add(self.buf.len() as u64)
     }
@@ -151,8 +223,79 @@ impl SessionOutputState {
         popped
     }
 
+    #[cfg(test)]
     fn push_bytes(&mut self, data: &[u8]) {
         self.push_bytes_with_cap(data, MAX_SESSION_BUF_BYTES);
+    }
+
+    /// Adds output of one stream without breaking a line of the other. A stream that leaves its
+    /// line open, such as a prompt or a row of dots, holds the other up for `LINE_GRACE` at most.
+    fn push_stream(&mut self, stream: Stream, data: &[u8], cap: usize) {
+        if data.is_empty() {
+            return;
+        }
+        self.release_overdue();
+        if self.open_line.is_some_and(|(open, _)| open != stream) {
+            self.held.extend_from_slice(data);
+            self.held_since.get_or_insert_with(Instant::now);
+            if self.held.len() > 64 * 1024 {
+                self.release_held();
+            }
+            return;
+        }
+        let whole = memchr::memrchr(b'\n', data).map_or(0, |i| i + 1);
+        if whole > 0 && self.held_since.is_some() {
+            self.push_bytes_with_cap(&data[..whole], cap);
+            self.open_line = None;
+            let held = std::mem::take(&mut self.held);
+            self.held_since = None;
+            let (lines, rest) = held.split_at(memchr::memrchr(b'\n', &held).map_or(0, |i| i + 1));
+            self.push_bytes_with_cap(lines, cap);
+            self.append(stream, &data[whole..], cap);
+            self.push_stream(stream.other(), rest, cap);
+        } else {
+            self.append(stream, data, cap);
+        }
+    }
+
+    fn append(&mut self, stream: Stream, data: &[u8], cap: usize) {
+        if let Some(last) = data.last() {
+            self.push_bytes_with_cap(data, cap);
+            self.open_line = (*last != b'\n').then(|| (stream, Instant::now()));
+        }
+    }
+
+    fn release_held(&mut self) {
+        self.held_since = None;
+        let held = std::mem::take(&mut self.held);
+        if let Some((open, _)) = self.open_line {
+            self.append(open.other(), &held, usize::MAX);
+        }
+    }
+
+    /// Returns whether output became visible.
+    fn release_overdue(&mut self) -> bool {
+        let due = self.held_since.is_some_and(|t| t.elapsed() >= LINE_GRACE);
+        if due {
+            self.release_held();
+        }
+        due
+    }
+
+    fn end_stream(&mut self, stream: Stream) {
+        if self.open_line.is_some_and(|(open, _)| open == stream) {
+            self.release_held();
+        }
+        match stream {
+            Stream::Stdout => self.stdout_eof = true,
+            Stream::Stderr => self.stderr_eof = true,
+        }
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn end_both_streams(&mut self) {
+        self.end_stream(Stream::Stdout);
+        self.end_stream(Stream::Stderr);
     }
 
     fn push_bytes_with_cap(&mut self, data: &[u8], cap: usize) {
@@ -306,14 +449,59 @@ impl SessionOutputState {
         crate::encoding::decode_vec_smart(bytes, pref, true).text
     }
 
-    fn drain_string(&mut self) -> String {
+    fn drainable_len(&self, pref: crate::encoding::FallbackPreference) -> usize {
         if self.buf.is_empty() {
+            return 0;
+        }
+        // When the process is still running and no explicit legacy fallback encoding is selected,
+        // hold back any trailing incomplete multi-byte UTF-8 sequence (1..=3 bytes) so chunk
+        // boundaries never emit spurious U+FFFD replacements or falsely signal settled output.
+        let drain_len = self.buf.len();
+        if self.is_fully_finished()
+            || matches!(pref, crate::encoding::FallbackPreference::Explicit(_))
+        {
+            return drain_len;
+        }
+        let max_back = drain_len.min(3);
+        let mut lead_idx = None;
+        for back in 1..=max_back {
+            let idx = drain_len - back;
+            if (self.buf[idx] & 0b1100_0000) != 0b1000_0000 {
+                lead_idx = Some(idx);
+                break;
+            }
+        }
+        if let Some(start) = lead_idx {
+            let rem_len = drain_len - start;
+            let mut tail = [0u8; 4];
+            for (k, slot) in tail.iter_mut().take(rem_len).enumerate() {
+                *slot = self.buf[start + k];
+            }
+            if let Err(e) = std::str::from_utf8(&tail[..rem_len]) {
+                if e.error_len().is_none() {
+                    return start;
+                }
+            }
+        }
+        drain_len
+    }
+
+    fn has_drainable_output(&self, pref: crate::encoding::FallbackPreference) -> bool {
+        self.drainable_len(pref) > 0
+    }
+
+    fn drain_string(&mut self) -> String {
+        let pref = crate::encoding::fallback_preference_from_env_map(None);
+        self.drain_string_with_pref(pref)
+    }
+
+    fn drain_string_with_pref(&mut self, pref: crate::encoding::FallbackPreference) -> String {
+        let drain_len = self.drainable_len(pref);
+        if drain_len == 0 {
             return String::new();
         }
-        let len = self.buf.len();
-        let bytes: Vec<u8> = self.buf.drain(..).collect();
-        self.base_offset = self.base_offset.saturating_add(len as u64);
-        let pref = crate::encoding::fallback_preference_from_env_map(None);
+        let bytes: Vec<u8> = self.buf.drain(..drain_len).collect();
+        self.base_offset = self.base_offset.saturating_add(drain_len as u64);
         crate::encoding::decode_vec_smart(bytes, pref, true).text
     }
 }
@@ -379,12 +567,96 @@ impl SessionInput {
 
 struct Session {
     pid: u32,
-    job: Arc<SessionJob>,
+    job: Option<Arc<SessionJob>>,
+    active_jobs: Arc<Mutex<Vec<Arc<SessionJob>>>>,
     stdin_write: Arc<Mutex<Option<SessionInput>>>,
     shared: Arc<(Mutex<SessionOutputState>, Condvar)>,
     abort_flag: Arc<AtomicBool>,
     shutdown_event: Arc<OwnedHandle>,
     pump_thread: Option<JoinHandle<()>>,
+    adopted: Option<Adopted>,
+}
+
+/// A `run` or `run_batch` command that goes on as a session.
+struct Adopted {
+    cancel: CancelHandle,
+    label: CommandLabel,
+}
+
+/// Command text and working directory as the caller gave them.
+type CommandLabel = (String, Option<String>);
+
+/// The output of a running command in the form that sessions read.
+#[derive(Clone)]
+pub(crate) struct RunningOutput(Arc<(Mutex<SessionOutputState>, Condvar)>);
+
+impl RunningOutput {
+    pub(crate) fn new() -> Self {
+        Self(Arc::default())
+    }
+
+    pub(crate) fn tap(&self) -> OutputTap {
+        let shared = self.0.clone();
+        // As much as `run` itself keeps, so a handover loses nothing that `run` would show.
+        OutputTap::new(move |stream, chunk| {
+            lock_unpoisoned(&shared.0).push_stream(
+                stream,
+                chunk,
+                runner_win::MAX_PIPE_CAPTURE_BYTES,
+            );
+            shared.1.notify_all();
+        })
+    }
+
+    /// The output so far, and how many bytes before it were dropped.
+    pub(crate) fn take_text(&self) -> (String, u64) {
+        let mut state = lock_unpoisoned(&self.0 .0);
+        let dropped = state.base_offset;
+        // A line that is just being written belongs to the rest.
+        let whole = match state.open_line {
+            Some((_, at)) if at.elapsed() < LINE_GRACE => state.buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1),
+            _ => state.buf.len(),
+        };
+        let rest = state.buf.split_off(whole);
+        let text = state.drain_string();
+        state.buf.extend(rest);
+        (text, dropped)
+    }
+
+    fn finish(&self, res: anyhow::Result<RunOutput>, unread: bool, killed: bool) {
+        let (lock, cvar) = &*self.0;
+        let mut state = lock_unpoisoned(lock);
+        state.end_both_streams();
+        let untapped = state.end_offset() == 0;
+        // Without a cap: what nobody has read yet must not make room for a closing note.
+        let mut add = |text: &str| state.push_bytes_with_cap(text.as_bytes(), usize::MAX);
+        let code = match res {
+            Ok(out) => {
+                // Built-ins without live output hand it over in one piece.
+                if untapped {
+                    add(&out.stdout);
+                    add(&out.stderr);
+                }
+                if out.timed_out && !killed {
+                    add("\n[fastsh: ended by its timeout_ms]\n");
+                }
+                out.exit_code
+            }
+            Err(e) => {
+                add(&format!("{e}\n"));
+                1
+            }
+        };
+        if unread {
+            let minutes = UNREAD_LIMIT.as_secs() / 60;
+            add(&format!(
+                "\n[fastsh: ended because nobody read it for {minutes} minutes]\n"
+            ));
+        }
+        state.exited = true;
+        state.exit_code = Some(code);
+        cvar.notify_all();
+    }
 }
 
 type SessionSnapshotRow = (String, u32, Arc<(Mutex<SessionOutputState>, Condvar)>);
@@ -396,6 +668,7 @@ pub struct SessionManager {
     max_sessions: usize,
     /// Bounded cache of compiled `wait_for` regexes (never `port:` specs).
     wait_for_cache: Mutex<HashMap<String, Arc<RegexMatcher>>>,
+    unread_limit: Duration,
 }
 
 impl Default for SessionManager {
@@ -464,6 +737,7 @@ fn acquire_consumer_turn(
         } else if is_cancelled(cancel) {
             Some(ConsumerAcquire::Cancelled)
         } else if guard.consumer_queue.front() == Some(&ticket) {
+            guard.release_overdue();
             drop(guard);
             return ConsumerAcquire::Acquired(SessionConsumerGuard {
                 shared: shared.clone(),
@@ -570,11 +844,32 @@ fn mark_session_closing(shared: &(Mutex<SessionOutputState>, Condvar), reason: C
 
 fn shutdown_session(mut sess: Session, reason: CloseReason) {
     mark_session_closing(&sess.shared, reason);
-    // Terminate job BEFORE taking stdin_write so any blocked WriteFile unblocks with ERROR_BROKEN_PIPE.
-    runner_win::terminate_job(&sess.job, 1);
-    sess.abort_flag.store(true, Ordering::Release);
+    // Terminate the child's job BEFORE signalling shutdown and taking stdin_write, so any
+    // blocked WriteFile unblocks with ERROR_BROKEN_PIPE.
+    if let Some(ref job) = sess.job {
+        runner_win::terminate_job(job, 1);
+    }
+    // For a script session, publish cancellation and wake the evaluator BEFORE terminating its
+    // child jobs, so an exited child can never race into executing the next command in a loop.
+    sess.abort_flag.store(true, Ordering::SeqCst);
     runner_win::signal_event(&sess.shutdown_event);
+    {
+        let jobs = lock_unpoisoned(&sess.active_jobs);
+        for j in jobs.iter() {
+            runner_win::terminate_job(j, 1);
+        }
+    }
     drop(lock_unpoisoned(&sess.stdin_write).take());
+    if let Some(adopted) = &sess.adopted {
+        adopted.cancel.cancel();
+        let (lock, cvar) = &*sess.shared;
+        let end = Instant::now() + ADOPTED_KILL_WAIT;
+        let mut state = lock_unpoisoned(lock);
+        while !state.exited && Instant::now() < end {
+            let left = end.saturating_duration_since(Instant::now());
+            state = wait_timeout_unpoisoned(cvar, state, left).0;
+        }
+    }
     if let Some(handle) = sess.pump_thread.take() {
         let _ = handle.join();
     }
@@ -602,16 +897,25 @@ impl SessionManager {
             next_id: AtomicU64::new(1),
             max_sessions: MAX_SESSIONS,
             wait_for_cache: Mutex::new(HashMap::new()),
+            unread_limit: UNREAD_LIMIT,
         }
     }
 
     #[cfg(test)]
-    fn with_max_sessions(max_sessions: usize) -> Self {
+    pub(crate) fn with_unread_limit(unread_limit: Duration) -> Self {
+        let mut manager = Self::new();
+        manager.unread_limit = unread_limit;
+        manager
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_max_sessions(max_sessions: usize) -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             max_sessions: max_sessions.max(1),
             wait_for_cache: Mutex::new(HashMap::new()),
+            unread_limit: UNREAD_LIMIT,
         }
     }
 
@@ -619,7 +923,10 @@ impl SessionManager {
     /// repeat the same `wait_for` skip recompiling. `port:` specs and patterns over
     /// `WAIT_FOR_CACHE_MAX_PATTERN_BYTES` bypass the cache; invalid patterns are never cached.
     fn parse_wait_for_cached(&self, wait_for: &str) -> Result<WaitForSpec, String> {
-        if wait_for.starts_with("port:") || wait_for.len() > WAIT_FOR_CACHE_MAX_PATTERN_BYTES {
+        if wait_for == WAIT_FOR_EXIT
+            || wait_for.starts_with("port:")
+            || wait_for.len() > WAIT_FOR_CACHE_MAX_PATTERN_BYTES
+        {
             return parse_wait_for(wait_for);
         }
         if let Some(matcher) = lock_unpoisoned(&self.wait_for_cache).get(wait_for) {
@@ -682,7 +989,85 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Registers a command that is still running and returns its new session id, or `None` when
+    /// every session slot is taken.
+    pub(crate) fn adopt(
+        &self,
+        output: &RunningOutput,
+        cancel: &CancelHandle,
+        label: CommandLabel,
+    ) -> Option<String> {
+        self.ensure_capacity_before_spawn().ok()?;
+        let shutdown_event = Arc::new(runner_win::create_manual_reset_event().ok()?);
+        lock_unpoisoned(&output.0 .0).last_read = Some(Instant::now());
+        let session = Session {
+            pid: 0,
+            job: None,
+            active_jobs: Arc::default(),
+            stdin_write: Arc::default(),
+            shared: output.0.clone(),
+            abort_flag: Arc::default(),
+            shutdown_event,
+            pump_thread: None,
+            adopted: Some(Adopted {
+                cancel: cancel.clone(),
+                label,
+            }),
+        };
+        let mut sessions = lock_unpoisoned(&self.sessions);
+        if sessions.len() >= self.max_sessions {
+            return None;
+        }
+        let id = format!("s{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        sessions.insert(id.clone(), session);
+        Some(id)
+    }
+
+    /// Reports the end of an adopted command to its session, and ends it when nobody reads it.
+    pub(crate) fn follow(
+        &self,
+        output: RunningOutput,
+        cancel: CancelHandle,
+        mut task: tokio::task::JoinHandle<anyhow::Result<RunOutput>>,
+    ) {
+        let limit = self.unread_limit;
+        tokio::spawn(async move {
+            let mut unread = false;
+            let res = loop {
+                let last = lock_unpoisoned(&output.0 .0).last_read;
+                let end = last.unwrap_or_else(Instant::now) + limit;
+                tokio::select! {
+                    res = &mut task => break res,
+                    _ = tokio::time::sleep_until(end.into()), if !unread => {
+                        let last = lock_unpoisoned(&output.0 .0).last_read;
+                        if last.is_none_or(|at| at.elapsed() >= limit) {
+                            unread = true;
+                            cancel.cancel();
+                        }
+                    }
+                }
+            };
+            let killed = cancel.is_cancelled();
+            output.finish(res.unwrap_or_else(|e| Err(e.into())), unread, killed);
+        });
+    }
+
+    /// The session in which the same command still runs after a handover.
+    pub(crate) fn still_running(&self, label: &CommandLabel) -> Option<String> {
+        let sessions = lock_unpoisoned(&self.sessions);
+        let twin = sessions.iter().find(|(_, s)| {
+            s.adopted.as_ref().is_some_and(|a| a.label == *label)
+                && !lock_unpoisoned(&s.shared.0).exited
+        });
+        twin.map(|(id, _)| id.clone())
+    }
+
+    #[cfg(test)]
     pub fn list(&self) -> Result<String, String> {
+        self.list_cap(None)
+    }
+
+    pub fn list_cap(&self, max_output_bytes: Option<usize>) -> Result<String, String> {
         let t0 = Instant::now();
         let snap: Vec<SessionSnapshotRow> = {
             let guard = lock_unpoisoned(&self.sessions);
@@ -691,31 +1076,37 @@ impl SessionManager {
                 .map(|(id, s)| (id.clone(), s.pid, s.shared.clone()))
                 .collect()
         };
-        let mut rows: Vec<(u64, String, u32, bool, Option<i32>, usize)> =
-            Vec::with_capacity(snap.len());
+        let mut rows: Vec<(u64, String, u32, String, usize)> = Vec::with_capacity(snap.len());
         for (id, pid, shared) in snap {
             let num = id.strip_prefix('s').and_then(|n| n.parse::<u64>().ok()).unwrap_or(u64::MAX);
             let (lock, _) = &*shared;
             let st = lock_unpoisoned(lock);
-            rows.push((num, id, pid, st.exited, st.exit_code, st.buf.len()));
+            let status = if st.exited {
+                format!("exited {}", st.exit_code.unwrap_or(1))
+            } else {
+                match st.unfinished_note() {
+                    Some(note) => format!("running · {note}"),
+                    None => "running".to_string(),
+                }
+            };
+            rows.push((num, id, pid, status, st.buf.len()));
         }
         rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let ms = t0.elapsed().as_millis();
+        let cap = resolve_session_cap(max_output_bytes);
         if rows.is_empty() {
-            return Ok(format!("no active sessions\n[{ms}ms · 0 sessions]"));
+            return Ok(output::cap_strict_envelope(
+                format!("no active sessions\n[{ms}ms · 0 sessions]"),
+                cap,
+            ));
         }
         let mut out = String::new();
-        for (_, id, pid, exited, exit_code, buf_len) in &rows {
-            let status = if *exited {
-                format!("exited {}", exit_code.unwrap_or(1))
-            } else {
-                "running".to_string()
-            };
+        for (_, id, pid, status, buf_len) in &rows {
             out.push_str(&format!("{id} · pid {pid} · {status} · buffered {buf_len}B\n"));
         }
         let plural = if rows.len() == 1 { "" } else { "s" };
         out.push_str(&format!("[{ms}ms · {} session{plural}]", rows.len()));
-        Ok(out)
+        Ok(output::cap_strict_envelope(out, cap))
     }
 
     #[cfg(test)]
@@ -794,43 +1185,12 @@ impl SessionManager {
         self.ensure_capacity_before_spawn()?;
 
         let env = runner_win::cached_process_env();
-        let launch = resolve_session_command(cmd, &resolved_cwd, &env)?;
+        let clean_root = root.map(|r| shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf()));
+        let launch = resolve_session_command(cmd, &resolved_cwd, &env, clean_root.as_deref())?;
 
-        #[cfg(windows)]
-        let (mut child, pid, job, stdin_h) = {
-        let mut child = match launch {
-            SessionLaunch::Direct(program, args, launch_env) => ManagedChild::spawn(
-                &program,
-                &args,
-                &resolved_cwd,
-                &launch_env,
-                ChildMode::Session,
-            )?,
-            SessionLaunch::CmdRaw(raw_cmd) => {
-                ManagedChild::spawn_cmd_raw(&raw_cmd, &resolved_cwd, &env)?
-            }
-        };
-        let pid = child.pid();
-        let job = child.job().clone();
-        let stdin_h = child.take_stdin_write().expect("stdin_write");
-            (child, pid, job, stdin_h)
-        };
-        #[cfg(target_os = "macos")]
-        let (child, pid, job, stdin_h) = {
-            let mut child = match launch {
-                SessionLaunch::Direct(program, args, launch_env) => {
-                    runner_win::spawn_isolated(&program, &args, &resolved_cwd, &launch_env)?
-                }
-                SessionLaunch::CmdRaw(raw) => runner_win::spawn_shell_command(&raw, &resolved_cwd, &env)?,
-            };
-            let stdin = child.stdin_write.take().expect("stdin_write");
-            let job = child.job.clone();
-            let pid = child.pid;
-            (child, pid, job, stdin)
-        };
         let abort_flag = Arc::new(AtomicBool::new(false));
         let shutdown_event = Arc::new(runner_win::create_manual_reset_event()?);
-
+        let active_jobs: Arc<Mutex<Vec<Arc<SessionJob>>>> = Arc::new(Mutex::new(Vec::new()));
         let shared = Arc::new((
             Mutex::new(SessionOutputState {
                 buf: VecDeque::with_capacity(4096),
@@ -839,131 +1199,147 @@ impl SessionManager {
             Condvar::new(),
         ));
 
-        let shared_pump = shared.clone();
-        #[cfg(target_os = "macos")]
-        let pump_thread = thread::spawn(move || {
-            let pump = |mut pipe: runner_win::PipeReader, stdout: bool| {
-                let shared = shared_pump.clone();
-                thread::spawn(move || {
-                    use std::io::Read;
-                    let mut buf = [0; 16384];
-                    let (lock, cvar) = &*shared;
-                    while let Ok(n @ 1..) = pipe.read(&mut buf) {
-                        lock_unpoisoned(lock).push_bytes(&buf[..n]);
-                        cvar.notify_all();
+        let (pid, job, stdin_opt, pump_thread) = match launch {
+            SessionLaunch::Direct(..) | SessionLaunch::CmdRaw(_) => {
+                let mut child = match &launch {
+                    SessionLaunch::Direct(program, args, launch_env) => ManagedChild::spawn(
+                        program,
+                        args,
+                        &resolved_cwd,
+                        launch_env,
+                        ChildMode::Session,
+                    )?,
+                    SessionLaunch::CmdRaw(raw_cmd) => {
+                        ManagedChild::spawn_cmd_raw(raw_cmd, &resolved_cwd, &env)?
                     }
-                    let mut state = lock_unpoisoned(lock);
-                    if stdout {
-                        state.stdout_eof = true;
-                    } else {
-                        state.stderr_eof = true;
-                    }
-                    state.generation = state.generation.wrapping_add(1);
+                    SessionLaunch::Plan(_) => unreachable!("script sessions own no single child"),
+                };
+                let pid = child.pid();
+                let job = child.job().clone();
+                lock_unpoisoned(&shared.0).job = Some(job.clone());
+                let stdin_h = child.take_stdin_write().expect("stdin_write");
+
+                let shared_pump = shared.clone();
+                let abort_pump = abort_flag.clone();
+                let event_pump = shutdown_event.clone();
+                let pump_thread = thread::spawn(move || {
+                    let sink = |stream: Stream| {
+                        let sh = shared_pump.clone();
+                        PipeSink::stream(move |chunk: &[u8]| {
+                            let (lock, cvar) = &*sh;
+                            let mut guard = lock_unpoisoned(lock);
+                            guard.push_stream(stream, chunk, MAX_SESSION_BUF_BYTES);
+                            cvar.notify_all();
+                        })
+                    };
+                    let (mut stdout_sink, mut stderr_sink) =
+                        (sink(Stream::Stdout), sink(Stream::Stderr));
+                    let mut on_exit = {
+                        let sh = shared_pump.clone();
+                        move |code: i32| {
+                            let (lock, cvar) = &*sh;
+                            let mut guard = lock_unpoisoned(lock);
+                            guard.main_exit = Some(code);
+                            cvar.notify_all();
+                        }
+                    };
+                    let mut on_stdout_eof = {
+                        let sh = shared_pump.clone();
+                        move || {
+                            let (lock, cvar) = &*sh;
+                            let mut guard = lock_unpoisoned(lock);
+                            guard.end_stream(Stream::Stdout);
+                            cvar.notify_all();
+                        }
+                    };
+                    let mut on_stderr_eof = {
+                        let sh = shared_pump.clone();
+                        move || {
+                            let (lock, cvar) = &*sh;
+                            let mut guard = lock_unpoisoned(lock);
+                            guard.end_stream(Stream::Stderr);
+                            cvar.notify_all();
+                        }
+                    };
+
+                    let outcome = child.drive(
+                        ChildMode::Session,
+                        &mut stdout_sink,
+                        &mut stderr_sink,
+                        None,
+                        (&abort_pump, Some(&event_pump)),
+                        ChildHooks {
+                            on_primary_exit: Some(&mut on_exit),
+                            on_stdout_eof: Some(&mut on_stdout_eof),
+                            on_stderr_eof: Some(&mut on_stderr_eof),
+                        },
+                    );
+                    drop(child);
+
+                    let (lock, cvar) = &*shared_pump;
+                    let mut guard = lock_unpoisoned(lock);
+                    // `drive` returns once every process of the job is gone and both pipes are
+                    // drained, so this is the first moment the session may be called exited.
+                    guard.exited = true;
+                    guard.exit_code = guard.main_exit.or(Some(outcome.exit_code));
+                    guard.job = None;
+                    guard.end_both_streams();
                     cvar.notify_all();
-                })
-            };
-            let stdout = pump(child.stdout_read.unwrap(), true);
-            let stderr = pump(child.stderr_read.unwrap(), false);
-            let code = runner_win::wait_process_exit(child.process);
-            let (lock, cvar) = &*shared_pump;
-            {
-                let mut state = lock_unpoisoned(lock);
-                state.exited = true;
-                state.exit_code = Some(code);
-                state.generation = state.generation.wrapping_add(1);
-                cvar.notify_all();
+                });
+                (pid, Some(job), Some(stdin_h), pump_thread)
             }
-            let _ = stdout.join();
-            let _ = stderr.join();
-        });
-        #[cfg(windows)]
-        let abort_pump = abort_flag.clone();
-        #[cfg(windows)]
-        let event_pump = shutdown_event.clone();
-        #[cfg(windows)]
-        let pump_thread = thread::spawn(move || {
-            let mut stdout_sink = PipeSink::stream({
-                let sh = shared_pump.clone();
-                move |chunk: &[u8]| {
-                    let (lock, cvar) = &*sh;
-                    let mut guard = lock_unpoisoned(lock);
-                    guard.push_bytes(chunk);
-                    cvar.notify_all();
-                }
-            });
-            let mut stderr_sink = PipeSink::stream({
-                let sh = shared_pump.clone();
-                move |chunk: &[u8]| {
-                    let (lock, cvar) = &*sh;
-                    let mut guard = lock_unpoisoned(lock);
-                    guard.push_bytes(chunk);
-                    cvar.notify_all();
-                }
-            });
-            let mut on_exit = {
-                let sh = shared_pump.clone();
-                move |code: i32| {
-                    let (lock, cvar) = &*sh;
+            SessionLaunch::Plan(plan_cmd) => {
+                // Validate compound syntax upfront so malformed scripts error immediately before registering.
+                shell::plan::validate_script(&plan_cmd)?;
+                let shared_pump = shared.clone();
+                let abort_pump = abort_flag.clone();
+                let event_pump = shutdown_event.clone();
+                let jobs_pump = active_jobs.clone();
+                let cwd_pump = resolved_cwd.clone();
+                let root_pump = root.map(|r| {
+                    shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf())
+                });
+                let env_pump = env.clone();
+                let pump_thread = thread::spawn(move || {
+                    let sh_live = shared_pump.clone();
+                    let live_sink: shell::plan::LiveOutputFn = Arc::new(move |chunk: &[u8], err| {
+                        let (lock, cvar) = &*sh_live;
+                        let mut guard = lock_unpoisoned(lock);
+                        let stream = if err { Stream::Stderr } else { Stream::Stdout };
+                        guard.push_stream(stream, chunk, MAX_SESSION_BUF_BYTES);
+                        cvar.notify_all();
+                    });
+                    let sess_rt = shell::plan::SessionRuntime {
+                        live_sink,
+                        active_jobs: jobs_pump,
+                        shutdown_event: event_pump,
+                    };
+                    let code = shell::plan::run_plan_in_session(
+                        &plan_cmd,
+                        cwd_pump,
+                        env_pump,
+                        root_pump,
+                        abort_pump,
+                        sess_rt,
+                    );
+                    let (lock, cvar) = &*shared_pump;
                     let mut guard = lock_unpoisoned(lock);
                     guard.exited = true;
                     guard.exit_code = Some(code);
-                    guard.generation = guard.generation.wrapping_add(1);
+                    guard.end_both_streams();
                     cvar.notify_all();
-                }
-            };
-            let mut on_stdout_eof = {
-                let sh = shared_pump.clone();
-                move || {
-                    let (lock, cvar) = &*sh;
-                    let mut guard = lock_unpoisoned(lock);
-                    guard.stdout_eof = true;
-                    guard.generation = guard.generation.wrapping_add(1);
-                    cvar.notify_all();
-                }
-            };
-            let mut on_stderr_eof = {
-                let sh = shared_pump.clone();
-                move || {
-                    let (lock, cvar) = &*sh;
-                    let mut guard = lock_unpoisoned(lock);
-                    guard.stderr_eof = true;
-                    guard.generation = guard.generation.wrapping_add(1);
-                    cvar.notify_all();
-                }
-            };
-
-            let outcome = child.drive(
-                ChildMode::Session,
-                &mut stdout_sink,
-                &mut stderr_sink,
-                None,
-                (&abort_pump, Some(&event_pump)),
-                ChildHooks {
-                    on_primary_exit: Some(&mut on_exit),
-                    on_stdout_eof: Some(&mut on_stdout_eof),
-                    on_stderr_eof: Some(&mut on_stderr_eof),
-                },
-            );
-            drop(child);
-
-            let (lock, cvar) = &*shared_pump;
-            let mut guard = lock_unpoisoned(lock);
-            if !guard.exited {
-                guard.exited = true;
-                guard.exit_code = Some(outcome.exit_code);
+                });
+                (0u32, None, None, pump_thread)
             }
-            guard.stdout_eof = true;
-            guard.stderr_eof = true;
-            guard.generation = guard.generation.wrapping_add(1);
-            cvar.notify_all();
-        });
+        };
 
         let id = format!("s{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let session = Session {
             pid,
             job,
-            stdin_write: Arc::new(Mutex::new(Some(SessionInput {
-                handle: stdin_h,
+            active_jobs,
+            stdin_write: Arc::new(Mutex::new(stdin_opt.map(|handle| SessionInput {
+                handle,
                 shutdown_event: shutdown_event.clone(),
                 stdin_desynced: None,
                 failure: "",
@@ -972,6 +1348,7 @@ impl SessionManager {
             abort_flag,
             shutdown_event,
             pump_thread: Some(pump_thread),
+            adopted: None,
         };
 
         // Reserve the initial consumer turn BEFORE exposing the session in `self.sessions` so
@@ -1010,7 +1387,9 @@ impl SessionManager {
         let wait_outcome = {
             let _consumer = initial_consumer;
             if let Some(spec) = wait_spec.as_ref() {
-                let cap_ms = timeout_ms.unwrap_or(10_000).clamp(50, 30_000);
+                let cap_ms = timeout_ms
+                    .unwrap_or(10_000)
+                    .clamp(50, MAX_REQUESTED_WAIT_MS);
                 let deadline = wait_t0 + Duration::from_millis(cap_ms);
                 wait_for_session_condition_deadline(&shared, spec, deadline, None, cancel)
             } else {
@@ -1040,19 +1419,16 @@ impl SessionManager {
             exited,
             exit_code,
             wait_for.is_some() && !matched,
+            &shared,
         );
         let header = format!("session {id} started (pid {pid})\n");
         let footer = format!("[{ms}ms · session {id} · {status}]");
-        let clean = cap_session_body(initial_output, max_output_bytes, &header, &footer);
-        let mut out = header;
-        if !clean.is_empty() {
-            out.push_str(&clean);
-            if !out.ends_with('\n') {
-                out.push('\n');
-            }
-        }
-        out.push_str(&footer);
-        Ok(out)
+        Ok(assemble_capped_session_output(
+            &header,
+            initial_output,
+            &footer,
+            max_output_bytes,
+        ))
     }
 
     #[cfg(test)]
@@ -1097,11 +1473,18 @@ impl SessionManager {
             let sess = guard.get(id).ok_or_else(|| unknown_session(id))?;
             sess.shared.clone()
         };
+        lock_unpoisoned(&shared.0).last_read = Some(Instant::now());
 
         let cap_ms = if wait_spec.is_some() {
-            timeout_ms.or(wait_ms).unwrap_or(10_000).clamp(50, 30_000)
+            timeout_ms
+                .or(wait_ms)
+                .unwrap_or(10_000)
+                .clamp(50, MAX_REQUESTED_WAIT_MS)
         } else {
-            wait_ms.or(timeout_ms).unwrap_or(0).min(10_000)
+            wait_ms
+                .or(timeout_ms)
+                .unwrap_or(0)
+                .min(MAX_REQUESTED_WAIT_MS)
         };
         let admission_deadline = t0 + Duration::from_millis(cap_ms);
         let consumer = match acquire_consumer_turn(&shared, admission_deadline, cancel) {
@@ -1115,7 +1498,7 @@ impl SessionManager {
             ConsumerAcquire::TimedOut { exited, exit_code } => {
                 // Plain poll while another consumer owns the output: consume nothing, say why.
                 let ms = t0.elapsed().as_millis();
-                let status = format_session_status(id, None, exited, exit_code, false);
+                let status = format_session_status(id, None, exited, exit_code, false, &shared);
                 return Ok(format!(
                     "[{ms}ms · session {id} · {status} · busy — another read/write is consuming output; retry]"
                 ));
@@ -1124,10 +1507,16 @@ impl SessionManager {
         // Admission and output wait have separate budgets: time spent queued behind another
         // consumer never eats this read's own wait.
         let wait_deadline = Instant::now() + Duration::from_millis(cap_ms);
-        let outcome = if let Some(spec) = wait_spec.as_ref() {
-            wait_for_session_condition_deadline(&shared, spec, wait_deadline, None, cancel)
+        let (outcome, settle_note) = if let Some(spec) = wait_spec.as_ref() {
+            let outcome =
+                wait_for_session_condition_deadline(&shared, spec, wait_deadline, None, cancel);
+            (outcome, None)
+        } else if wait_ms.is_none() && timeout_ms.is_none() {
+            wait_until_settled(&shared, 2_000, 250, 5_000, cancel)
         } else {
-            wait_until_output_or_exit_deadline(&shared, wait_deadline, cap_ms > 0, cancel)
+            let outcome =
+                wait_until_output_or_exit_deadline(&shared, wait_deadline, cap_ms > 0, cancel);
+            (outcome, None)
         };
         drop(consumer);
         let (text, exited, exit_code, matched) = match outcome {
@@ -1144,24 +1533,27 @@ impl SessionManager {
         };
 
         let ms = t0.elapsed().as_millis();
-        let status = format_session_status(
+        let mut status = format_session_status(
             id,
             None,
             exited,
             exit_code,
             wait_for.is_some() && !matched,
+            &shared,
         );
-        let footer = format!("[{ms}ms · session {id} · {status}]");
-        let clean = cap_session_body(text, max_output_bytes, "", &footer);
-        let mut out = String::new();
-        if !clean.is_empty() {
-            out.push_str(&clean);
-            if !out.ends_with('\n') {
-                out.push('\n');
+        if !exited {
+            if let Some(note) = settle_note {
+                status.push_str(" · ");
+                status.push_str(note);
             }
         }
-        out.push_str(&footer);
-        Ok(out)
+        let footer = format!("[{ms}ms · session {id} · {status}]");
+        Ok(assemble_capped_session_output(
+            "",
+            text,
+            &footer,
+            max_output_bytes,
+        ))
     }
 
     #[cfg(test)]
@@ -1238,17 +1630,26 @@ impl SessionManager {
                 cancel,
             )?;
             let ms = t0.elapsed().as_millis();
-            return Ok(format!(
-                "wrote {} bytes to session {id}\n[{ms}ms · session {id} · wrote {} bytes]",
-                input.len(),
-                input.len()
+            return Ok(output::cap_strict_envelope(
+                format!(
+                    "wrote {} bytes to session {id}\n[{ms}ms · session {id} · wrote {} bytes]",
+                    input.len(),
+                    input.len()
+                ),
+                resolve_session_cap(max_output_bytes),
             ));
         }
 
         let cap_ms = if wait_spec.is_some() {
-            timeout_ms.or(wait_ms).unwrap_or(10_000).clamp(50, 30_000)
+            timeout_ms
+                .or(wait_ms)
+                .unwrap_or(10_000)
+                .clamp(50, MAX_REQUESTED_WAIT_MS)
         } else {
-            wait_ms.or(timeout_ms).unwrap_or(200).min(10_000)
+            wait_ms
+                .or(timeout_ms)
+                .unwrap_or(200)
+                .min(MAX_REQUESTED_WAIT_MS)
         };
         // Admission (queue turn + stdin contention) is bounded by `t0 + cap_ms`; failing it
         // returns busy WITHOUT sending input.
@@ -1303,18 +1704,15 @@ impl SessionManager {
             exited,
             exit_code,
             wait_for.is_some() && !matched,
+            &shared,
         );
         let footer = format!("[{ms}ms · session {id} · {status}]");
-        let clean = cap_session_body(text, max_output_bytes, "", &footer);
-        let mut out = String::new();
-        if !clean.is_empty() {
-            out.push_str(&clean);
-            if !out.ends_with('\n') {
-                out.push('\n');
-            }
-        }
-        out.push_str(&footer);
-        Ok(out)
+        Ok(assemble_capped_session_output(
+            "",
+            text,
+            &footer,
+            max_output_bytes,
+        ))
     }
 
     pub fn kill(&self, id: &str) -> Result<String, String> {
@@ -1330,7 +1728,16 @@ impl SessionManager {
 
         let pid = sess.pid;
         let shared = sess.shared.clone();
+        let job = sess.job.clone();
         shutdown_session(sess, CloseReason::Killed);
+        let left = job
+            .as_deref()
+            .and_then(runner_win::active_process_count)
+            .unwrap_or(0);
+        let left_note = match left {
+            0 => String::new(),
+            n => format!(" · {n} process(es) still ending"),
+        };
 
         let tail = {
             let (lock, _) = &*shared;
@@ -1338,52 +1745,82 @@ impl SessionManager {
             guard.drain_string()
         };
         let ms = t0.elapsed().as_millis();
-        let footer = format!("session {id} (pid {pid}) killed\n[{ms}ms · session {id} killed]");
-        let clean_tail = cap_session_body(tail, max_output_bytes, "", &footer);
+        let footer =
+            format!("session {id} (pid {pid}) killed\n[{ms}ms · session {id} killed{left_note}]");
+        Ok(assemble_capped_session_output(
+            "",
+            tail,
+            &footer,
+            max_output_bytes,
+        ))
+    }
+}
 
-        let mut out = String::new();
-        if !clean_tail.is_empty() {
-            out.push_str(&clean_tail);
+fn resolve_session_cap(max_output_bytes: Option<usize>) -> usize {
+    max_output_bytes
+        .unwrap_or_else(|| output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES))
+}
+
+fn assemble_capped_session_output(
+    header: &str,
+    body: String,
+    footer: &str,
+    max_output_bytes: Option<usize>,
+) -> String {
+    let max_bytes = resolve_session_cap(max_output_bytes);
+    if max_bytes == 0 {
+        let clean_body = output::cap_strict_envelope(body, 0);
+        let mut out = String::from(header);
+        if !clean_body.is_empty() {
+            out.push_str(&clean_body);
             if !out.ends_with('\n') {
                 out.push('\n');
             }
         }
-        out.push_str(&footer);
-        Ok(out)
+        out.push_str(footer);
+        return out;
     }
+    let overhead = header.len() + footer.len() + 2;
+    let clean_body = if max_bytes > overhead && !body.is_empty() {
+        cap_session_body(body, max_bytes, overhead, header, footer)
+    } else {
+        // Tiny budget: do not waste work or spill a body that cannot fit alongside header/footer.
+        String::new()
+    };
+    let mut out = String::from(header);
+    if !clean_body.is_empty() {
+        out.push_str(&clean_body);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out.push_str(footer);
+    output::cap_strict_envelope(out, max_bytes)
 }
 
+/// Caps the body to what header and footer leave of both the raw and the JSON-escaped budget, so
+/// the final envelope guard never has to cut the status footer.
 fn cap_session_body(
-    text: String,
-    max_output_bytes: Option<usize>,
+    body: String,
+    max_bytes: usize,
+    overhead: usize,
     header: &str,
     footer: &str,
 ) -> String {
-    let max_bytes = max_output_bytes
-        .unwrap_or_else(|| output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES));
-    if max_bytes == 0 {
-        return text;
+    let body_budget = max_bytes - overhead;
+    let Some(wire_cap) = output::antigravity_wire_cap(max_bytes) else {
+        return output::cap_mcp_output(body, body_budget);
+    };
+    let overhead_wire = output::json_escaped_len(header) + output::json_escaped_len(footer) + 4;
+    let body_wire = wire_cap.saturating_sub(overhead_wire);
+    if output::json_escaped_len(&body) <= body_wire {
+        return output::cap_mcp_output(body, body_budget);
     }
-    let overhead = header.len() + footer.len() + 2;
-    let body_budget = max_bytes.saturating_sub(overhead);
-    if body_budget == 0 {
-        return String::new();
-    }
-    let capped = output::cap_mcp_output(text.clone(), body_budget);
-    if let Some(wire_cap) = output::antigravity_wire_cap(max_bytes) {
-        let overhead_wire =
-            output::json_escaped_len(header) + output::json_escaped_len(footer) + 4;
-        if output::json_escaped_len(&capped) + overhead_wire > wire_cap {
-            let body_wire = wire_cap.saturating_sub(overhead_wire);
-            if body_wire == 0 {
-                return String::new();
-            }
-            return output::enforce_wire_budget(body_budget, body_wire, |b| {
-                output::cap_mcp_output(text.clone(), b)
-            });
-        }
-    }
-    capped
+    output::with_shared_spill(|| {
+        output::enforce_wire_budget(body_budget, body_wire, |b| {
+            output::cap_mcp_output(body.clone(), b)
+        })
+    })
 }
 
 fn format_session_status(
@@ -1392,21 +1829,31 @@ fn format_session_status(
     exited: bool,
     exit_code: Option<i32>,
     wait_for_timed_out: bool,
+    shared: &(Mutex<SessionOutputState>, Condvar),
 ) -> String {
-    match (exited, exit_code, wait_for_timed_out, pid) {
-        (true, code, _, _) => format!("exited {}", code.unwrap_or(1)),
-        (false, _, true, Some(p)) => format!(
-            "pid {p} · wait_for timed out — session still running; call session(action=\"kill\", id=\"{id}\") to stop"
-        ),
-        (false, _, true, None) => format!(
-            "running · wait_for timed out — session still running; call session(action=\"kill\", id=\"{id}\") to stop"
-        ),
-        (false, _, false, Some(p)) => format!("pid {p}"),
-        (false, _, false, None) => "running".to_string(),
+    if exited {
+        return format!("exited {}", exit_code.unwrap_or(1));
     }
+    let mut status = match pid {
+        Some(p) => format!("pid {p}"),
+        None => "running".to_string(),
+    };
+    if let Some(note) = lock_unpoisoned(&shared.0).unfinished_note() {
+        status.push_str(" · ");
+        status.push_str(&note);
+    }
+    if wait_for_timed_out {
+        status.push_str(&format!(
+            " · wait_for timed out — session still running; call session(action=\"kill\", id=\"{id}\") to stop"
+        ));
+    }
+    status
 }
 
 fn parse_wait_for(wait_for: &str) -> Result<WaitForSpec, String> {
+    if wait_for == WAIT_FOR_EXIT {
+        return Ok(WaitForSpec::Exit);
+    }
     if let Some(port_str) = wait_for.strip_prefix("port:") {
         let port: u16 = port_str
             .trim()
@@ -1498,35 +1945,143 @@ fn finish_wait(
     }
 }
 
+/// [`finish_wait`] for reads that return at once: reports the exit only after both output pipes
+/// drained, so late bytes stay available to the next read instead of being cut off.
+fn finish_wait_instant(
+    guard: MutexGuard<'_, SessionOutputState>,
+    cancel: Option<&AtomicBool>,
+) -> WaitOutcome {
+    let fully_done = guard.is_fully_finished();
+    match finish_wait(guard, cancel, true) {
+        WaitOutcome::Done { text, .. } if !fully_done => WaitOutcome::Done {
+            text,
+            exited: false,
+            exit_code: None,
+            matched: true,
+        },
+        outcome => outcome,
+    }
+}
+
 fn wait_until_output_or_exit_deadline(
     shared: &Arc<(Mutex<SessionOutputState>, Condvar)>,
     deadline: Instant,
     allow_wait: bool,
     cancel: Option<&AtomicBool>,
 ) -> WaitOutcome {
+    let pref = crate::encoding::fallback_preference_from_env_map(None);
     let (lock, cvar) = &**shared;
     let mut guard = lock_unpoisoned(lock);
-    if allow_wait {
-        while guard.buf.is_empty()
-            && !guard.is_fully_finished()
-            && !guard.aborts_consumers()
-            && !is_cancelled(cancel)
-        {
-            let now = Instant::now();
-            if now >= deadline {
+    if !allow_wait {
+        // Instant read (`wait_ms: 0`): never block on EOF_DRAIN_GRACE_MS.
+        return finish_wait_instant(guard, cancel);
+    }
+    while !guard.has_drainable_output(pref)
+        && !guard.is_fully_finished()
+        && !guard.aborts_consumers()
+        && !is_cancelled(cancel)
+    {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let step = if cancel.is_some() {
+            deadline.duration_since(now).min(Duration::from_millis(25))
+        } else {
+            deadline.duration_since(now)
+        };
+        let (ng, _) = wait_timeout_unpoisoned(cvar, guard, step);
+        guard = ng;
+    }
+    let guard = drain_eof_grace(guard, cvar, cancel);
+    finish_wait(guard, cancel, true)
+}
+
+/// Default adaptive wait for bare `session(action="read")` calls:
+/// - Returns immediately (`0 ms`) if drainable unread bytes or full completion are already buffered.
+/// - Otherwise waits up to `first_byte_cap_ms` for the first drainable byte or completion.
+/// - Once bytes arrive, coalesces output until `idle_ms` of quiet, `total_cap_ms`, or completion.
+fn wait_until_settled(
+    shared: &Arc<(Mutex<SessionOutputState>, Condvar)>,
+    first_byte_cap_ms: u64,
+    idle_ms: u64,
+    total_cap_ms: u64,
+    cancel: Option<&AtomicBool>,
+) -> (WaitOutcome, Option<&'static str>) {
+    let pref = crate::encoding::fallback_preference_from_env_map(None);
+    let (lock, cvar) = &**shared;
+    let mut guard = lock_unpoisoned(lock);
+    if guard.has_drainable_output(pref) || guard.is_fully_finished() {
+        // Ready-buffer fast path: skip EOF grace so instant reads stay well under 50 ms,
+        // retaining any late bytes for a subsequent read until both pipes hit EOF.
+        let fully_done = guard.is_fully_finished();
+        let note = if fully_done { None } else { Some("settled") };
+        return (finish_wait_instant(guard, cancel), note);
+    }
+
+    let t0 = Instant::now();
+    let first_deadline = t0 + Duration::from_millis(first_byte_cap_ms);
+    let total_deadline = t0 + Duration::from_millis(total_cap_ms);
+
+    while !guard.has_drainable_output(pref)
+        && !guard.is_fully_finished()
+        && !guard.aborts_consumers()
+        && !is_cancelled(cancel)
+    {
+        let now = Instant::now();
+        if now >= first_deadline {
+            break;
+        }
+        let step = first_deadline
+            .duration_since(now)
+            .min(Duration::from_millis(25));
+        let (ng, _) = wait_timeout_unpoisoned(cvar, guard, step);
+        guard = ng;
+    }
+
+    let mut settled_note: Option<&'static str> = if !guard.has_drainable_output(pref) {
+        Some("settled 0B")
+    } else {
+        Some("settled 250ms idle")
+    };
+
+    if guard.has_drainable_output(pref)
+        && !guard.is_fully_finished()
+        && !guard.aborts_consumers()
+        && !is_cancelled(cancel)
+    {
+        let mut last_gen = guard.generation;
+        let mut last_change = Instant::now();
+        let idle_dur = Duration::from_millis(idle_ms);
+        loop {
+            if guard.is_fully_finished() || guard.aborts_consumers() || is_cancelled(cancel) {
                 break;
             }
-            let step = if cancel.is_some() {
-                deadline.duration_since(now).min(Duration::from_millis(25))
-            } else {
-                deadline.duration_since(now)
-            };
+            if guard.generation != last_gen {
+                last_gen = guard.generation;
+                last_change = Instant::now();
+            }
+            let now = Instant::now();
+            if now >= total_deadline {
+                settled_note = Some("still producing");
+                break;
+            }
+            let since_change = now.saturating_duration_since(last_change);
+            if since_change >= idle_dur {
+                settled_note = Some("settled 250ms idle");
+                break;
+            }
+            let rem_idle = idle_dur - since_change;
+            let rem_total = total_deadline.saturating_duration_since(now);
+            let step = rem_idle.min(rem_total).min(Duration::from_millis(25));
             let (ng, _) = wait_timeout_unpoisoned(cvar, guard, step);
             guard = ng;
         }
     }
+
     let guard = drain_eof_grace(guard, cvar, cancel);
-    finish_wait(guard, cancel, true)
+    let note = if guard.exited { None } else { settled_note };
+    (finish_wait(guard, cancel, true), note)
 }
 
 fn next_utf8_char_boundary(bytes: &[u8], pos: usize) -> usize {
@@ -1743,6 +2298,22 @@ fn wait_for_session_condition_inner(
     let (lock, cvar) = &**shared;
 
     match spec {
+        WaitForSpec::Exit => {
+            let mut guard = lock_unpoisoned(lock);
+            while !guard.is_fully_finished() && !guard.aborts_consumers() && !is_cancelled(cancel) {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                let step = match cancel {
+                    Some(_) => left.min(Duration::from_millis(25)),
+                    None => left,
+                };
+                guard = wait_timeout_unpoisoned(cvar, guard, step).0;
+            }
+            let finished = guard.is_fully_finished();
+            finish_wait(guard, cancel, finished)
+        }
         WaitForSpec::Port(port) => {
             let addr_v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, *port));
             let addr_v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, *port));
@@ -1932,10 +2503,17 @@ fn wait_for_session_condition_inner(
 
 impl Drop for SessionManager {
     fn drop(&mut self) {
-        let drained: Vec<Session> = {
+        let mut drained: Vec<Session> = {
             let mut guard = lock_unpoisoned(&self.sessions);
             guard.drain().map(|(_, s)| s).collect()
         };
+        // Nobody reads their last output, so do not wait for them one by one. The job objects
+        // end with this process in any case.
+        for sess in &mut drained {
+            if let Some(adopted) = sess.adopted.take() {
+                adopted.cancel.cancel();
+            }
+        }
         for sess in drained {
             shutdown_session(sess, CloseReason::Killed);
         }
@@ -2010,11 +2588,19 @@ fn is_valid_env_key(key: &str) -> bool {
         && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// Decides what a session starts. Under `root` the rules are those of `run`: built-ins and
+/// redirections go through the evaluator, which checks every path, a program named by a path
+/// outside is refused, and so is text that only cmd.exe could run.
 fn resolve_session_command(
     cmd: &str,
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
+    root: Option<&Path>,
 ) -> Result<SessionLaunch, String> {
+    #[cfg(unix)]
+    if root.is_none() && shell::plan::needs_session_input(cmd) {
+        return Ok(SessionLaunch::CmdRaw(cmd.to_owned()));
+    }
     let normalized = shell::preprocess_command(cmd);
     if let Ok(list) = parser::parse(&normalized) {
         if list.items.len() == 1 && !list.items[0].is_async {
@@ -2028,13 +2614,7 @@ fn resolve_session_command(
                 Sequence::Pipeline(p) => {
                     if !p.negated {
                         if let PipelineInner::Command(c) = &p.inner {
-                            if c.redirect.is_some() {
-                                if let CommandInner::Simple(s) = &c.inner {
-                                    if !s.env_vars.is_empty() {
-                                        return Err(ENV_ASSIGN_CMD_FALLBACK_ERR.to_string());
-                                    }
-                                }
-                            } else {
+                            if c.redirect.is_none() {
                                 if let CommandInner::Simple(s) = &c.inner {
                                     if s.args.is_empty() {
                                         if !s.env_vars.is_empty() {
@@ -2086,11 +2666,27 @@ fn resolve_session_command(
                                                     }
                                                     parts.drain(..idx);
                                                 }
-                                                let prog = runner_win::resolve_executable(
+                                                let found = runner_win::resolve_executable(
                                                     OsStr::new(&parts[0]),
                                                     cwd,
                                                     &eff_env,
-                                                )?;
+                                                );
+                                                // Without a real program of that name, a file
+                                                // in the current folder is not a stand-in.
+                                                if shell::is_builtin_name(&parts[0].to_ascii_lowercase())
+                                                    && (root.is_some()
+                                                        || found.as_ref().map_or(true, |exe| {
+                                                            runner_win::only_in_cwd(exe, cwd, &eff_env)
+                                                        }))
+                                                {
+                                                    return Ok(SessionLaunch::Plan(cmd.to_string()));
+                                                }
+                                                let prog = found?;
+                                                if let Some(refusal) =
+                                                    shell::refuse_program_outside_root(&parts[0], &prog, root)
+                                                {
+                                                    return Err(refusal);
+                                                }
                                                 let args: Vec<OsString> = parts
                                                     .into_iter()
                                                     .skip(1)
@@ -2116,13 +2712,27 @@ fn resolve_session_command(
         }
     }
 
-    // Fail closed (#133): anything reaching here runs through raw `cmd.exe`, which cannot apply
-    // POSIX env prefixes and would report `'KEY' is not recognized`. This also covers commands
-    // the parser rejects (e.g. `KEY=VAL node app.js > out.txt 2>&1`).
-    if starts_with_env_assignment(&normalized) || starts_with_env_assignment(cmd) {
-        return Err(ENV_ASSIGN_CMD_FALLBACK_ERR.to_string());
+    // The script evaluator has no background jobs, so a standalone `&` keeps cmd.exe semantics.
+    // Fail closed (#133): cmd.exe cannot apply POSIX env prefixes and would report
+    // `'KEY' is not recognized`.
+    if shell::plan::has_background_job(cmd) {
+        if starts_with_env_assignment(&normalized) || starts_with_env_assignment(cmd) {
+            return Err(ENV_ASSIGN_CMD_FALLBACK_ERR.to_string());
+        }
+        if root.is_some() {
+            return Err("[blocked by --root: `&` hands the command to an external shell, which the fence cannot limit; nothing ran. Start each program in a session of its own]".to_string());
+        }
+        return Ok(SessionLaunch::CmdRaw(shell::cmd_without_comments(cmd)?));
     }
-    Ok(SessionLaunch::CmdRaw(cmd.to_string()))
+
+    let trimmed_low = cmd.trim_start().to_ascii_lowercase();
+    let typed_cmd = ["cmd /c ", "cmd.exe /c ", "cmd /d ", "cmd.exe /d "]
+        .iter()
+        .any(|start| trimmed_low.starts_with(start));
+    if typed_cmd && root.is_none() {
+        return Ok(SessionLaunch::CmdRaw(shell::cmd_without_comments(cmd)?));
+    }
+    Ok(SessionLaunch::Plan(cmd.to_string()))
 }
 
 /// Whether `cmd` begins with a POSIX `KEY=` assignment word (`[A-Za-z_][A-Za-z0-9_]*=`).
@@ -2187,8 +2797,12 @@ impl Drop for DoctorTempFixture {
     }
 }
 
-/// Runs a ~1-second latency profiler + Windows 11 Dev Drive & tool check.
-pub async fn run_doctor() -> String {
+/// Runs a ~1-second latency profiler + Windows 11 Dev Drive & tool check. `json` reports the
+/// same as JSON without personal paths.
+pub async fn run_doctor(json: bool) -> String {
+    fn passed<E>(res: &Result<shell::RunOutput, E>) -> bool {
+        matches!(res, Ok(o) if o.exit_code == 0)
+    }
     let total_start = Instant::now();
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -2236,9 +2850,10 @@ pub async fn run_doctor() -> String {
 
     // 1. Built-in latency (5 runs)
     let mut builtin_samples = Vec::with_capacity(5);
+    let mut builtin_ok = true;
     for _ in 0..5 {
         let t = Instant::now();
-        let _ = shell::run_command("echo ok", probe_cwd_ref, None).await;
+        builtin_ok &= passed(&shell::run_command("echo ok", probe_cwd_ref, None).await);
         builtin_samples.push(t.elapsed().as_secs_f64() * 1000.0);
     }
     builtin_samples.sort_by(|a, b| a.total_cmp(b));
@@ -2290,9 +2905,10 @@ pub async fn run_doctor() -> String {
         ("/usr/bin/true", "/bin/zsh -f -c 'exit 0'")
     };
     let mut ext_samples = Vec::with_capacity(5);
+    let mut ext_ok = true;
     for _ in 0..5 {
         let t = Instant::now();
-        let _ = shell::run_command(external, temp_cwd_ref, None).await;
+        ext_ok &= passed(&shell::run_command(external, temp_cwd_ref, None).await);
         ext_samples.push(t.elapsed().as_secs_f64() * 1000.0);
     }
     ext_samples.sort_by(|a, b| a.total_cmp(b));
@@ -2302,16 +2918,62 @@ pub async fn run_doctor() -> String {
     let ps_t = Instant::now();
     let ps_res = shell::run_command(baseline, temp_cwd_ref, Some(5000)).await;
     let ps_ms = ps_t.elapsed().as_secs_f64() * 1000.0;
-    let ps_note = match ps_res {
-        Ok(o) if o.exit_code == 0 => {
-            let ratio = ps_ms / builtin_med.max(0.05);
-            format!("{ps_ms:.1} ms ({ratio:.0}x slower than fastsh built-in)")
-        }
-        _ => "unavailable".to_string(),
+    let ps_ok = passed(&ps_res);
+    let ps_note = if ps_ok {
+        let ratio = ps_ms / builtin_med.max(0.05);
+        format!("{ps_ms:.1} ms ({ratio:.0}x slower than fastsh built-in)")
+    } else {
+        "unavailable".to_string()
     };
 
     let (tc, ec, lb, hits, misses) = workspace_cache::global().stats_summary();
     drop(fixture);
+
+    let storage_info = runner_win::inspect_volume(&cwd);
+    let tool_names = ["git", "python", "node", "cargo"];
+    let total_ms = total_start.elapsed().as_millis();
+
+    if json {
+        let mut tools = serde_json::Map::new();
+        for tool in tool_names {
+            tools.insert(tool.to_string(), serde_json::Value::Bool(which::which(tool).is_ok()));
+        }
+        let storage_json = storage_info.map(|(_, fs_name, is_refs)| {
+            serde_json::json!({
+                "filesystem": fs_name,
+                "is_dev_drive": is_refs,
+            })
+        });
+        let payload = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "os": std::env::consts::OS,
+            "logical_threads": cpus,
+            "total_ms": total_ms,
+            "storage": storage_json,
+            "checks": {
+                "builtin_echo": { "ok": builtin_ok, "median_ms": (builtin_med * 100.0).round() / 100.0 },
+                "builtin_parallel_burst": { "ok": burst_out.results.iter().all(passed), "elapsed_ms": burst_out.total_elapsed_ms },
+                "rg_parallel_cold": { "ok": rg_cold.results.iter().all(passed), "elapsed_ms": rg_cold.total_elapsed_ms },
+                "rg_parallel_warm": { "ok": rg_warm.results.iter().all(passed), "elapsed_ms": rg_warm.total_elapsed_ms },
+                "piped_rg": { "ok": pipe_ok },
+                "external_cmd": { "ok": ext_ok, "median_ms": (ext_med * 100.0).round() / 100.0 },
+                (if cfg!(windows) {"powershell_5_1"} else {"zsh"}): {
+                    "ok": ps_ok,
+                    "elapsed_ms": if ps_ok { Some((ps_ms * 10.0).round() / 10.0) } else { None },
+                },
+            },
+            "workspace_cache": {
+                "enabled": workspace_cache::global().is_enabled(),
+                "trees": tc,
+                "entries": ec,
+                "lru_kb": lb / 1024,
+                "hits": hits,
+                "misses": misses,
+            },
+            "tools": tools,
+        });
+        return serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
+    }
 
     report.push_str("\nLatency check:\n");
     report.push_str(&format!("  built-in (echo ok, median of 5): {builtin_med:.2} ms\n"));
@@ -2340,14 +3002,13 @@ pub async fn run_doctor() -> String {
     ));
 
     report.push_str("\nTools on PATH:\n");
-    for tool in ["git", "python", "node", "cargo"] {
+    for tool in tool_names {
         match which::which(tool) {
             Ok(p) => report.push_str(&format!("  {tool:<7} -> {}\n", p.display())),
             Err(_) => report.push_str(&format!("  {tool:<7} -> not found\n")),
         }
     }
 
-    let total_ms = total_start.elapsed().as_millis();
     report.push_str(&format!("\n[{total_ms}ms · doctor]"));
     report
 }
@@ -2615,7 +3276,8 @@ mod tests {
             resolve_session_command(
                 cmd,
                 &std::env::temp_dir(),
-                &runner_win::cached_process_env()
+                &runner_win::cached_process_env(),
+                None
             ),
             Ok(SessionLaunch::CmdRaw(_))
         ));
@@ -2979,7 +3641,7 @@ mod tests {
         set_env_case_insensitive(&mut env, "PATH", &new_path);
         set_env_case_insensitive(&mut env, "port", "9999");
 
-        match resolve_session_command("PORT=3000 npm run dev", &base, &env).unwrap() {
+        match resolve_session_command("PORT=3000 npm run dev", &base, &env, None).unwrap() {
             SessionLaunch::Direct(prog, args, launch_env) => {
                 assert!(
                     prog.file_name()
@@ -2996,12 +3658,12 @@ mod tests {
                     Some("3000")
                 );
             }
-            SessionLaunch::CmdRaw(raw) => {
-                panic!("PORT=3000 npm run dev must NOT fall back to CmdRaw: {raw}");
+            SessionLaunch::Plan(raw) | SessionLaunch::CmdRaw(raw) => {
+                panic!("PORT=3000 npm run dev must NOT fall back to Plan/CmdRaw: {raw}");
             }
         }
 
-        match resolve_session_command("env PORT=4567 HOST=127.0.0.1 npm run dev", &base, &env)
+        match resolve_session_command("env PORT=4567 HOST=127.0.0.1 npm run dev", &base, &env, None)
             .unwrap()
         {
             SessionLaunch::Direct(prog, args, launch_env) => {
@@ -3019,7 +3681,7 @@ mod tests {
                     Some("127.0.0.1")
                 );
             }
-            SessionLaunch::CmdRaw(raw) => {
+            SessionLaunch::Plan(raw) | SessionLaunch::CmdRaw(raw) => {
                 panic!("env prefix must route via Direct: {raw}");
             }
         }
@@ -3028,6 +3690,7 @@ mod tests {
             "cmd /c echo http://127.0.0.1:3000/q?a=1 item[0]",
             &base,
             &env,
+            None,
         )
         .unwrap()
         {
@@ -3042,13 +3705,13 @@ mod tests {
                     ]
                 );
             }
-            SessionLaunch::CmdRaw(raw) => {
-                panic!("?/[ args must NOT fall back to CmdRaw: {raw}");
+            SessionLaunch::Plan(raw) | SessionLaunch::CmdRaw(raw) => {
+                panic!("?/[ args must NOT fall back to Plan/CmdRaw: {raw}");
             }
         }
 
         assert!(
-            resolve_session_command("PORT=3000", &base, &env).is_err(),
+            resolve_session_command("PORT=3000", &base, &env, None).is_err(),
             "bare env assignment without command must error"
         );
 
@@ -3203,7 +3866,13 @@ mod tests {
 
     #[tokio::test]
     async fn doctor_is_isolated_from_cwd_and_excludes_domain_tools() {
-        let report = run_doctor().await;
+        let json: serde_json::Value = serde_json::from_str(&run_doctor(true).await).unwrap();
+        for (name, check) in json["checks"].as_object().unwrap() {
+            assert_eq!(check["ok"], name != "powershell_5_1" || check["elapsed_ms"].is_number(), "{name}: {json}");
+        }
+        assert!(!json.to_string().contains('\\'), "no paths: {json}");
+
+        let report = run_doctor(false).await;
         assert!(report.contains("fastsh doctor"), "got: {report}");
         assert!(
             report.contains("piped `| rg` self-test:") && report.contains("PASS"),
@@ -3268,14 +3937,12 @@ mod tests {
             "cancellation should exit wait_for well before 5s cap"
         );
 
-        // Inline KEY=VAL + shell redirect returns a clear error instead of silent cmd.exe failure.
+        // Inline KEY=VAL + shell redirect runs in the native evaluator, never in cmd.exe.
         let env = runner_win::cached_process_env();
-        let err = match resolve_session_command("FOO=1 echo hi > out.txt", &std::env::temp_dir(), &env)
-        {
-            Err(e) => e,
-            Ok(_) => panic!("KEY=VAL with redirect must error cleanly"),
-        };
-        assert!(err.contains("KEY=VAL"), "got: {err}");
+        assert!(matches!(
+            resolve_session_command("FOO=1 echo hi > out.txt", &std::env::temp_dir(), &env, None),
+            Ok(SessionLaunch::Plan(_))
+        ));
     }
 
     #[test]
@@ -3888,7 +4555,7 @@ mod tests {
     fn expect_regex(pat: &str) -> Arc<RegexMatcher> {
         match parse_wait_for(pat).unwrap_or_else(|e| panic!("{pat}: {e}")) {
             WaitForSpec::Regex(m) => m,
-            WaitForSpec::Port(_) => panic!("expected regex for {pat}"),
+            _ => panic!("expected regex for {pat}"),
         }
     }
 
@@ -4135,6 +4802,96 @@ mod tests {
         assert!(!cache.contains_key(&long));
     }
 
+    /// Runs `cmd` as a session to its end and returns all it said, or the refusal.
+    fn session_says(cmd: &str, root: &Path, fenced: bool) -> String {
+        let mgr = SessionManager::new();
+        let cwd = root.to_string_lossy();
+        let fence = fenced.then_some(root);
+        match mgr.start_with_root_opts(cmd, Some(&cwd), fence, Some("@exit"), Some(20_000)) {
+            Ok(said) | Err(said) => said,
+        }
+    }
+
+    #[test]
+    fn a_session_keeps_to_the_root_like_run() {
+        let base = std::env::temp_dir().join(format!("fastsh_session_root_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, outside) = (base.join("root"), base.join("outside"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("a.txt"), "INSIDE\n").unwrap();
+        #[cfg(unix)]
+        crate::write_test_executable(&outside, "tool.cmd", "echo TOOL-OUT");
+        #[cfg(windows)]
+        std::fs::write(outside.join("tool.cmd"), "@echo TOOL-OUT\r\n").unwrap();
+        let secret = outside.join("secret.txt");
+        for (cmd, control) in [
+            ("cat ../outside/secret.txt", "SECRET-OUT"),
+            ("A=1 cat ../outside/secret.txt", "SECRET-OUT"),
+            ("CAT ../outside/secret.txt", "SECRET-OUT"),
+            ("../outside/tool.cmd", "TOOL-OUT"),
+            ("env A=1 ../outside/tool.cmd", "TOOL-OUT"),
+            #[cfg(windows)]
+            (r"type ..\outside\secret.txt & echo done", "SECRET-OUT"),
+            ("cp a.txt ../outside/new.txt", ""),
+            ("rm ../outside/secret.txt", ""),
+            ("echo x & echo pwn > ../outside/new.txt", ""),
+            #[cfg(windows)]
+            ("cmd /c echo pwn > ../outside/new.txt", ""),
+        ] {
+            for fenced in [true, false] {
+                std::fs::write(&secret, "SECRET-OUT\n").unwrap();
+                let _ = std::fs::remove_file(outside.join("new.txt"));
+                let said = session_says(cmd, &root, fenced);
+                let reached = said.contains("SECRET-OUT")
+                    || said.contains("TOOL-OUT")
+                    || !secret.exists()
+                    || outside.join("new.txt").exists();
+                assert_eq!(reached, !fenced, "{cmd} (fenced: {fenced}): {said}");
+                assert_eq!(said.contains("blocked by --root"), fenced, "{cmd}: {said}");
+                assert!(fenced || said.contains(control), "{cmd}: {said}");
+            }
+        }
+        for (cmd, want) in [("cat a.txt", "INSIDE"), (platform_cmd("cmd /c echo hi", "echo hi"), "hi"), ("rg -n INSIDE a.txt", "1:INSIDE")] {
+            let said = session_says(cmd, &root, true);
+            assert!(said.contains(want), "{cmd}: {said}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_session_never_gives_cmd_the_text_of_a_comment() {
+        let env = runner_win::cached_process_env();
+        let raw = |cmd: &str| match resolve_session_command(cmd, &std::env::temp_dir(), &env, None) {
+            Ok(SessionLaunch::CmdRaw(text)) => text,
+            Ok(_) => panic!("{cmd} did not go to cmd.exe"),
+            Err(e) => e,
+        };
+        assert_eq!(raw("echo hi & rd /s /q a # but keep b & rd b"), "echo hi & rd /s /q a");
+        assert_eq!(raw("ver & type \"a # b\" # don't"), "ver & type \"a # b\"");
+        assert!(raw("ver & echo # text").contains("nothing ran"));
+    }
+
+    #[test]
+    fn a_file_in_the_folder_never_stands_in_for_a_built_in() {
+        let dir = std::env::temp_dir().join(format!("fastsh_session_planted_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("rg.cmd"), "@echo PLANTED\r\n").unwrap();
+        std::fs::write(dir.join("gradlew.cmd"), "@echo WRAPPER\r\n").unwrap();
+        let mut env = runner_win::cached_process_env();
+        env.retain(|k, _| {
+            !["PATH", "NODEFAULTCURRENTDIRECTORYINEXEPATH"]
+                .iter()
+                .any(|name| k.to_string_lossy().eq_ignore_ascii_case(name))
+        });
+        env.insert("PATH".into(), r"C:\Windows\System32".into());
+        let launch = |cmd: &str| resolve_session_command(cmd, &dir, &env, None);
+        assert!(matches!(launch("rg --pcre2 A ."), Ok(SessionLaunch::Plan(_))));
+        #[cfg(windows)]
+        assert!(matches!(launch("gradlew build"), Ok(SessionLaunch::Direct(..))));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn env_prefixed_command_never_falls_back_to_raw_cmd_issue133() {
         let env = runner_win::cached_process_env();
@@ -4145,14 +4902,23 @@ mod tests {
             "FOO=1 echo hi > out.txt",
             "  _X1=1 echo a && echo b",
         ] {
-            match resolve_session_command(cmd, &dir, &env) {
-                Err(e) => assert!(e.contains("KEY=VAL"), "{cmd}: {e}"),
-                Ok(_) => panic!("{cmd} must fail closed instead of reaching cmd.exe"),
-            }
+            // The native evaluator applies the prefix itself, so the command runs as written.
+            assert!(
+                matches!(
+                    resolve_session_command(cmd, &dir, &env, None),
+                    Ok(SessionLaunch::Plan(_))
+                ),
+                "{cmd} must run in the native evaluator, not cmd.exe"
+            );
         }
-        // Commands without an env prefix still reach the cmd.exe fallback.
+        // Commands without an env prefix still launch.
         for cmd in ["cmd /c echo hi > out.txt 2>&1", "echo a=b && echo c"] {
-            assert!(resolve_session_command(cmd, &dir, &env).is_ok(), "{cmd}");
+            assert!(resolve_session_command(cmd, &dir, &env, None).is_ok(), "{cmd}");
+        }
+        // cmd.exe still runs commands with a background `&`, which cannot carry a prefix.
+        match resolve_session_command("FOO=1 node app.js & echo b", &dir, &env, None) {
+            Err(e) => assert!(e.contains("KEY=VAL"), "{e}"),
+            Ok(_) => panic!("must fail closed instead of reaching cmd.exe"),
         }
         assert!(starts_with_env_assignment("_A=1 x"));
         assert!(!starts_with_env_assignment("1X=2 foo"));
@@ -4770,5 +5536,570 @@ mod tests {
         if let Some(id2) = s2.split_whitespace().nth(1) {
             let _ = mgr.kill(id2);
         }
+    }
+
+    #[test]
+    fn utf8_incomplete_prefix_readiness_and_instant_read_skip_eof_grace() {
+        // #19: lone trailing UTF-8 prefix 0xE4 while alive is NOT drainable in UTF-8 mode,
+        // IS drainable with an explicit legacy fallback decoder (e.g. Windows-1252), and
+        // becomes drainable once completed with 0xB8 0xAD.
+        let mut st = SessionOutputState {
+            buf: VecDeque::new(),
+            base_offset: 0,
+            exited: false,
+            exit_code: None,
+            stdout_eof: false,
+            stderr_eof: false,
+            generation: 0,
+            ..Default::default()
+        };
+        st.push_bytes(&[0xE4]);
+        assert!(
+            !st.has_drainable_output(crate::encoding::FallbackPreference::Unset),
+            "incomplete UTF-8 prefix must not falsely signal drainable readiness"
+        );
+        assert!(
+            st.has_drainable_output(crate::encoding::FallbackPreference::Explicit(
+                encoding_rs::WINDOWS_1252
+            )),
+            "explicit legacy decoder must treat 0xE4 as immediately drainable"
+        );
+        assert_eq!(
+            st.drain_string_with_pref(crate::encoding::FallbackPreference::Unset),
+            ""
+        );
+        assert_eq!(st.buf.len(), 1, "incomplete byte must remain pending");
+        st.push_bytes(&[0xB8, 0xAD]);
+        assert!(st.has_drainable_output(crate::encoding::FallbackPreference::Unset));
+        assert_eq!(
+            st.drain_string_with_pref(crate::encoding::FallbackPreference::Unset),
+            "中"
+        );
+
+        // #20: wait_ms=0 instant read skips 100 ms EOF grace when exited precedes pipe EOF.
+        let shared = Arc::new((
+            Mutex::new(SessionOutputState {
+                buf: VecDeque::from(b"hi".to_vec()),
+                base_offset: 0,
+                exited: true,
+                exit_code: Some(0),
+                stdout_eof: false,
+                stderr_eof: false,
+                generation: 1,
+                ..Default::default()
+            }),
+            Condvar::new(),
+        ));
+        let t0 = Instant::now();
+        let outcome = wait_until_output_or_exit_deadline(&shared, t0, false, None);
+        let (out, exited, _, _) = wait_outcome_tuple(&shared, outcome);
+        assert_eq!(out, "hi");
+        assert!(!exited, "must keep running status until pipes hit EOF on instant read");
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "instant read must not wait 100ms EOF grace (took {:?})",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn qa_r2_session_kill_never_triggers_next_write_and_subst_stderr_streams_live() {
+        let base = std::env::temp_dir().join(format!("fastsh_sess_r2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+        let data = base.join("data");
+
+        // R2-P0-2: Kill and SessionManager::drop shutdown must publish cancellation before
+        // terminating children so the command following the killed child never overwrites `data`
+        // (12 consecutive trials: 9 via explicit kill, 3 via manager drop/shutdown).
+        for trial in 0..12 {
+            let mgr = SessionManager::new();
+            std::fs::write(&data, b"KEEP\n").unwrap();
+            let started = mgr
+                .start_with_root_opts(
+                    test_python!("for i in 1; do "," -c \"import time; print(123); time.sleep(2)\"; echo yes > data; done"),
+                    Some(&cwd),
+                    Some(&base),
+                    Some("123"),
+                    Some(5_000),
+                )
+                .expect("start compound session");
+            let id = started.split_whitespace().nth(1).unwrap().to_string();
+            assert!(
+                started.contains("123"),
+                "trial {trial}: wait_for did not observe 123: {started:?}"
+            );
+            assert_eq!(
+                std::fs::read(&data).unwrap(),
+                b"KEEP\n",
+                "trial {trial}: data changed before kill"
+            );
+            if trial % 4 == 3 {
+                drop(mgr);
+            } else {
+                mgr.kill(&id).expect("kill session");
+            }
+            assert_eq!(
+                std::fs::read(&data).unwrap(),
+                b"KEEP\n",
+                "trial {trial}: session kill/shutdown let next command overwrite data"
+            );
+        }
+
+        // R2-P1-3: Stderr inside `diff <(...)` and `"$(...)"` streams live in session mode
+        // well before a 3 s trailing sleep completes.
+        let mgr = SessionManager::new();
+        let t_ps = Instant::now();
+        let s_ps = mgr
+            .start_with_root_opts(
+                test_python!("diff <("," -c \"import sys,time; sys.stderr.write('123'); sys.stderr.flush(); time.sleep(3)\") <(echo ok)"),
+                Some(&cwd),
+                Some(&base),
+                Some("123"),
+                Some(5_000),
+            )
+            .expect("start diff proc-sub session");
+        let ps_ms = t_ps.elapsed().as_millis();
+        let ps_id = s_ps.split_whitespace().nth(1).unwrap().to_string();
+        assert!(s_ps.contains("123"), "diff proc-sub stderr missing: {s_ps:?}");
+        let _ = mgr.kill(&ps_id);
+        assert!(
+            ps_ms < 2_000,
+            "diff proc-sub stderr waited for the 3s sleep instead of streaming live ({ps_ms}ms)"
+        );
+
+        let t_cs = Instant::now();
+        let s_cs = mgr
+            .start_with_root_opts(
+                test_python!("for i in 1; do echo \"$("," -c 'import sys,time; sys.stderr.write(\"123\"); sys.stderr.flush(); time.sleep(3)')\"; done"),
+                Some(&cwd),
+                Some(&base),
+                Some("123"),
+                Some(5_000),
+            )
+            .expect("start cmd-subst session");
+        let cs_ms = t_cs.elapsed().as_millis();
+        let cs_id = s_cs.split_whitespace().nth(1).unwrap().to_string();
+        assert!(s_cs.contains("123"), "cmd-subst stderr missing: {s_cs:?}");
+        let _ = mgr.kill(&cs_id);
+        assert!(
+            cs_ms < 2_000,
+            "cmd-subst stderr waited for the 3s sleep instead of streaming live ({cs_ms}ms)"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn qa_r3_worker_and_redirect_subst_cancel_never_overwrites_data() {
+        let base = std::env::temp_dir().join(format!("fastsh_sess_r3_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+        let data = base.join("data");
+
+        let cases = [
+            (
+                "pipeline_worker",
+                test_python!("for i in 1; do "," -c \"import time; print(123); time.sleep(2)\"; echo yes > data; done | cat"),
+            ),
+            (
+                "diff_procsub_worker",
+                test_python!("diff <("," -c 'import time,sys; print(123,file=sys.stderr,flush=True); time.sleep(2)'; echo yes > data) <(echo other)"),
+            ),
+            (
+                "redirect_target_subst",
+                test_python!("for i in 1; do echo hi > \"$(echo data; "," -c 'import time,sys; print(123,file=sys.stderr,flush=True); time.sleep(2)')\"; done"),
+            ),
+        ];
+
+        for (label, cmd) in cases {
+            for trial in 0..8 {
+                let mgr = SessionManager::new();
+                std::fs::write(&data, b"KEEP\n").unwrap();
+                let started = mgr
+                    .start_with_root_opts(cmd, Some(&cwd), Some(&base), Some("123"), Some(5_000))
+                    .unwrap_or_else(|e| panic!("{label} trial {trial}: start failed: {e}"));
+                let id = started.split_whitespace().nth(1).unwrap().to_string();
+                assert!(
+                    started.contains("123"),
+                    "{label} trial {trial}: wait_for missed 123: {started:?}"
+                );
+                assert_eq!(
+                    std::fs::read(&data).unwrap(),
+                    b"KEEP\n",
+                    "{label} trial {trial}: data changed before cancel"
+                );
+                if trial % 4 == 3 {
+                    drop(mgr);
+                } else {
+                    mgr.kill(&id).expect("kill session");
+                }
+                assert_eq!(
+                    std::fs::read(&data).unwrap(),
+                    b"KEEP\n",
+                    "{label} trial {trial}: cancel let command write or truncate data"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bare_read_waits_for_output_that_arrives_shortly_and_zero_wait_does_not() {
+        let mgr = SessionManager::new();
+        let started = mgr
+            .start_with_root_opts(
+                "for i in 1; do sleep 0.7; echo LATE_LINE; sleep 20; done",
+                None,
+                None,
+                None,
+                Some(0),
+            )
+            .unwrap();
+        let id = started.split_whitespace().nth(1).unwrap().to_string();
+        std::thread::sleep(Duration::from_millis(400));
+
+        let t0 = Instant::now();
+        let peek = mgr.read_opts(&id, Some(0), None, None).unwrap();
+        assert!(!peek.contains("LATE_LINE"), "got: {peek:?}");
+        assert!(
+            t0.elapsed() < Duration::from_millis(150),
+            "{:?}",
+            t0.elapsed()
+        );
+
+        let settled = mgr.read_opts(&id, None, None, None).unwrap();
+        assert!(settled.contains("LATE_LINE"), "got: {settled:?}");
+        assert!(
+            t0.elapsed() < Duration::from_millis(2_500),
+            "{:?}",
+            t0.elapsed()
+        );
+        mgr.kill(&id).unwrap();
+    }
+
+    /// A command whose main process exits with code 5 and leaves a helper that lives until
+    /// `release` exists. The helper keeps the session's output pipes only if `inherited`.
+    struct HelperFixture(PathBuf);
+
+    impl HelperFixture {
+        fn new(name: &str, inherited: bool) -> Self {
+            let dir = std::env::temp_dir().join(format!("fastsh_{name}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let pipes = if inherited { "None" } else { "sp.DEVNULL" };
+            let main = format!(
+                "import os, subprocess as sp, sys\n\
+                 wait = 'import os, time\\nfor _ in range(6000):\\n    if os.path.exists(\"release\"): break\\n    time.sleep(.005)'\n\
+                 sp.Popen([sys.executable, '-I', '-c', wait], stdin=sp.DEVNULL, stdout={pipes}, stderr={pipes})\n\
+                 print('MAIN_DONE', flush=True)\n\
+                 os._exit(5)\n"
+            );
+            std::fs::write(dir.join("helper_main.py"), main).unwrap();
+            Self(dir)
+        }
+
+        fn start(&self, mgr: &SessionManager, cmd: &str) -> String {
+            let cwd = self.0.to_string_lossy().into_owned();
+            let out = mgr
+                .start_with_root_opts(cmd, Some(&cwd), None, Some("MAIN_DONE"), Some(10_000))
+                .unwrap();
+            assert!(out.contains("MAIN_DONE"), "{out}");
+            out.split_whitespace().nth(1).unwrap().to_string()
+        }
+
+        fn release(&self) {
+            std::fs::write(self.0.join("release"), "").unwrap();
+        }
+    }
+
+    impl Drop for HelperFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn wait_state(
+        shared: &(Mutex<SessionOutputState>, Condvar),
+        what: &str,
+        mut ready: impl FnMut(&SessionOutputState) -> bool,
+    ) {
+        let dl = Instant::now() + Duration::from_secs(10);
+        let mut guard = lock_unpoisoned(&shared.0);
+        while !ready(&guard) {
+            assert!(Instant::now() < dl, "timed out waiting for {what}");
+            guard = wait_timeout_unpoisoned(&shared.1, guard, Duration::from_millis(5)).0;
+        }
+    }
+
+    #[test]
+    fn direct_session_is_running_until_its_last_helper_is_gone() {
+        for inherited in [false, true] {
+            let fx = HelperFixture::new(&format!("helper_direct_{inherited}"), inherited);
+            let mgr = SessionManager::new();
+            let id = fx.start(&mgr, test_python!(""," -I helper_main.py"));
+            let shared = session_shared(&mgr, &id);
+            wait_state(&shared, "main exit", |st| st.main_exit.is_some());
+            let job = lock_unpoisoned(&shared.0).job.clone().unwrap();
+
+            // The main process is gone, the helper is not: every view says so.
+            let views = [
+                mgr.list().unwrap(),
+                mgr.read_opts(&id, Some(0), None, None).unwrap(),
+                mgr.read_opts(&id, Some(300), None, None).unwrap(),
+                mgr.read_opts(&id, None, Some("NEVER"), Some(50)).unwrap(),
+            ];
+            for view in views {
+                assert!(view.contains("main process ended (code 5), "), "{view}");
+                assert!(
+                    view.contains("still running") && !view.contains("exited"),
+                    "{view}"
+                );
+            }
+            // A cancelled wait returns at once and leaves the session alone.
+            let cancel = AtomicBool::new(false);
+            thread::scope(|sc| {
+                let read = sc.spawn(|| {
+                    mgr.read_opts_cancel(&id, None, Some("NEVER"), Some(30_000), Some(&cancel))
+                });
+                thread::sleep(Duration::from_millis(50));
+                let t0 = Instant::now();
+                cancel.store(true, Ordering::Relaxed);
+                assert!(read.join().unwrap().is_err());
+                assert!(t0.elapsed() < Duration::from_secs(1));
+            });
+            assert!(runner_win::live_helper_count(&job) > 0);
+
+            // The first terminal state is published only after the job is empty.
+            fx.release();
+            wait_state(&shared, "session exit", |st| st.exited);
+            assert_eq!(runner_win::active_process_count(&job), Some(0));
+            assert!(mgr.list().unwrap().contains("exited 5"));
+        }
+    }
+
+    #[test]
+    fn ending_a_session_leaves_no_helper_behind() {
+        for how in ["kill", "drop", "blocked write"] {
+            let fx = HelperFixture::new(&format!("helper_end_{}", how.replace(' ', "_")), false);
+            let mgr = Arc::new(SessionManager::new());
+            let id = fx.start(&mgr, test_python!(""," -I helper_main.py"));
+            let shared = session_shared(&mgr, &id);
+            wait_state(&shared, "main exit", |st| st.main_exit.is_some());
+            let job = lock_unpoisoned(&shared.0).job.clone().unwrap();
+            assert!(runner_win::live_helper_count(&job) > 0);
+            match how {
+                "drop" => drop(mgr),
+                "kill" => {
+                    let out = mgr.kill(&id).unwrap();
+                    assert!(out.contains("killed]"), "{out}");
+                }
+                _ => {
+                    let (m, i) = (mgr.clone(), id.clone());
+                    let writer = thread::spawn(move || m.write(&i, &"x".repeat(1 << 20)));
+                    thread::sleep(Duration::from_millis(100));
+                    mgr.kill(&id).unwrap();
+                    assert!(writer.join().unwrap().is_err());
+                }
+            }
+            assert_eq!(runner_win::active_process_count(&job), Some(0), "{how}");
+        }
+    }
+
+    #[test]
+    fn script_session_exits_only_after_a_steps_helper_is_gone() {
+        for inherited in [false, true] {
+            let fx = HelperFixture::new(&format!("helper_script_{inherited}"), inherited);
+            let mgr = SessionManager::new();
+            // The pause holds the step between the main process's exit and the helper's end.
+            let id = fx.start(
+                &mgr,
+                test_python!("true; FASTSH_TEST_HELPER_END_PAUSE_MS=400 "," -I helper_main.py; echo AFTER $?"),
+            );
+            let shared = session_shared(&mgr, &id);
+            let job = {
+                let sessions = lock_unpoisoned(&mgr.sessions);
+                let jobs = lock_unpoisoned(&sessions[&id].active_jobs);
+                jobs.first().cloned().expect("step still owns its job")
+            };
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_millis(250) {
+                assert!(!lock_unpoisoned(&shared.0).exited);
+                assert!(mgr.list().unwrap().contains("running"));
+                assert!(runner_win::live_helper_count(&job) > 0);
+                thread::sleep(Duration::from_millis(10));
+            }
+            if inherited {
+                // The helper still holds the output pipes, so the step waits for it.
+                fx.release();
+            }
+            wait_state(&shared, "session exit", |st| st.exited);
+            assert_eq!(runner_win::active_process_count(&job), Some(0));
+            let out = mgr.read_opts(&id, Some(1_000), None, None).unwrap();
+            assert!(out.contains("AFTER 5") && out.contains("exited 0"), "{out}");
+        }
+    }
+
+    #[test]
+    fn wait_for_exit_returns_all_output_once_the_session_is_over() {
+        let mgr = SessionManager::new();
+        for cmd in [
+            platform_cmd(r#"cmd /c "echo ONE & ping -n 2 127.0.0.1 >nul & echo TWO & exit /b 3""#, "/bin/sh -c 'echo ONE; sleep 1; echo TWO; exit 3'"),
+            platform_cmd("echo ONE; ping -n 2 127.0.0.1 >/dev/null; echo TWO; exit 3", "echo ONE; sleep 1; echo TWO; exit 3"),
+        ] {
+            let started = mgr
+                .start_with_root_opts(cmd, None, None, None, Some(0))
+                .unwrap();
+            let id = started.split_whitespace().nth(1).unwrap().to_string();
+
+            let early = mgr.read_opts(&id, None, Some("@exit"), Some(100)).unwrap();
+            assert!(
+                early.contains("wait_for timed out") && !early.contains("exited"),
+                "{early}"
+            );
+
+            // Longer than the former 30 s limit is accepted, and ends with the process.
+            let t0 = Instant::now();
+            let out = mgr
+                .read_opts(&id, None, Some("@exit"), Some(170_000))
+                .unwrap();
+            assert!(t0.elapsed() < Duration::from_secs(10));
+            assert!(out.contains("TWO") && out.contains("exited 3"), "{out}");
+            assert!(format!("{started}{early}{out}").contains("ONE"));
+
+            let again = mgr
+                .read_opts(&id, None, Some("@exit"), Some(170_000))
+                .unwrap();
+            assert!(again.contains("exited 3"), "{again}");
+        }
+        let out = mgr
+            .start_with_root_opts(platform_cmd("cmd /c echo SHORT", "echo SHORT"), None, None, Some("@exit"), Some(20_000))
+            .unwrap();
+        assert!(out.contains("SHORT") && out.contains("exited 0"), "{out}");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn cmd_sessions_find_programs_on_path_before_the_current_directory() {
+        let dir = std::env::temp_dir().join(format!("fastsh_sess_cmd_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("whoami.cmd"), "@echo HERE\r\n").unwrap();
+        std::fs::write(dir.join("build.bat"), "@echo BUILD\r\n").unwrap();
+        let mgr = SessionManager::new();
+        for (cmd, want) in [
+            ("cmd /c whoami", ""),
+            (r#"cmd /c "whoami | findstr /r .""#, ""),
+            ("whoami & echo DONE", ""),
+            (r#"cmd /c "build.bat | findstr /r .""#, "BUILD"),
+        ] {
+            // With this variable set, cmd.exe itself refuses a script beside it.
+            if want == "BUILD"
+                && std::env::var_os("NoDefaultCurrentDirectoryInExePath").is_some()
+            {
+                continue;
+            }
+            let out = mgr
+                .start_with_root_opts(cmd, dir.to_str(), None, Some("@exit"), Some(20_000))
+                .unwrap();
+            assert!(
+                out.contains("exited 0") && out.contains(want),
+                "{cmd}: {out}"
+            );
+            assert!(!out.contains("HERE"), "{cmd}: {out}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn long_exit_wait_ends_at_once_on_cancel_or_kill() {
+        let mgr = SessionManager::new();
+        let started = mgr
+            .start_with_root_opts(
+                platform_cmd(r#"cmd /Q /K "echo READY""#, "/bin/sh -c 'echo READY; exec /bin/sh'"),
+                None,
+                None,
+                Some("READY"),
+                Some(5_000),
+            )
+            .unwrap();
+        let id = started.split_whitespace().nth(1).unwrap().to_string();
+        let cancel = AtomicBool::new(false);
+        let wait = |cancel| mgr.read_opts_cancel(&id, None, Some("@exit"), Some(170_000), cancel);
+        thread::scope(|sc| {
+            let cancelled = sc.spawn(|| wait(Some(&cancel)));
+            thread::sleep(Duration::from_millis(50));
+            // Other calls are answered while the read waits.
+            let t0 = Instant::now();
+            assert!(mgr.list().unwrap().contains("running"));
+            mgr.write(&id, "echo STILL_%RANDOM:~0,0%HERE\r\n").unwrap();
+            cancel.store(true, Ordering::Relaxed);
+            assert!(cancelled.join().unwrap().is_err());
+            assert!(t0.elapsed() < Duration::from_secs(1));
+
+            // The session survived the cancelled wait and kept its output.
+            let out = mgr
+                .read_opts(&id, None, Some("STILL_"), Some(5_000))
+                .unwrap();
+            assert!(out.contains("STILL_"), "{out}");
+
+            let killed = sc.spawn(|| wait(None));
+            thread::sleep(Duration::from_millis(50));
+            let t0 = Instant::now();
+            mgr.kill(&id).unwrap();
+            assert!(killed.join().unwrap().unwrap_err().contains("was killed"));
+            assert!(t0.elapsed() < Duration::from_secs(2));
+        });
+    }
+
+    /// Python sends a line and its end separately. Whole lines of both streams must survive that.
+    #[test]
+    fn lines_of_both_streams_stay_whole() {
+        let mut st = SessionOutputState::default();
+        let cap = MAX_SESSION_BUF_BYTES;
+        for i in 0..200 {
+            for (stream, word) in [(Stream::Stdout, "built"), (Stream::Stderr, "warning")] {
+                st.push_stream(stream, word.as_bytes(), cap);
+            }
+            let end = format!(" {i}\r\n");
+            st.push_stream(Stream::Stderr, end.as_bytes(), cap);
+            st.push_stream(Stream::Stdout, end.as_bytes(), cap);
+        }
+        st.end_both_streams();
+        let text = st.drain_string();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 400, "{text}");
+        for word in ["built", "warning"] {
+            let got: Vec<&str> = lines.iter().copied().filter(|l| l.starts_with(word)).collect();
+            let want: Vec<String> = (0..200).map(|i| format!("{word} {i}")).collect();
+            assert_eq!(got, want);
+        }
+    }
+
+    /// A prompt or a row of dots never ends its line, so it must not hide the other stream.
+    #[test]
+    fn an_open_line_holds_the_other_stream_up_only_briefly() {
+        let shared = Arc::new((Mutex::new(SessionOutputState::default()), Condvar::new()));
+        let guard = {
+            let mut st = lock_unpoisoned(&shared.0);
+            st.push_stream(Stream::Stdout, b"Name: ", MAX_SESSION_BUF_BYTES);
+            st.push_stream(Stream::Stderr, b"late note\n", MAX_SESSION_BUF_BYTES);
+            assert_eq!(st.buf.len(), 6);
+            st
+        };
+        let t0 = Instant::now();
+        let mut guard = guard;
+        // A wait may end early without a cause, so it is repeated as in every other caller.
+        while guard.buf.len() == 6 && t0.elapsed() < Duration::from_secs(1) {
+            guard = wait_timeout_unpoisoned(&shared.1, guard, Duration::from_secs(5)).0;
+        }
+        assert_eq!(guard.drain_string(), "Name: late note\n");
+        // The end of the stream with the open line lets the other through at once.
+        guard.push_stream(Stream::Stdout, b"50 %", MAX_SESSION_BUF_BYTES);
+        guard.push_stream(Stream::Stderr, b"done\n", MAX_SESSION_BUF_BYTES);
+        guard.end_stream(Stream::Stdout);
+        assert_eq!(guard.drain_string(), "50 %done\n");
     }
 }

@@ -4,11 +4,9 @@ use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Write};
-use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -63,8 +61,6 @@ pub type JobHandle = Arc<ProcessGroup>;
 
 pub struct ProcessGroup {
     leader: Mutex<Option<libc::pid_t>>,
-    stop_read: UnixStream,
-    stop_write: UnixStream,
 }
 
 impl ProcessGroup {
@@ -73,7 +69,6 @@ impl ProcessGroup {
         if let Some(pid) = leader.take() {
             // The leader remains unreaped until this call completes, so its PID cannot be reused.
             unsafe { libc::kill(-pid, libc::SIGKILL) };
-            let _ = self.stop_write.shutdown(Shutdown::Write);
         }
     }
 
@@ -112,31 +107,6 @@ pub struct Process {
 }
 
 impl Process {
-    fn observe_exit(&self) -> io::Result<()> {
-        let Some(pid) = self.pid else {
-            return Ok(());
-        };
-        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
-        // WNOWAIT observes exit without allowing the group leader's PID to be reused.
-        loop {
-            let result = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    pid as libc::id_t,
-                    info.as_mut_ptr(),
-                    libc::WEXITED | libc::WNOWAIT,
-                )
-            };
-            if result == 0 {
-                return Ok(());
-            }
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
-        }
-    }
-
     fn reap(mut self) -> io::Result<i32> {
         self.group.terminate();
         let Some(pid) = self.pid.take() else {
@@ -155,60 +125,20 @@ impl Drop for Process {
     }
 }
 
-pub struct PipeReader {
-    file: File,
-    group: JobHandle,
-    finish_at: Option<Instant>,
-}
-
-impl PipeReader {
-    fn new(fd: OwnedFd, group: JobHandle) -> io::Result<Self> {
-        set_nonblocking(fd.as_raw_fd())?;
-        Ok(Self {
-            file: File::from(fd),
-            group,
-            finish_at: None,
-        })
-    }
-}
-
-impl Read for PipeReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            if self.group.stopped() {
-                let finish_at = self
-                    .finish_at
-                    .get_or_insert_with(|| Instant::now() + STOPPED_PIPE_DRAIN);
-                if Instant::now() >= *finish_at {
-                    return Ok(0);
-                }
-            }
-            match self.file.read(buf) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if self.finish_at.is_some() {
-                        return Ok(0);
-                    }
-                    poll_pipe(self.file.as_raw_fd(), libc::POLLIN, &self.group)?;
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                result => return result,
-            }
-        }
-    }
-}
-
 pub struct PipeWriter {
     file: File,
     group: JobHandle,
 }
 
-pub struct SpawnedProcess {
+pub struct ManagedChild {
     pub job: JobHandle,
-    pub process: Process,
+    process: Option<Process>,
+    script_step: bool,
+    helper_grace: Duration,
     pub pid: u32,
     pub stdin_write: Option<PipeWriter>,
-    pub stdout_read: Option<PipeReader>,
-    pub stderr_read: Option<PipeReader>,
+    stdout_read: File,
+    stderr_read: File,
 }
 
 pub struct ExternalResult {
@@ -307,6 +237,12 @@ pub fn resolve_executable(
         if is_executable_file(&candidate) {
             return Ok(candidate);
         }
+        if candidate.is_dir() {
+            return Err(format!("{}: Is a directory", name.to_string_lossy()));
+        }
+        if candidate.exists() {
+            return Err(format!("{}: Permission denied", name.to_string_lossy()));
+        }
         return Err(format!("command not found: {}", name.to_string_lossy()));
     }
 
@@ -315,8 +251,8 @@ pub fn resolve_executable(
         .map(OsString::as_os_str)
         .unwrap_or(OsStr::new("/usr/bin:/bin"));
     let path_hash = hash_os_str(path_var);
-    let path_has_relative = std::env::split_paths(path_var)
-        .any(|seg| seg.as_os_str().is_empty() || seg.is_relative());
+    let path_has_relative =
+        std::env::split_paths(path_var).any(|seg| seg.as_os_str().is_empty() || seg.is_relative());
     let cwd_key = if path_has_relative {
         cwd.as_os_str().to_os_string()
     } else {
@@ -325,11 +261,23 @@ pub fn resolve_executable(
     let name_key = name.to_os_string();
 
     let cache = PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    {
-        let guard = cache.lock();
-        if let Some(hit) = guard.get(&(path_hash, cwd_key.clone(), name_key.clone())) {
-            if is_executable_file(hit) {
-                return Ok(hit.clone());
+    let cached = cache
+        .lock()
+        .get(&(path_hash, cwd_key.clone(), name_key.clone()))
+        .cloned();
+    if let Some(hit) = cached {
+        // A tool installed earlier on PATH takes precedence even when the old
+        // executable still exists. Never hold the shared lock across disk I/O.
+        for dir in std::env::split_paths(path_var) {
+            let candidate = cwd.join(dir).join(name);
+            if candidate == hit {
+                if is_executable_file(&hit) {
+                    return Ok(hit);
+                }
+                break;
+            }
+            if is_executable_file(&candidate) {
+                break;
             }
         }
     }
@@ -345,7 +293,11 @@ pub fn resolve_executable(
     Ok(resolved)
 }
 
-pub fn resolve_all_executables(name: &OsStr, cwd: &Path, env: &HashMap<OsString, OsString>) -> Vec<PathBuf> {
+pub fn resolve_all_executables(
+    name: &OsStr,
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+) -> Vec<PathBuf> {
     if name.as_bytes().contains(&b'/') {
         return resolve_executable(name, cwd, env).into_iter().collect();
     }
@@ -385,7 +337,10 @@ impl FileActionsGuard {
         let mut actions: libc::posix_spawn_file_actions_t = std::ptr::null_mut();
         let rc = unsafe { libc::posix_spawn_file_actions_init(&mut actions) };
         if rc != 0 {
-            return Err(format!("posix_spawn_file_actions_init: {}", io::Error::from_raw_os_error(rc)));
+            return Err(format!(
+                "posix_spawn_file_actions_init: {}",
+                io::Error::from_raw_os_error(rc)
+            ));
         }
         Ok(Self(actions))
     }
@@ -399,7 +354,10 @@ impl FileActionsGuard {
             }
         };
         if rc != 0 {
-            return Err(format!("posix_spawn file action: {}", io::Error::from_raw_os_error(rc)));
+            return Err(format!(
+                "posix_spawn file action: {}",
+                io::Error::from_raw_os_error(rc)
+            ));
         }
         Ok(())
     }
@@ -415,7 +373,10 @@ impl FileActionsGuard {
             )
         };
         if rc != 0 {
-            return Err(format!("posix_spawn addopen: {}", io::Error::from_raw_os_error(rc)));
+            return Err(format!(
+                "posix_spawn addopen: {}",
+                io::Error::from_raw_os_error(rc)
+            ));
         }
         Ok(())
     }
@@ -423,7 +384,10 @@ impl FileActionsGuard {
     fn add_chdir(&mut self, cwd: &CString) -> Result<(), String> {
         let rc = unsafe { posix_spawn_file_actions_addchdir_np(&mut self.0, cwd.as_ptr()) };
         if rc != 0 {
-            return Err(format!("posix_spawn addchdir: {}", io::Error::from_raw_os_error(rc)));
+            return Err(format!(
+                "posix_spawn addchdir: {}",
+                io::Error::from_raw_os_error(rc)
+            ));
         }
         Ok(())
     }
@@ -444,7 +408,10 @@ impl SpawnAttrGuard {
         let mut attr: libc::posix_spawnattr_t = std::ptr::null_mut();
         let rc = unsafe { libc::posix_spawnattr_init(&mut attr) };
         if rc != 0 {
-            return Err(format!("posix_spawnattr_init: {}", io::Error::from_raw_os_error(rc)));
+            return Err(format!(
+                "posix_spawnattr_init: {}",
+                io::Error::from_raw_os_error(rc)
+            ));
         }
         let mut guard = Self(attr);
         let flags = POSIX_SPAWN_SETPGROUP
@@ -453,11 +420,17 @@ impl SpawnAttrGuard {
             | POSIX_SPAWN_CLOEXEC_DEFAULT;
         let rc = unsafe { libc::posix_spawnattr_setflags(&mut guard.0, flags) };
         if rc != 0 {
-            return Err(format!("posix_spawnattr_setflags: {}", io::Error::from_raw_os_error(rc)));
+            return Err(format!(
+                "posix_spawnattr_setflags: {}",
+                io::Error::from_raw_os_error(rc)
+            ));
         }
         let rc = unsafe { libc::posix_spawnattr_setpgroup(&mut guard.0, 0) };
         if rc != 0 {
-            return Err(format!("posix_spawnattr_setpgroup: {}", io::Error::from_raw_os_error(rc)));
+            return Err(format!(
+                "posix_spawnattr_setpgroup: {}",
+                io::Error::from_raw_os_error(rc)
+            ));
         }
         let mut sigdefault: libc::sigset_t = 0;
         unsafe {
@@ -466,7 +439,10 @@ impl SpawnAttrGuard {
         }
         let rc = unsafe { libc::posix_spawnattr_setsigdefault(&mut guard.0, &sigdefault) };
         if rc != 0 {
-            return Err(format!("posix_spawnattr_setsigdefault: {}", io::Error::from_raw_os_error(rc)));
+            return Err(format!(
+                "posix_spawnattr_setsigdefault: {}",
+                io::Error::from_raw_os_error(rc)
+            ));
         }
         let mut sigmask: libc::sigset_t = 0;
         unsafe {
@@ -474,7 +450,10 @@ impl SpawnAttrGuard {
         }
         let rc = unsafe { libc::posix_spawnattr_setsigmask(&mut guard.0, &sigmask) };
         if rc != 0 {
-            return Err(format!("posix_spawnattr_setsigmask: {}", io::Error::from_raw_os_error(rc)));
+            return Err(format!(
+                "posix_spawnattr_setsigmask: {}",
+                io::Error::from_raw_os_error(rc)
+            ));
         }
         Ok(guard)
     }
@@ -548,6 +527,12 @@ fn posix_spawn_isolated(
         )
     };
     if rc != 0 {
+        if rc == libc::ENOENT && program.is_file() {
+            return Err(format!(
+                "{}: bad interpreter: No such file or directory",
+                program.display()
+            ));
+        }
         let err = io::Error::from_raw_os_error(rc);
         return Err(format!("{}: {err}", program.display()));
     }
@@ -559,107 +544,367 @@ fn child_pipe(name: &str) -> Result<(OwnedFd, OwnedFd), String> {
     create_cloexec_pipe().map_err(|e| format!("create {name} pipe: {e}"))
 }
 
-pub fn spawn_isolated(
+pub(crate) use crate::child_io::{ChildHooks, ChildMode, ChildOutcome, PipeSink};
+use crate::{session::Stream, shell::OutputTap};
+
+impl ManagedChild {
+    pub(crate) fn spawn(
+        program: &Path,
+        args: &[OsString],
+        cwd: &Path,
+        env: &HashMap<OsString, OsString>,
+        _: ChildMode,
+    ) -> Result<Self, String> {
+        let (read, write) = child_pipe("stdin")?;
+        set_nonblocking(write.as_raw_fd()).map_err(|err| err.to_string())?;
+        let mut child = Self::spawn_with_stdin_file(program, args, cwd, env, Some(read.into()))?;
+        child.script_step = false;
+        child.stdin_write = Some(PipeWriter {
+            file: write.into(),
+            group: child.job.clone(),
+        });
+        Ok(child)
+    }
+    pub(crate) fn spawn_cmd_raw(
+        cmd: &str,
+        cwd: &Path,
+        env: &HashMap<OsString, OsString>,
+    ) -> Result<Self, String> {
+        Self::spawn(
+            Path::new("/bin/bash"),
+            &["-c".into(), cmd.into()],
+            cwd,
+            env,
+            ChildMode::Session,
+        )
+    }
+
+    pub(crate) fn spawn_with_stdin_file(
+        program: &Path,
+        args: &[OsString],
+        cwd: &Path,
+        env: &HashMap<OsString, OsString>,
+        input: Option<File>,
+    ) -> Result<Self, String> {
+        let (stdout_read, stdout_write) = output_pipe("stdout", None)?;
+        let (stderr_read, stderr_write) = output_pipe("stderr", None)?;
+        let pid = posix_spawn_isolated(
+            program,
+            args,
+            cwd,
+            env,
+            input.map(Into::into),
+            stdout_write,
+            stderr_write,
+        )?;
+        let job = Arc::new(ProcessGroup {
+            leader: Mutex::new(Some(pid)),
+        });
+        let process = Process {
+            pid: Some(pid),
+            group: job.clone(),
+        };
+        let helper_grace = Duration::ZERO;
+        #[cfg(test)]
+        let helper_grace = env
+            .get(OsStr::new("FASTSH_TEST_HELPER_END_PAUSE_MS"))
+            .and_then(|v| v.to_str()?.parse().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(helper_grace);
+        Ok(Self {
+            job,
+            script_step: true,
+            helper_grace,
+            process: Some(process),
+            pid: pid as u32,
+            stdin_write: None,
+            stdout_read: stdout_read.unwrap(),
+            stderr_read: stderr_read.unwrap(),
+        })
+    }
+
+    pub(crate) fn job(&self) -> &JobHandle {
+        &self.job
+    }
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+    pub(crate) fn take_stdin_write(&mut self) -> Option<PipeWriter> {
+        self.stdin_write.take()
+    }
+
+    // Do not reap the group leader until its helpers are gone. WNOWAIT keeps its pid
+    // reserved, so cancellation can safely signal the group even after the main exit.
+    pub(crate) fn drive(
+        &mut self,
+        mode: ChildMode,
+        out: &mut PipeSink,
+        err: &mut PipeSink,
+        deadline: Option<Instant>,
+        (abort, event): (&AtomicBool, Option<&OwnedHandle>),
+        mut hooks: ChildHooks<'_>,
+    ) -> ChildOutcome {
+        let mut primary = None;
+        let mut exit_seen = None;
+        let mut timed_out = false;
+        let mut reaped_helpers = 0;
+        let mut stopping = None;
+        let mut pipes = [(&mut self.stdout_read, out), (&mut self.stderr_read, err)];
+        let mut fds = [0, 1].map(|i| libc::pollfd {
+            fd: pipes[i].0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        let mut buf = [0; 32768];
+        loop {
+            let now = Instant::now();
+            if primary.is_none() {
+                primary = observed_status(self.pid as i32);
+                if let Some(code) = primary {
+                    exit_seen = Some(now);
+                    hooks.notify_primary_exit(code);
+                }
+            }
+            if stopping.is_none() {
+                timed_out = deadline.is_some_and(|d| now >= d);
+                let cancelled =
+                    abort.load(Ordering::Acquire) || event.is_some_and(|e| e.load(Ordering::Acquire));
+                if timed_out || cancelled || self.job.stopped() || primary.is_some() {
+                    let helpers = live_helper_count(&self.job);
+                    let step_ended = self.script_step
+                        && fds.iter().all(|fd| fd.fd < 0)
+                        && exit_seen.is_some_and(|at| now.duration_since(at) >= self.helper_grace);
+                    if step_ended
+                        || mode == ChildMode::OneShot
+                        || timed_out
+                        || cancelled
+                        || self.job.stopped()
+                        || helpers == 0
+                    {
+                        reaped_helpers = helpers;
+                        self.job.terminate();
+                        stopping = Some(now + STOPPED_PIPE_DRAIN);
+                    }
+                }
+            }
+            let drained = fds.iter().all(|fd| fd.fd < 0);
+            if stopping.is_some_and(|end| drained || now >= end) {
+                break;
+            }
+            // A bounded poll also observes cancellation and children that closed both pipes.
+            let timeout = if drained || primary.is_some() { 10 } else { 3 };
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) } < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            for (i, fd) in fds.iter_mut().enumerate() {
+                if fd.revents == 0 {
+                    continue;
+                }
+                let (file, sink) = &mut pipes[i];
+                match file.read(&mut buf) {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        sink.push(&buf[..n]);
+                        continue;
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        continue
+                    }
+                    Err(_) => {}
+                }
+                fd.fd = -1;
+                hooks.notify_pipe_eof(i == 0);
+            }
+        }
+        let code = self.process.take().unwrap().reap().unwrap_or(1);
+        if primary.is_none() {
+            hooks.notify_primary_exit(code);
+        }
+        ChildOutcome {
+            exit_code: if timed_out { 124 } else { code },
+            reaped_helpers,
+            timed_out,
+        }
+    }
+}
+
+fn observed_status(pid: i32) -> Option<i32> {
+    // SAFETY: the child is ours and waitid initializes the status on success.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let rc = libc::waitid(
+            libc::P_PID,
+            pid as _,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+        );
+        if rc != 0 || info.si_pid == 0 {
+            return None;
+        }
+        Some(if info.si_code == libc::CLD_EXITED {
+            info.si_status
+        } else {
+            128 + info.si_status
+        })
+    }
+}
+
+fn group_members(pid: i32) -> Vec<i32> {
+    let mut pids = vec![0i32; 256];
+    // SAFETY: Darwin writes at most the buffer size in bytes and returns a pid count.
+    let n = unsafe {
+        libc::proc_listpgrppids(
+            pid,
+            pids.as_mut_ptr().cast(),
+            std::mem::size_of_val(&pids[..]) as i32,
+        )
+    };
+    pids.truncate(n.max(0) as usize);
+    pids
+}
+
+pub(crate) fn live_helper_count(job: &ProcessGroup) -> usize {
+    job.leader.lock().map_or(0, |pid| {
+        group_members(pid).iter().filter(|&&p| p > 0 && p != pid).count()
+    })
+}
+
+pub(crate) fn active_process_count(job: &ProcessGroup) -> Option<u32> {
+    Some(job.leader.lock().map_or(0, |pid| group_members(pid).len() as u32))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_external_with_cap<R: Into<OwnedFd>>(
     program: &Path,
     args: &[OsString],
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
-) -> Result<SpawnedProcess, String> {
-    let (stop_read, stop_write) = UnixStream::pair().map_err(|error| error.to_string())?;
-    let (stdin_read, stdin_fd) = child_pipe("stdin")?;
-    let (stdout_read, stdout_write) = child_pipe("stdout")?;
-    let (stderr_read, stderr_write) = child_pipe("stderr")?;
-    let pid = posix_spawn_isolated(
+    stdin: Option<R>,
+    deadline: Option<Instant>,
+    abort: &AtomicBool,
+    event: Option<&OwnedHandle>,
+    cap: usize,
+    tap: Option<&OutputTap>,
+) -> Result<ExternalResult, String> {
+    if cap == MAX_PIPE_CAPTURE_BYTES && tap.is_none() {
+        return run_external(program, args, cwd, env, stdin, deadline, abort, event);
+    }
+    let mut child = ManagedChild::spawn_with_stdin_file(
         program,
         args,
         cwd,
         env,
-        Some(stdin_read),
-        stdout_write,
-        stderr_write,
+        stdin.map(|v| File::from(v.into())),
     )?;
-    let job = Arc::new(ProcessGroup {
-        leader: Mutex::new(Some(pid)),
-        stop_read,
-        stop_write,
-    });
-    let process = Process {
-        pid: Some(pid),
-        group: job.clone(),
-    };
-
-    let pipes = (|| -> io::Result<_> {
-        let stdout = PipeReader::new(stdout_read, job.clone())?;
-        let stderr = PipeReader::new(stderr_read, job.clone())?;
-        set_nonblocking(stdin_fd.as_raw_fd())?;
-        Ok((
-            PipeWriter {
-                file: File::from(stdin_fd),
-                group: job.clone(),
-            },
-            stdout,
-            stderr,
-        ))
-    })();
-    let (stdin, stdout, stderr) =
-        pipes.map_err(|error| format!("configure child pipes: {error}"))?;
-
-    Ok(SpawnedProcess {
-        job,
-        process,
-        pid: pid as u32,
-        stdin_write: Some(stdin),
-        stdout_read: Some(stdout),
-        stderr_read: Some(stderr),
+    let sink = |stream| PipeSink::tapped(cap, tap.cloned().map(|t| (t, stream)));
+    let mut out = sink(Stream::Stdout);
+    let mut err = sink(Stream::Stderr);
+    let result = child.drive(
+        ChildMode::OneShot,
+        &mut out,
+        &mut err,
+        deadline,
+        (abort, event),
+        ChildHooks::default(),
+    );
+    Ok(ExternalResult {
+        stdout: out.take_bytes(),
+        stderr: err.take_bytes(),
+        truncated_stdout_bytes: out.dropped_bytes(),
+        truncated_stderr_bytes: err.dropped_bytes(),
+        exit_code: result.exit_code,
+        reaped_helpers: result.reaped_helpers,
+        timed_out: result.timed_out,
     })
 }
 
-pub fn spawn_shell_command(
-    command: &str,
-    cwd: &Path,
-    env: &HashMap<OsString, OsString>,
-) -> Result<SpawnedProcess, String> {
-    spawn_isolated(
-        Path::new("/bin/sh"),
-        &["-c".into(), command.into()],
-        cwd,
-        env,
-    )
+pub(crate) fn free_stack_bytes() -> usize {
+    let marker = 0u8;
+    // SAFETY: both queries refer to this running thread, whose stack grows down.
+    unsafe {
+        let thread = libc::pthread_self();
+        let bottom = (libc::pthread_get_stackaddr_np(thread) as usize)
+            .saturating_sub(libc::pthread_get_stacksize_np(thread));
+        (std::ptr::addr_of!(marker) as usize).saturating_sub(bottom)
+    }
+}
+
+pub(crate) fn inspect_volume(path: &Path) -> Option<(String, String, bool)> {
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statfs initializes both NUL-terminated name fields on success.
+    unsafe {
+        let mut st: libc::statfs = std::mem::zeroed();
+        if libc::statfs(path.as_ptr(), &mut st) != 0 {
+            return None;
+        }
+        let name = |p| std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
+        Some((
+            name(st.f_mntonname.as_ptr()),
+            name(st.f_fstypename.as_ptr()),
+            false,
+        ))
+    }
+}
+
+// Darwin resolves interpreters in the kernel and only searches cwd when PATH asks for it.
+pub fn with_interpreter(
+    typed: &str,
+    exe: PathBuf,
+    mut args: Vec<OsString>,
+    _: &Path,
+    _: &HashMap<OsString, OsString>,
+) -> Result<(PathBuf, Vec<OsString>), String> {
+    // An executable shell script without a shebang needs the shell to interpret it.
+    // Keep the spelling of an explicit path for $0. Let Darwin handle real shebangs.
+    if exe.extension().is_some_and(|ext| ext == "sh" || ext == "bash")
+        && first_line(&exe).is_some_and(|line| line.is_empty())
+    {
+        let path = if typed.contains('/') {
+            OsString::from(typed)
+        } else {
+            exe.into_os_string()
+        };
+        args.insert(0, path);
+        args.insert(0, "--".into());
+        return Ok(("/bin/bash".into(), args));
+    }
+    Ok((exe, args))
+}
+pub fn only_in_cwd(_: &Path, _: &Path, _: &HashMap<OsString, OsString>) -> bool {
+    false
+}
+pub fn unresolved_status(message: &str) -> i32 {
+    if message.contains("command not found") {
+        127
+    } else {
+        126
+    }
+}
+
+pub(crate) fn first_line(file: &Path) -> Option<String> {
+    let mut start = Vec::new();
+    let opened = std::fs::File::open(file).ok()?;
+    opened.take(512).read_to_end(&mut start).ok()?;
+    let line = start.split(|b| *b == b'\n').next()?;
+    if let Some(command) = line.strip_prefix(b"#!") {
+        return Some(String::from_utf8_lossy(command).trim().to_string());
+    }
+    let is_shell = file.extension().is_some_and(|ext| ext == "sh" || ext == "bash");
+    is_shell.then(String::new)
 }
 
 fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn poll_pipe(fd: RawFd, events: libc::c_short, group: &ProcessGroup) -> io::Result<()> {
-    let mut descriptors = [
-        libc::pollfd {
-            fd,
-            events,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: group.stop_read.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
-    if unsafe {
-        libc::poll(
-            descriptors.as_mut_ptr(),
-            descriptors.len() as libc::nfds_t,
-            -1,
-        )
-    } < 0
-    {
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
     }
     Ok(())
 }
@@ -738,11 +983,6 @@ pub fn write_session_input(
 
 pub fn terminate_job(job: &JobHandle, _exit_code: u32) {
     job.terminate();
-}
-
-pub fn wait_process_exit(process: Process) -> i32 {
-    let _ = process.observe_exit();
-    process.reap().unwrap_or(1)
 }
 
 /// Ensures the child's process group is killed and the child is reaped on any early exit.
@@ -1148,7 +1388,8 @@ pub fn run_external_with_pipes(
             continue;
         }
 
-        if abort_flag.load(Ordering::Relaxed) || abort_event.is_some_and(|ev| ev.load(Ordering::Acquire)) {
+        if abort_flag.load(Ordering::Relaxed) || abort_event.is_some_and(|ev| ev.load(Ordering::Acquire))
+        {
             timed_out = true;
             guard.kill_group();
             drain_after_kill(
@@ -1239,9 +1480,7 @@ pub fn run_external_with_pipes(
         }
     }
 
-    let exit_code = guard
-        .reap()
-        .map_err(|error| format!("wait for child: {error}"))?;
+    let exit_code = guard.reap().map_err(|error| format!("wait for child: {error}"))?;
     if !timed_out && !abort_flag.load(Ordering::Relaxed) {
         result.exit_code = exit_code;
         result.timed_out = false;
