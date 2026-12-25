@@ -3706,6 +3706,13 @@ fn create_start_menu_shortcut(shortcut_path: &Path, target_exe: &Path) -> Result
     const CLSCTX_INPROC_SERVER: u32 = 0x1;
     const SW_SHOWMINNOACTIVE: i32 = 7;
 
+    // Parallel installer tests share one process. The first STA must outlive all
+    // other STAs, so keep shortcut creation and COM teardown together in tests.
+    #[cfg(test)]
+    static SHORTCUT_STA: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    #[cfg(test)]
+    let _sta = SHORTCUT_STA.lock().unwrap_or_else(|e| e.into_inner());
+
     let co_hr = unsafe { CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED) };
     let need_uninit = if co_hr == 0 || co_hr == 1 {
         true
